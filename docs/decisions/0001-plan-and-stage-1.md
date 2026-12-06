@@ -253,3 +253,13 @@ into a conditional jump. Measures:
   list (the field and limb arithmetic, whose only inputs are secrets and constants) has a conditional branch on
   any compiler given; checked by a mutant `feSwap` that returns early when its bit is 0, which it catches on
   clang and GCC. The functions with lengths and loops are still read by a person.
+  **CI's first x86-64 scans:** GCC 13 and 14 for x86-64 put conditional branches in three of those functions,
+  none on a secret. `modAdd`'s and `feToBytes`'s were the stack protector's canary check, which Ubuntu's GCC
+  enables by default; the scan now recognises it (`%fs:40`, `stack_chk_guard`) and keeps it apart. The others
+  were loop counters: GCC for x86-64 does not unroll `feSwap`'s loop of 5 or `feToBytes`'s loop of 2 where GCC for
+  arm64 and clang do. Both loops are now written out, so the functions are straight-line on every compiler, and
+  the scan prints the instructions before every branch so that a reader sees what it tests. GCC for x86-64 made
+  no branch on a secret anywhere. The timing job on a shared x86-64 runner gave `aead-open-tag` |t| = 5.06 at one
+  of its 101 crops (1.78 here). `ConstantTime.equal`'s x86-64 code has no early exit (a length check, the loop's
+  counter, then `sete` on the OR of the differences), and the control's 11 ns gave |t| = 447 there, so this
+  reads as the runner's noise against a maximum taken over 101 tests; the job reports and does not fail the run.

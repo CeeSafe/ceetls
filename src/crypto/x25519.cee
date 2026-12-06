@@ -189,12 +189,23 @@ fn feInvert(z: [u64; 5]) -> [u64; 5] {
 
 /// Swaps `a` and `b` when `swap` is 1, keeps them when it is 0, by a mask: the same loads and stores either way.
 fn feSwap(swap: u64, a: borrow mut [u64; 5], b: borrow mut [u64; 5]) {
+    // Written out, not as a loop: no branch at all on any compiler (GCC for x86-64 kept the loop of 5).
     let mask = 0u64.wrappingSub(swap);
-    for (k in 0..5usize) {
-        let t = mask & (a[k] ^ b[k]);
-        a[k] = a[k] ^ t;
-        b[k] = b[k] ^ t;
-    }
+    let t0 = mask & (a[0] ^ b[0]);
+    let t1 = mask & (a[1] ^ b[1]);
+    let t2 = mask & (a[2] ^ b[2]);
+    let t3 = mask & (a[3] ^ b[3]);
+    let t4 = mask & (a[4] ^ b[4]);
+    a[0] = a[0] ^ t0;
+    a[1] = a[1] ^ t1;
+    a[2] = a[2] ^ t2;
+    a[3] = a[3] ^ t3;
+    a[4] = a[4] ^ t4;
+    b[0] = b[0] ^ t0;
+    b[1] = b[1] ^ t1;
+    b[2] = b[2] ^ t2;
+    b[3] = b[3] ^ t3;
+    b[4] = b[4] ^ t4;
 }
 
 /// The element of 32 little-endian bytes, the top bit ignored (RFC 7748 §5: "implementations of X25519 MUST mask
@@ -211,18 +222,28 @@ fn feFromBytes(s: Slice<u8>) -> [u64; 5] => [
 fn feToBytes(a: [u64; 5]) -> [u8; 32] {
     // Carry until every limb is below 2^51, so that the value is below 2^255: twice is enough for limbs below 2^52.
     var h = a;
-    for (pass in 0..2) {
-        h[1] = h[1].wrappingAdd(h[0] >> 51);
-        h[0] = h[0] & LIMB_MASK;
-        h[2] = h[2].wrappingAdd(h[1] >> 51);
-        h[1] = h[1] & LIMB_MASK;
-        h[3] = h[3].wrappingAdd(h[2] >> 51);
-        h[2] = h[2] & LIMB_MASK;
-        h[4] = h[4].wrappingAdd(h[3] >> 51);
-        h[3] = h[3] & LIMB_MASK;
-        h[0] = h[0].wrappingAdd((h[4] >> 51).wrappingMul(19));
-        h[4] = h[4] & LIMB_MASK;
-    }
+    // Written out twice, not as a loop: the function then has no branch on any compiler (GCC for x86-64 kept a
+    // loop of two as a loop).
+    h[1] = h[1].wrappingAdd(h[0] >> 51);
+    h[0] = h[0] & LIMB_MASK;
+    h[2] = h[2].wrappingAdd(h[1] >> 51);
+    h[1] = h[1] & LIMB_MASK;
+    h[3] = h[3].wrappingAdd(h[2] >> 51);
+    h[2] = h[2] & LIMB_MASK;
+    h[4] = h[4].wrappingAdd(h[3] >> 51);
+    h[3] = h[3] & LIMB_MASK;
+    h[0] = h[0].wrappingAdd((h[4] >> 51).wrappingMul(19));
+    h[4] = h[4] & LIMB_MASK;
+    h[1] = h[1].wrappingAdd(h[0] >> 51);
+    h[0] = h[0] & LIMB_MASK;
+    h[2] = h[2].wrappingAdd(h[1] >> 51);
+    h[1] = h[1] & LIMB_MASK;
+    h[3] = h[3].wrappingAdd(h[2] >> 51);
+    h[2] = h[2] & LIMB_MASK;
+    h[4] = h[4].wrappingAdd(h[3] >> 51);
+    h[3] = h[3] & LIMB_MASK;
+    h[0] = h[0].wrappingAdd((h[4] >> 51).wrappingMul(19));
+    h[4] = h[4] & LIMB_MASK;
     // Now h < 2^255; q is 1 when h ≥ p, that is when h + 19 reaches 2^255.
     var q = h[0].wrappingAdd(19) >> 51;
     q = h[1].wrappingAdd(q) >> 51;
