@@ -1,6 +1,7 @@
 # ADR 0001 — TLS in CeeSafe: the plan, and stage 1's cryptography
 
-**Status:** proposed 2026-12-06. Raised by the owner's question of what a pure CeeSafe OpenSSL would take (the estimate
+**Status:** accepted 2026-12-06 (the owner: "I accept the ADR."): §5's five answers as recommended. Proposed the
+same day. Raised by the owner's question of what a pure CeeSafe OpenSSL would take (the estimate
 of the same day: a TLS 1.3 server in 4 to 6 weeks, a replacement for every use of OpenSSL in about 3 months, outside
 review not counted). **Scope:** this repository. One CeeSafe ADR may follow from §4 (constant time).
 
@@ -109,3 +110,8 @@ into a conditional jump. Measures:
    ChaCha20-Poly1305, X25519, and P-256 last (the largest).*
 5. **RSA.** Stage 2's server uses ECDSA P-256 certificates only; Let's Encrypt and every current browser accept them.
    RSA comes in stage 3, with the client. *Recommended as written.*
+
+## 6. Progress
+
+- 2026-12-06: accepted. Stage 1 starts with SHA-384 and HKDF (§5 question 4), in `src/crypto/`, with their vectors
+  under `tests/vectors/`.
