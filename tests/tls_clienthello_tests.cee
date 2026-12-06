@@ -1,0 +1,169 @@
+// The ClientHello parser: every ClientHello of RFC 8448's five traces, then malformed ones, each refused with
+// its alert, and every truncation of a real one refused without a panic.
+
+fn parsed(message: Slice<u8>) -> Result<ClientHello, TestFailure> {
+    return match (parseClientHello(message)) {
+        Ok(ch) => Ok(ch),
+        Err(_) => {
+            Check.fail("a ClientHello of RFC 8448 was refused")?;
+            panic("unreachable");
+        }
+    };
+}
+
+/// The alert a malformed message gets; fails the test if it is accepted.
+fn refusal(message: Slice<u8>) -> Result<u8, TestFailure> {
+    return match (parseClientHello(message)) {
+        Ok(_) => {
+            Check.fail("a malformed ClientHello was accepted")?;
+            panic("unreachable");
+        }
+        Err(ParseError.Alert(a)) => Ok(alertCode(a)),
+        Err(ParseError.OutOfMemory) => {
+            Check.fail("out of memory")?;
+            panic("unreachable");
+        }
+    };
+}
+
+@test
+fn clientHelloSimple() -> Result<void, TestFailure> {
+    let m = trace1(RFC8448_SIMPLE, "client construct a ClientHello", "ClientHello");
+    let ch = parsed(m.view())?;
+    Check.equalU64(ch.sessionId.length as u64, 0)?;
+    Check.equalU64(ch.suites.length as u64, 3)?;
+    Check.equalU64(ch.suites[0] as u64, 0x1301)?;
+    Check.isTrue(ch.offersVersion(TLS13), "offers TLS 1.3")?;
+    Check.equalU64(ch.keyShares.length as u64, 1)?;
+    Check.equalU64(ch.keyShares[0].group as u64, GROUP_X25519 as u64)?;
+    let clientPublic = trace1(RFC8448_SIMPLE, "client create an ephemeral x25519", "public key");
+    Check.equalBytes(ch.keyShares[0].key.view(), clientPublic.view())?;
+    Check.equalBytes(ch.serverName.view(), "server".bytes())?;
+    Check.isTrue(ch.offersScheme(0x0403), "offers ecdsa_secp256r1_sha256")?;
+    Check.equalU64(ch.recordSizeLimit as u64, 0x4001)?;
+    Check.isTrue(ch.hasPskModes, "psk_key_exchange_modes")?;
+    Check.isFalse(ch.hasAlpn, "no ALPN")?;
+    return Check.isTrue(ch.pskIdentities.length == 0 && !ch.earlyData, "no PSK, no early data");
+}
+
+@test
+fn clientHelloResumed() -> Result<void, TestFailure> {
+    // §4's ClientHello offers §3's ticket, and early data. The trace prints the message before its binder is
+    // filled in; the whole message is the payload of the client's first record.
+    let m = traceValue(RFC8448_RESUMED, "client send handshake record", "payload", 0);
+    let ch = parsed(m.view())?;
+    Check.equalU64(ch.pskIdentities.length as u64, 1)?;
+    Check.equalU64(ch.binders.length as u64, 1)?;
+    Check.equalU64(ch.binders[0].length as u64, 32)?;
+    Check.isTrue(ch.earlyData, "early_data")?;
+    // The binder covers the message up to the binders' list.
+    let prefix = trace1(RFC8448_RESUMED, "client calculate PSK binder", "ClientHello prefix");
+    Check.equalU64(ch.bindersAt as u64, prefix.length as u64)?;
+    return Check.equalBytes(m.view()[..ch.bindersAt], prefix.view());
+}
+
+@test
+fn clientHelloRetry() -> Result<void, TestFailure> {
+    // §5: the first ClientHello's share is x25519 only, the server wants secp256r1; the second carries the cookie.
+    let first = traceValue(RFC8448_RETRY, "client construct a ClientHello", "ClientHello", 0);
+    let second = traceValue(RFC8448_RETRY, "client construct a ClientHello", "ClientHello", 1);
+    let a = parsed(first.view())?;
+    let b = parsed(second.view())?;
+    Check.equalU64(a.keyShares.length as u64, 1)?;
+    Check.equalU64(a.keyShares[0].group as u64, GROUP_X25519 as u64)?;
+    Check.isFalse(a.hasCookie, "no cookie at first")?;
+    Check.equalU64(b.keyShares.length as u64, 1)?;
+    Check.equalU64(b.keyShares[0].group as u64, GROUP_SECP256R1 as u64)?;
+    Check.equalU64(b.keyShares[0].key.length as u64, 65)?;
+    return Check.isTrue(b.hasCookie, "a cookie the second time");
+}
+
+@test
+fn clientHelloOthers() -> Result<void, TestFailure> {
+    let auth = trace1(RFC8448_CLIENT_AUTH, "client construct a ClientHello", "ClientHello");
+    let a = parsed(auth.view())?;
+    Check.equalU64(a.keyShares.length as u64, 1)?;
+    // §7: middlebox compatibility mode sends a 32-byte legacy session id.
+    let compat = trace1(RFC8448_COMPATIBILITY, "client construct a ClientHello", "ClientHello");
+    let c = parsed(compat.view())?;
+    return Check.equalU64(c.sessionId.length as u64, 32);
+}
+
+/// The trace's §3 ClientHello with `edit` applied: the bytes from `at` (count `remove`) replaced by `insert`, and
+/// the handshake header's and the extensions' lengths corrected by the change.
+fn edited(at: usize, remove: usize, insert: Slice<u8>, extensionsLength: bool) -> Vector<u8> {
+    let m = trace1(RFC8448_SIMPLE, "client construct a ClientHello", "ClientHello");
+    var out = Vector<u8>.withCapacity(m.length + insert.length)!;
+    out.extend(m.view()[..at])!;
+    out.extend(insert)!;
+    out.extend(m.view()[at + remove..])!;
+    let body = out.length - 4;
+    out[1] = truncate<u8>(body >> 16);
+    out[2] = truncate<u8>(body >> 8);
+    out[3] = truncate<u8>(body);
+    if (extensionsLength) {
+        // The extensions' length is at 4 + 2 + 32 + 1 (empty session id) + 2 + 6 (3 suites) + 2 (one compression).
+        let e: usize = 49;
+        let length = out.length - e - 2;
+        out[e] = truncate<u8>(length >> 8);
+        out[e + 1] = truncate<u8>(length);
+    }
+    return out;
+}
+
+@test
+fn clientHelloRefusals() -> Result<void, TestFailure> {
+    let m = trace1(RFC8448_SIMPLE, "client construct a ClientHello", "ClientHello");
+    // The layout this test relies on: the extensions' length at 49, the first extension at 51.
+    Check.equalU64((m.view().readBE<u16>(49) as u64) + 51, m.length as u64)?;
+
+    // A byte after the extensions.
+    let trailing = edited(m.length, 0, [0u8][..], false);
+    Check.equalU64(refusal(trailing.view())? as u64, 50)?;
+    // The first extension twice.
+    let firstLength = (m.view().readBE<u16>(53) as usize) + 4;
+    let twice = edited(51, 0, m.view()[51..51 + firstLength], true);
+    Check.equalU64(refusal(twice.view())? as u64, 47)?;
+    // pre_shared_key (an identity of 1 byte, a binder of 32) before another extension.
+    var psk = Vector<u8>.withCapacity(64)!;
+    psk.extend([0u8, 41, 0, 44, 0, 7, 0, 1, 9, 0, 0, 0, 0, 0, 33, 32][..])!;
+    for (i in 0..32) {
+        psk.push(7)!;
+    }
+    let pskFirst = edited(51, 0, psk.view(), true);
+    Check.equalU64(refusal(pskFirst.view())? as u64, 47)?;
+    // A compression method other than null.
+    let compressed = edited(48, 1, [1u8][..], false);
+    Check.equalU64(refusal(compressed.view())? as u64, 47)?;
+    // A record_size_limit below 64 (§3's is the first extension of its kind after the others: found by search).
+    var at: usize = 51;
+    while (m.view().readBE<u16>(at) != EXT_RECORD_SIZE_LIMIT) {
+        at += (m.view().readBE<u16>(at + 2) as usize) + 4;
+    }
+    let small = edited(at + 4, 2, [0u8, 63][..], false);
+    Check.equalU64(refusal(small.view())? as u64, 47)?;
+    // No supported_versions: TLS 1.2, refused with protocol_version.
+    at = 51;
+    while (m.view().readBE<u16>(at) != EXT_SUPPORTED_VERSIONS) {
+        at += (m.view().readBE<u16>(at + 2) as usize) + 4;
+    }
+    let length = (m.view().readBE<u16>(at + 2) as usize) + 4;
+    let old = edited(at, length, [], true);
+    Check.equalU64(refusal(old.view())? as u64, 70)?;
+    // A wrong message type.
+    var wrongType = joined(m.view(), []);
+    wrongType[0] = 2;
+    Check.equalU64(refusal(wrongType.view())? as u64, 50)?;
+
+    // Every truncation, with the header's length corrected so that only the body is short: refused, no panic.
+    for (cut in 4..m.length) {
+        var short = joined(m.view()[..cut], []);
+        let body = cut - 4;
+        short[1] = truncate<u8>(body >> 16);
+        short[2] = truncate<u8>(body >> 8);
+        short[3] = truncate<u8>(body);
+        let result = parseClientHello(short.view());
+        Check.isTrue(result.isErr(), "a truncated ClientHello was accepted")?;
+    }
+    return Ok();
+}

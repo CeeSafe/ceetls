@@ -20,7 +20,7 @@ SECTIONS = {"3": "SIMPLE", "4": "RESUMED", "5": "RETRY", "6": "CLIENT_AUTH", "7"
 
 HEADING = re.compile(r"^(\d+)\.  ")
 ACTION = re.compile(r"^   \{(client|server)\}  (.*)$")
-VALUE = re.compile(r"^      ([^()]+?) \((\d+) octets?\):\s*((?:[0-9a-f]{2}\s*)*)$")
+VALUE = re.compile(r"^      ([^()]+?) \((\d+) octets?\):\s*((?:[0-9a-f]{2}\s*)*|\(empty\))$")
 HEX = re.compile(r"^\s+((?:[0-9a-f]{2}\s*)+)$")
 
 
@@ -69,7 +69,8 @@ def steps(lines):
         elif VALUE.match(line) and action is not None:
             close()
             m = VALUE.match(line)
-            pending = (m.group(1).strip(), int(m.group(2)), m.group(3).replace(" ", ""))
+            digits = "" if m.group(3) == "(empty)" else m.group(3).replace(" ", "")
+            pending = (m.group(1).strip(), int(m.group(2)), digits)
         elif pending is not None and HEX.match(line):
             pending = (pending[0], pending[1], pending[2] + HEX.match(line).group(1).replace(" ", ""))
         elif not line.strip():

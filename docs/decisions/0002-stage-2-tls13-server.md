@@ -279,3 +279,15 @@ The risk is in interop: what real clients send that the RFC allows and the trace
   client's Finished, data and alert) seals or opens byte for byte. Refusals: a changed ciphertext or header, a
   record out of order, and a record of padding only. AES-256-GCM-SHA384 and ChaCha20-Poly1305 round-trip.
   143 tests pass, and the allocation sweep is clean (8 800 runs). Next: the handshake.
+- 2026-12-06: the ClientHello, parsed strictly (`src/tls/clienthello.cee`, with `wire.cee`'s cursor and writer
+  and the alerts). Every length is checked, nothing may follow the extensions, no extension may come twice,
+  pre_shared_key must come last, and a TLS 1.3 client's legacy_version and compression are fixed. RFC 6066's
+  one name of a type, RFC 8446 §4.2.8's one share per group and RFC 8449's limit of at least 64 are enforced.
+  Extensions the server does not read are skipped. All six ClientHellos of RFC 8448 parse: §4's PSK and binder
+  (its binders begin exactly where the trace's "ClientHello prefix" ends), §5's two around the
+  HelloRetryRequest, and §7's 32-byte legacy session id. Malformed ones are refused with their alerts: a
+  trailing byte, a duplicate extension, pre_shared_key not last, a compression method, a small
+  record_size_limit, no supported_versions (protocol_version), a wrong message type. Every truncation of §3's
+  ClientHello is refused without a panic. The trace generator now keeps values printed as "(empty)". Departure
+  from §2.2: `record_size_limit` (RFC 8449) is in stage 2 after all. Firefox sends it, §3's server acknowledges
+  it, and it is a few lines.
