@@ -6,7 +6,9 @@ CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
 
 **Status: stage 1 (the cryptography) under way.** Done: SHA-384, HMAC-SHA-384, HKDF (SHA-256 and SHA-384), TLS 1.3's
 HKDF-Expand-Label, ChaCha20, Poly1305, ChaCha20-Poly1305, X25519, and P-256 ECDH and ECDSA: every primitive of
-stage 1. They agree with OpenSSL on random inputs. The timing test finds no dependence on secrets. Next: GCC's assembly scan. The plan, accepted 2026-12-06, is in
+stage 1. They agree with OpenSSL on random inputs. The timing test finds no dependence on secrets, and the assembly scan finds no branch on one with GCC or clang.
+Next: stage 2, a TLS 1.3 server, proposed in
+[docs/decisions/0002-stage-2-tls13-server.md](docs/decisions/0002-stage-2-tls13-server.md). The plan, accepted 2026-12-06, is in
 [docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md). Until it has had outside review,
 do not use it to protect anything.
 

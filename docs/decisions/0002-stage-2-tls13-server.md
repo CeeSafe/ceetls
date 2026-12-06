@@ -1,0 +1,270 @@
+# ADR 0002 — Stage 2: a TLS 1.3 server
+
+**Status:** proposed 2026-12-06. Not yet accepted: no stage 2 code until it is (ADR 0001 §2.2, "each stage after
+this one gets an ADR of its own before its code"). **Builds on:** ADR 0001 (the plan, and stage 1's cryptography,
+on branch `stage-1`, PR #1). **Scope:** this repository: the protocol in `ceetls`, and a second package that
+connects it to CeeSafe.Web's transports.
+
+## 1. Context
+
+### 1.1 What stage 2 must deliver
+
+ADR 0001 §2.2: "A TLS 1.3 server: record layer, handshake, SNI, ALPN, tickets (RFC 8446)". It is done when RFC
+8448's traces are reproduced byte for byte; curl, Chrome, Firefox, h2load and `openssl s_client` connect; the
+protocol has been fuzzed; and httpserver serves HTTPS with it. ADR 0001 §5 q5 (accepted): the server's
+certificates are ECDSA P-256 only until stage 3 brings RSA.
+
+### 1.2 What stage 2 has to work with
+
+| Need | Where |
+|---|---|
+| X25519, P-256 ECDH and ECDSA, SHA-384, HKDF and Expand-Label, ChaCha20-Poly1305 | ceetls stage 1 |
+| SHA-256, HMAC-SHA-256, AES-128-GCM, AES-256-GCM, `ConstantTime.equal`, `Random.fill` | lib/std (AES with the CPU's instructions, or a constant-time fallback) |
+| PEM blocks; DER TLVs; a certificate's fields | cee-proxy's `cp_tls` (`pem.cee`, `x509.cee`): pure CeeSafe, about 1 050 lines, no `extern` |
+
+So all three TLS 1.3 cipher suites are within reach: TLS_AES_128_GCM_SHA256 (which RFC 8446 §9.1 makes
+mandatory), TLS_AES_256_GCM_SHA384, and TLS_CHACHA20_POLY1305_SHA256. Both groups RFC 8446 names first are
+available: secp256r1 (mandatory) and x25519.
+
+### 1.3 What the server must plug into
+
+- **web_tls** (CeeSafe.Web `packages/web_tls`, over OpenSSL through a 1 400-line C shim). Its server side:
+  - `TlsConfig.server(chainPem, keyPem)` takes PEM bytes in memory, the leaf first.
+  - `setAlpn(Slice<Alpn>)`: the server picks its own first protocol that the client also offers.
+  - `addName(name, chainPem, keyPem)`: a table of exact and `*.` names, the exact match winning. `removeName`
+    takes a name out.
+  - `reload(chainPem, keyPem)` replaces the default certificate.
+  - `rotateTicketKeys()` is its only ticket setting.
+  - `TlsAcceptor` implements web_transport's `Acceptor`, whose `accept(stream, deadline)` returns a
+    `Box<dyn Transport>` with `read`, `write`, `writeVectored`, `sendFile`, `shutdownWrite` and `alpn`.
+  - Errors are web_core's `NetError` and `TlsReason`. Its handshake input is capped at 64 KiB.
+- **httpserver** has no TLS of its own. `App.run(incoming, acceptor, …)` takes any `Acceptor`, and its README
+  tells users to pass web_tls's. It serves HTTP/2 when `alpn()` is `Http2`.
+- **The sans-I/O shape** that ADR 0001 §2.1 chose has a model in CeeSafeLibs:
+  - `tls.TlsEngine` (client-only, over OpenSSL): `feed(bytes)`, `takeOutput(out)`, `read`, `write`, `alpn`.
+  - `dtls.DtlsEndpoint`: `feed`, `takeDatagram`, `tick`.
+
+### 1.4 What RFC 8448's traces need
+
+RFC 8448 has five traces:
+
+| Section | Trace | What it needs |
+|---|---|---|
+| §3 | Simple 1-RTT | TLS_AES_128_GCM_SHA256 and x25519; the server signs with **RSA-PSS** |
+| §4 | Resumed 0-RTT | the client sends early data, and the server accepts it |
+| §5 | HelloRetryRequest | the client's first share is not one the server takes |
+| §6 | Client authentication | the server has an ECDSA certificate and asks for the client's (RSA) certificate |
+| §7 | Compatibility mode | a legacy session id, and ChangeCipherSpec records |
+
+Two things in these traces no server can reproduce on its own:
+- **The server's CertificateVerify signature.** RSA-PSS is randomised, and RFC 8448 does not give the salt.
+- **The NewSessionTicket's ticket.** It is the trace server's own encryption of its state.
+
+Everything else follows from the randomness (`random`, the ephemeral private key, the ticket's nonce and
+age_add) and the keys, which the traces give.
+
+## 2. Decision
+
+### 2.1 Two packages
+
+- **`ceetls`** gains `ceetls.tls`: the protocol, sans I/O, depending on nothing but lib/std and its own
+  cryptography. QUIC can later use the same core (stage 4).
+- **`ceetls_web`** is a new package in this repository (`web/`). It depends on ceetls, web_core and web_transport,
+  and makes the core a web_transport `Acceptor`, so httpserver gets HTTPS with no change of its own: users pass
+  `CeeTlsAcceptor` where they now pass web_tls's `TlsAcceptor`. It keeps ceetls free of the web stack.
+
+### 2.2 The protocol core: `ceetls.tls`
+
+The shape, in outline (the exact types are settled in code: how the config is shared, for one):
+
+```ceesafe
+public struct ServerConfig { … }            // certificates, SNI, ALPN, suites, groups, tickets, limits
+public struct ServerConnection {
+    public fn create(config: Arc<ServerConfig>) -> Result<ServerConnection, TlsError>;
+    public fn feed(borrow mut this, bytes: Slice<u8>) -> Result<usize, TlsError>;  // bytes taken from the peer
+    public fn pendingOutput(borrow this) -> usize;
+    public fn takeOutput(borrow mut this, into: SliceMut<u8>) -> usize;            // bytes for the peer
+    public fn next(borrow mut this) -> TlsEvent?;                    // HandshakeDone, Data, PeerClosed, KeyUpdated
+    public fn read(borrow mut this, into: SliceMut<u8>) -> usize;    // decrypted application data
+    public fn write(borrow mut this, data: Slice<u8>) -> Result<usize, TlsError>;
+    public fn close(borrow mut this);                                // close_notify
+    public fn alpn(borrow this) -> StringView?;
+    public fn serverName(borrow this) -> StringView?;
+    public fn resumed(borrow this) -> bool;
+}
+public enum TlsError { Alert(AlertDescription), OutOfMemory, LimitExceeded, Closed }
+```
+
+- **The record layer** (RFC 8446 §5) handles the following:
+  - plaintext records, then protected ones; inner content types and padding;
+  - records of at most 2^14 bytes of plaintext out, and refusing anything over 2^14 + 256 coming in;
+  - sequence numbers and per-record nonces;
+  - a key update when the sequence number nears the AEAD's limit;
+  - refusing anything after close_notify.
+- **The handshake** (RFC 8446 §4), the server side:
+  - ClientHello parsed strictly: duplicate extensions, bad lengths and anything after the end are refused with
+    `decode_error`.
+  - Supported versions: TLS 1.3 only. A client that offers only TLS 1.2 gets `protocol_version`.
+  - Key share: x25519 or secp256r1. The server prefers x25519, and P-256's point is checked as stage 1 does. A
+    client that offers neither as a share but supports one gets a HelloRetryRequest with a cookie-free
+    `key_share`; a second one gets `illegal_parameter`.
+  - The cipher suite is the server's first choice among the client's. The default order is AES-128-GCM, then
+    ChaCha20-Poly1305, then AES-256-GCM, and it can be configured.
+  - Then: EncryptedExtensions (ALPN, SNI acknowledged), Certificate, CertificateVerify (ecdsa_secp256r1_sha256),
+    and Finished; the client's Finished is checked with `ConstantTime.equal`.
+  - Middlebox compatibility mode (RFC 8446 §D.4): echo `legacy_session_id`, send one ChangeCipherSpec, and accept
+    and drop the client's. Chrome and Firefox both use this mode.
+- **SNI:** the name is read from `server_name` and chosen from an exact and `*.` table, as web_tls does. An unknown
+  name gets the default certificate. The table is copied on change and swapped whole, so connections already
+  under way keep the one they started with.
+- **ALPN:** the server's first protocol that the client also offers. If the client offers ALPN and nothing
+  matches, the alert is `no_application_protocol`, which RFC 7301 §3.2 allows the server to send. If the client offers none, there is no ALPN.
+- **Tickets and resumption (PSK):**
+  - After the handshake the server sends one NewSessionTicket (the count is configurable).
+  - The ticket is the resumption secret, suite, ALPN, SNI name, age_add and issue time, sealed with
+    ChaCha20-Poly1305 under a ticket key. The server stores nothing, so any number of connections can resume.
+  - Two keys are kept, the current and the previous, so `rotateTicketKeys()` does not cut tickets just issued.
+  - Lifetime: 7 days at most (RFC 8446 §4.6.1), 1 day by default.
+  - The only mode is `psk_dhe_ke` (always a fresh key exchange), so a stolen ticket key does not decrypt past
+    traffic. `psk_ke` alone is refused.
+  - The binder is checked in constant time. A ticket that fails to open, has expired, or names another suite or
+    SNI name is ignored, and the handshake goes on in full.
+- **No 0-RTT in stage 2** (§4 q1). Tickets carry no `early_data` extension, and a client's early data is refused
+  as RFC 8446 §4.2.10 allows: skipped, up to `max_early_data_size`.
+- **Limits:**
+  - At most 64 KiB of handshake input (web_tls's cap).
+  - At most 16 KiB for one handshake message.
+  - Every allocation failure is `TlsError.OutOfMemory`, never a panic: the package sets no `out-of-memory = "panic"`.
+- **Alerts:** each error maps to RFC 8446 §6's alert, which is sent before the connection is marked closed.
+- **What is not in stage 2:** client certificates (stage 3, with chain checking), RSA, TLS 1.2, the client,
+  0-RTT, `record_size_limit`, OCSP stapling, `certificate_authorities`, and post-handshake authentication.
+
+### 2.3 Certificates and keys
+
+- `ServerConfig.create(chainPem, keyPem)` and `addName(name, chainPem, keyPem)` take PEM bytes, as web_tls does.
+- The key may be PKCS#8 (`PRIVATE KEY`) or SEC 1 (`EC PRIVATE KEY`) on P-256. Anything else is
+  `TlsSetupError.UnsupportedKey`.
+- The leaf's SubjectPublicKeyInfo must be the same P-256 point as the key's public key, or the result is
+  `BadCertificate`. A server never sends a chain its key cannot sign for.
+- The PEM and DER reading is taken from cee-proxy's `cp_tls` (with credit in the file), with one change: a block
+  whose base64 is bad fails the whole load. `cp_tls` skips such a block, which for a certificate chain would
+  quietly send a shorter one.
+- **The signer is behind an interface:** `trait CertificateKey { fn sign(borrow this, scheme, message) -> … }`. The
+  in-memory P-256 key is one implementation. The same seam serves two other ends: RFC 8448's traces, through a
+  replaying signer (§3.1), and keys in hardware later.
+- **Randomness is behind an interface too.** The server's `random`, ephemeral keys and ticket fields come from an
+  `Entropy` that is `Random.fill` in production and a recorded stream in the trace tests, so the traces can be
+  replayed.
+
+### 2.4 `ceetls_web`
+
+- `CeeTlsConfig` has the server side of web_tls's `TlsConfig`, with the same names and meanings:
+  - `server(chainPem, keyPem)`, `setAlpn(Slice<Alpn>)`, `addName`, `removeName`, `reload`;
+  - `rotateTicketKeys()`, and `setCipherSuites13(StringView)` with OpenSSL's names.
+- Errors are web_core's: `NetError.Tls(TlsReason)`.
+- `CeeTlsAcceptor` implements `Acceptor`. `accept(stream, deadline)` runs the handshake over a `PlainStream` under
+  the deadline and returns a `Transport`:
+  - `read` and `write` move bytes between the stream and the core;
+  - `writeVectored` gathers into records;
+  - `sendFile` reads the file through a buffer, since a TLS record cannot be sent by `sendfile(2)`;
+  - `shutdownWrite` sends close_notify;
+  - `alpn()` maps the protocol to web_core's `Alpn`.
+- **Where it differs from web_tls,** stage 2 lacks client certificates and the client side, so
+  `requireClientCertificates`, `connect` and `trustPem` do not exist yet. Stage 3's ADR decides how web_tls
+  chooses its provider (ADR 0001 §2.1).
+
+## 3. Testing
+
+ADR 0001 §3 applies to all of it: compiled and interpreted, with the allocation sweep. The new tests:
+
+### 3.1 RFC 8448's traces
+
+- **§3 (1-RTT), §5 (HelloRetryRequest) and §7 (compatibility mode).** The trace's client flights go in, and every
+  byte the server sends must equal the trace's: ServerHello, EncryptedExtensions, Certificate, Finished, the
+  application data records, and the alert.
+  - The recorded randomness is given through `Entropy`.
+  - The trace's RSA certificate is sent as opaque DER.
+  - Its CertificateVerify comes from a replaying signer (§2.3), since RSA-PSS's salt is not in the RFC.
+  - The NewSessionTicket's ticket comes from a replaying ticket sealer, for the same reason.
+  - Every key the trace prints (the handshake and traffic secrets, the keys and IVs) is checked as it is derived.
+- **§4 (0-RTT).** The server must refuse the early data and then complete the trace's PSK handshake. The bytes
+  match up to the point where the trace's server accepts early data. The secrets of the PSK key schedule (the
+  binder key, the early secret) are checked against the trace in full.
+- **§6 (client authentication)** waits for stage 3. Its ECDSA server side is checked now, up to the
+  CertificateRequest the server would send.
+
+### 3.2 Against real clients
+
+- In CI (Linux), a test program serves the real core over TCP to:
+  - `openssl s_client` with each suite and each group (`-ciphersuites`, `-groups`);
+  - `openssl s_client -sess_out` and then `-sess_in` (resumption);
+  - `-alpn h2,http/1.1`, and `-servername` for each SNI case;
+  - curl over HTTP/1.1 and HTTP/2 to httpserver through `ceetls_web`;
+  - h2load against httpserver: 10 000 requests, 100 streams.
+
+  Every case must connect, exchange data and close cleanly.
+- **Chrome and Firefox** by hand, against httpserver's hello example on HTTPS, with the result recorded in §6.
+  Their own test suites are out of reach.
+- **The differential test grows:** OpenSSL's server and ceetls's server answer the same ClientHello (a fixed
+  random, through `Entropy`). Both must choose the same suite, group and ALPN, and alert on the same malformed
+  inputs.
+
+### 3.3 Fuzzing
+
+- A fuzz target feeds arbitrary bytes to `ServerConnection.feed`: whole records, ClientHellos with mutated
+  extensions, and later flights.
+- Its corpus seeds are the trace flights and every `openssl s_client` ClientHello from §3.2.
+- The invariants:
+  - no panic, no allocation failure turned into a panic, and no loop;
+  - every input ends in progress, an alert, or a wait for more bytes;
+  - never more than 64 KiB of handshake input is held.
+- It runs through whatever fuzzing `ceesafec` offers (to be checked when the work starts). If there is none, a
+  seeded generator in a `@test` runs a million inputs.
+- tlsfuzzer's TLS 1.3 server scripts are run once by hand against the test program, and the results are recorded.
+
+### 3.4 Constant time
+
+- The scan and the timing test cover the new secret-dependent code:
+  - the record AEAD's open (a failure must not time differently by where the tag differs);
+  - the Finished and binder comparisons;
+  - ticket opening.
+- Padding removal (finding the last non-zero byte of a record's plaintext) reads the whole plaintext, so its time
+  depends on the record's length only, the leak RFC 8446 §5.4 discusses.
+
+## 4. Questions for the owner
+
+1. **0-RTT.** Early data can be replayed (RFC 8446 §8). Accepting it safely needs an anti-replay store, and the
+   application has to know which requests are idempotent. *Recommended: none in stage 2. The server refuses early
+   data and resumes with a full key exchange. Revisit with QUIC in stage 4, where HTTP/3 clients use it.*
+2. **Where `ceetls_web` lives.** It could be a second package in this repository (`web/`), or a third provider
+   package inside CeeSafe.Web next to web_tls. *Recommended: this repository until stage 3's ADR settles how
+   web_tls chooses its provider, so ceetls can change without a CeeSafe.Web release.*
+3. **What "byte for byte" means for RFC 8448.** ADR 0001's done criterion cannot be met as written. The traces'
+   server signs with RSA-PSS, which is randomised, and its ticket is private, so no server reproduces them alone.
+   *Recommended: as §3.1 says. Every server byte is reproduced, with the signature and the ticket replayed through
+   the signer and ticket interfaces. §4 is reproduced up to the early data, and §6 waits for stage 3.*
+4. **The default suite order.** *Recommended: AES-128-GCM first (the CPU's instructions where there are any; RFC
+   8446's mandatory suite), then ChaCha20-Poly1305, then AES-256-GCM. A server without AES instructions should
+   put ChaCha20-Poly1305 first, and `setCipherSuites13` lets it.*
+5. **CeeSafe ADR 0324 (the value barrier).** *Recommended: stage 2 does not wait for it. Its record and handshake
+   code uses `ConstantTime.equal`, which ADR 0324 would move onto the barrier with no change to ceetls, and the
+   CI scan covers the new functions. ceetls takes up the barrier when it ships.*
+
+## 5. Estimate
+
+2 to 3 weeks, as ADR 0001 says:
+
+| Part | Time |
+|---|---|
+| Record layer and key schedule | 3 days |
+| Handshake, HelloRetryRequest and compatibility mode, against RFC 8448 §3, §5 and §7 | 5 days |
+| Tickets and PSK | 2 days |
+| Certificates and PEM | 1 day |
+| `ceetls_web` and httpserver | 2 days |
+| Interop, fuzzing, timing | 3 days |
+
+The risk is in interop: what real clients send that the RFC allows and the traces do not show.
+
+## 6. Progress
+
+(Entries as the work lands, as in ADR 0001 §6.)
