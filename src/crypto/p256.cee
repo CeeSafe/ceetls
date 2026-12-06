@@ -1,0 +1,483 @@
+// P-256 (NIST secp256r1; SEC 1, FIPS 186-5): its field, its scalars, its points, and ECDH.
+//
+// Both moduli, the field's p and the group order n, use Montgomery arithmetic on four 64-bit limbs (CIOS), with
+// `wrappingMul` and `mulHigh` for products and the full adder's bit formulas for carries and borrows: no branch on
+// a secret, and no `+`, `-` or `*` on one (the package's rule, ADR 0001 §6). Points are projective (X : Y : Z) and
+// use the complete formulas of Renes, Costello and Batina (2016), algorithms 4 and 6 for a = -3, which have no
+// exceptional case: the point at infinity and P + P need no branch. A scalar multiplication is 64 windows of 4
+// bits, each a table lookup that reads all 16 entries and keeps one by a mask. Nothing allocates.
+
+/// p = 2^256 - 2^224 + 2^192 + 2^96 - 1, least significant limb first.
+const P256_P: [u64; 4] = [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001];
+/// -p^-1 mod 2^64.
+const P256_P0: u64 = 1;
+/// 2^512 mod p: `montMul(x, R2)` puts x in Montgomery form.
+const P256_R2P: [u64; 4] = [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd];
+/// 2^256 mod p: 1 in Montgomery form.
+const P256_ONE_P: [u64; 4] = [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe];
+/// p - 2, the exponent of an inverse.
+const P256_P_MINUS_2: [u64; 4] = [0xfffffffffffffffd, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001];
+/// The curve's b, in Montgomery form.
+const P256_B: [u64; 4] = [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834];
+/// The base point's coordinates, in Montgomery form.
+const P256_GX: [u64; 4] = [0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6];
+const P256_GY: [u64; 4] = [0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85];
+
+/// n, the order of the base point.
+const P256_N: [u64; 4] = [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000];
+/// -n^-1 mod 2^64.
+const P256_N0: u64 = 0xccd1c8aaee00bc4f;
+/// 2^512 mod n.
+const P256_R2N: [u64; 4] = [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620];
+/// 2^256 mod n: 1 in Montgomery form.
+const P256_ONE_N: [u64; 4] = [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff];
+/// n - 2.
+const P256_N_MINUS_2: [u64; 4] = [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000];
+
+// ---- Limb arithmetic ----
+
+/// a + b·c + d, as (low, high): at most (2^64 - 1)^2 + 2(2^64 - 1) = 2^128 - 1, so it fits.
+fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let p = b.wrappingMul(c);
+    var hi = b.mulHigh(c);
+    let s1 = p.wrappingAdd(a);
+    hi = hi.wrappingAdd(carryOut(p, a, s1));
+    let s2 = s1.wrappingAdd(d);
+    hi = hi.wrappingAdd(carryOut(s1, d, s2));
+    return (s2, hi);
+}
+
+/// a + b + carry (carry 0 or 1), as (sum, carry out).
+fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let s1 = a.wrappingAdd(b);
+    let c1 = carryOut(a, b, s1);
+    let s2 = s1.wrappingAdd(carry);
+    let c2 = carryOut(s1, carry, s2);
+    return (s2, c1 | c2);
+}
+
+/// The borrow out of `a - b`, whose 64-bit difference is `d`: 0 or 1.
+fn borrowOut(a: u64, b: u64, d: u64) -> u64 => ((~a & b) | (~(a ^ b) & d)) >> 63;
+
+/// a - b - borrowIn (0 or 1), as (difference, borrow out).
+fn sbb(a: u64, b: u64, borrowIn: u64) -> (u64, u64) {
+    let d1 = a.wrappingSub(b);
+    let b1 = borrowOut(a, b, d1);
+    let d2 = d1.wrappingSub(borrowIn);
+    let b2 = borrowOut(d1, borrowIn, d2);
+    return (d2, b1 | b2);
+}
+
+/// `a` where `mask` is all ones, `b` where it is zero.
+fn select4(mask: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] => [
+    (a[0] & mask) | (b[0] & ~mask),
+    (a[1] & mask) | (b[1] & ~mask),
+    (a[2] & mask) | (b[2] & ~mask),
+    (a[3] & mask) | (b[3] & ~mask),
+];
+
+/// All ones when `x` is 0, else 0.
+fn zeroMask(x: u64) -> u64 => 0u64.wrappingSub(((x | 0u64.wrappingSub(x)) >> 63) ^ 1);
+
+/// All ones when the four limbs are 0, else 0.
+fn isZero4(a: [u64; 4]) -> u64 => zeroMask(a[0] | a[1] | a[2] | a[3]);
+
+/// a - m when a is at least m (with `top`, a's bit 256, 0 or 1), else a: for a below 2m.
+fn reduceOnce(a: [u64; 4], top: u64, m: [u64; 4]) -> [u64; 4] {
+    let (d0, b0) = sbb(a[0], m[0], 0);
+    let (d1, b1) = sbb(a[1], m[1], b0);
+    let (d2, b2) = sbb(a[2], m[2], b1);
+    let (d3, b3) = sbb(a[3], m[3], b2);
+    // Keep the difference when there was a bit 256 or no borrow.
+    let take = 0u64.wrappingSub(top | (b3 ^ 1));
+    return select4(take, [d0, d1, d2, d3], a);
+}
+
+/// a · b · 2^-256 mod m (Montgomery multiplication, CIOS), for a and b below m; `m0` is -m^-1 mod 2^64.
+fn montMul(a: [u64; 4], b: [u64; 4], m: [u64; 4], m0: u64) -> [u64; 4] {
+    var t = [0u64; 6];
+    for (i in 0..4usize) {
+        // t += a · b[i]
+        var c: u64 = 0;
+        for (j in 0..4usize) {
+            let (lo, hi) = mac(t[j], a[j], b[i], c);
+            t[j] = lo;
+            c = hi;
+        }
+        let (s4, c4) = adc(t[4], c, 0);
+        t[4] = s4;
+        t[5] = c4;
+        // t = (t + q · m) / 2^64, with q chosen so that the low limb is 0
+        let q = t[0].wrappingMul(m0);
+        let (zero, h0) = mac(t[0], q, m[0], 0);
+        c = h0;
+        for (j in 1..4usize) {
+            let (lo, hi) = mac(t[j], q, m[j], c);
+            t[j - 1] = lo;
+            c = hi;
+        }
+        let (s3, c3) = adc(t[4], c, 0);
+        t[3] = s3;
+        t[4] = t[5].wrappingAdd(c3);
+    }
+    let r = reduceOnce([t[0], t[1], t[2], t[3]], t[4], m);
+    Secret.wipe(mut t);
+    return r;
+}
+
+/// a + b mod m, for a and b below m.
+fn modAdd(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (s0, c0) = adc(a[0], b[0], 0);
+    let (s1, c1) = adc(a[1], b[1], c0);
+    let (s2, c2) = adc(a[2], b[2], c1);
+    let (s3, c3) = adc(a[3], b[3], c2);
+    return reduceOnce([s0, s1, s2, s3], c3, m);
+}
+
+/// a - b mod m, for a and b below m.
+fn modSub(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (d0, b0) = sbb(a[0], b[0], 0);
+    let (d1, b1) = sbb(a[1], b[1], b0);
+    let (d2, b2) = sbb(a[2], b[2], b1);
+    let (d3, b3) = sbb(a[3], b[3], b2);
+    // Add m back when it borrowed.
+    let mask = 0u64.wrappingSub(b3);
+    let (e0, k0) = adc(d0, m[0] & mask, 0);
+    let (e1, k1) = adc(d1, m[1] & mask, k0);
+    let (e2, k2) = adc(d2, m[2] & mask, k1);
+    let (e3, k3) = adc(d3, m[3] & mask, k2);
+    return [e0, e1, e2, e3];
+}
+
+/// a^e in Montgomery form (`one` is 1 in that form). The exponent is public (p - 2 or n - 2): its bits choose the
+/// products, and a's value chooses nothing.
+fn montPow(a: [u64; 4], e: [u64; 4], m: [u64; 4], m0: u64, one: [u64; 4]) -> [u64; 4] {
+    var r = one;
+    var limb: usize = 4;
+    while (limb > 0) {
+        limb -= 1;
+        var bit: u64 = 64;
+        while (bit > 0) {
+            bit -= 1;
+            r = montMul(r, r, m, m0);
+            if (((e[limb] >> bit) & 1) == 1) {
+                r = montMul(r, a, m, m0);
+            }
+        }
+    }
+    return r;
+}
+
+/// Whether a < m, as all ones or 0.
+fn lessMask(a: [u64; 4], m: [u64; 4]) -> u64 {
+    let (d0, b0) = sbb(a[0], m[0], 0);
+    let (d1, b1) = sbb(a[1], m[1], b0);
+    let (d2, b2) = sbb(a[2], m[2], b1);
+    let (d3, b3) = sbb(a[3], m[3], b2);
+    return 0u64.wrappingSub(b3);
+}
+
+/// The 32 big-endian bytes at `at` of `s`, as limbs.
+fn limbsFromBytes(s: Slice<u8>, at: usize) -> [u64; 4] => [
+    s.readBE<u64>(at + 24),
+    s.readBE<u64>(at + 16),
+    s.readBE<u64>(at + 8),
+    s.readBE<u64>(at),
+];
+
+/// The limbs as 32 big-endian bytes, written at `at` of `out`.
+fn limbsToBytes(a: [u64; 4], out: SliceMut<u8>, at: usize) {
+    out.writeBE(at, a[3]);
+    out.writeBE(at + 8, a[2]);
+    out.writeBE(at + 16, a[1]);
+    out.writeBE(at + 24, a[0]);
+}
+
+// ---- The field ----
+
+fn fpMul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => montMul(a, b, P256_P, P256_P0);
+fn fpSquare(a: [u64; 4]) -> [u64; 4] => montMul(a, a, P256_P, P256_P0);
+fn fpAdd(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => modAdd(a, b, P256_P);
+fn fpSub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => modSub(a, b, P256_P);
+fn fpToMont(a: [u64; 4]) -> [u64; 4] => montMul(a, P256_R2P, P256_P, P256_P0);
+fn fpFromMont(a: [u64; 4]) -> [u64; 4] => montMul(a, [1, 0, 0, 0], P256_P, P256_P0);
+/// 1 / a (0 for 0), by Fermat.
+fn fpInvert(a: [u64; 4]) -> [u64; 4] => montPow(a, P256_P_MINUS_2, P256_P, P256_P0, P256_ONE_P);
+
+// ---- The scalars, modulo n ----
+
+fn fnMul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => montMul(a, b, P256_N, P256_N0);
+fn fnAdd(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => modAdd(a, b, P256_N);
+fn fnToMont(a: [u64; 4]) -> [u64; 4] => montMul(a, P256_R2N, P256_N, P256_N0);
+fn fnFromMont(a: [u64; 4]) -> [u64; 4] => montMul(a, [1, 0, 0, 0], P256_N, P256_N0);
+/// 1 / a mod n (0 for 0), by Fermat; a and the result in Montgomery form.
+fn fnInvert(a: [u64; 4]) -> [u64; 4] => montPow(a, P256_N_MINUS_2, P256_N, P256_N0, P256_ONE_N);
+
+/// a mod n, for a below 2^256 (and so below 2n).
+fn fnReduce(a: [u64; 4]) -> [u64; 4] => reduceOnce(a, 0, P256_N);
+
+// ---- Points ----
+
+/// A point in projective coordinates (X : Y : Z), each in Montgomery form; (0 : 1 : 0) is the point at infinity.
+struct ProjectivePoint {
+    x: [u64; 4];
+    y: [u64; 4];
+    z: [u64; 4];
+
+    fn infinity() -> ProjectivePoint => ProjectivePoint { x: [0u64; 4], y: P256_ONE_P, z: [0u64; 4] };
+
+    fn generator() -> ProjectivePoint => ProjectivePoint { x: P256_GX, y: P256_GY, z: P256_ONE_P };
+}
+
+/// P + Q: Renes, Costello and Batina (2016), algorithm 4 (complete addition, a = -3), step by step.
+fn pointAdd(p: ProjectivePoint, q: ProjectivePoint) -> ProjectivePoint {
+    var t0 = fpMul(p.x, q.x);
+    var t1 = fpMul(p.y, q.y);
+    var t2 = fpMul(p.z, q.z);
+    var t3 = fpAdd(p.x, p.y);
+    var t4 = fpAdd(q.x, q.y);
+    t3 = fpMul(t3, t4);
+    t4 = fpAdd(t0, t1);
+    t3 = fpSub(t3, t4);
+    t4 = fpAdd(p.y, p.z);
+    var x3 = fpAdd(q.y, q.z);
+    t4 = fpMul(t4, x3);
+    x3 = fpAdd(t1, t2);
+    t4 = fpSub(t4, x3);
+    x3 = fpAdd(p.x, p.z);
+    var y3 = fpAdd(q.x, q.z);
+    x3 = fpMul(x3, y3);
+    y3 = fpAdd(t0, t2);
+    y3 = fpSub(x3, y3);
+    var z3 = fpMul(P256_B, t2);
+    x3 = fpSub(y3, z3);
+    z3 = fpAdd(x3, x3);
+    x3 = fpAdd(x3, z3);
+    z3 = fpSub(t1, x3);
+    x3 = fpAdd(t1, x3);
+    y3 = fpMul(P256_B, y3);
+    t1 = fpAdd(t2, t2);
+    t2 = fpAdd(t1, t2);
+    y3 = fpSub(y3, t2);
+    y3 = fpSub(y3, t0);
+    t1 = fpAdd(y3, y3);
+    y3 = fpAdd(t1, y3);
+    t1 = fpAdd(t0, t0);
+    t0 = fpAdd(t1, t0);
+    t0 = fpSub(t0, t2);
+    t1 = fpMul(t4, y3);
+    t2 = fpMul(t0, y3);
+    y3 = fpMul(x3, z3);
+    y3 = fpAdd(y3, t2);
+    x3 = fpMul(t3, x3);
+    x3 = fpSub(x3, t1);
+    z3 = fpMul(t4, z3);
+    t1 = fpMul(t3, t0);
+    z3 = fpAdd(z3, t1);
+    return ProjectivePoint { x: x3, y: y3, z: z3 };
+}
+
+/// 2P: Renes, Costello and Batina (2016), algorithm 6 (doubling, a = -3), step by step.
+fn pointDouble(p: ProjectivePoint) -> ProjectivePoint {
+    var t0 = fpSquare(p.x);
+    var t1 = fpSquare(p.y);
+    var t2 = fpSquare(p.z);
+    var t3 = fpMul(p.x, p.y);
+    t3 = fpAdd(t3, t3);
+    var z3 = fpMul(p.x, p.z);
+    z3 = fpAdd(z3, z3);
+    var y3 = fpMul(P256_B, t2);
+    y3 = fpSub(y3, z3);
+    var x3 = fpAdd(y3, y3);
+    y3 = fpAdd(x3, y3);
+    x3 = fpSub(t1, y3);
+    y3 = fpAdd(t1, y3);
+    y3 = fpMul(x3, y3);
+    x3 = fpMul(x3, t3);
+    t3 = fpAdd(t2, t2);
+    t2 = fpAdd(t2, t3);
+    z3 = fpMul(P256_B, z3);
+    z3 = fpSub(z3, t2);
+    z3 = fpSub(z3, t0);
+    t3 = fpAdd(z3, z3);
+    z3 = fpAdd(z3, t3);
+    t3 = fpAdd(t0, t0);
+    t0 = fpAdd(t3, t0);
+    t0 = fpSub(t0, t2);
+    t0 = fpMul(t0, z3);
+    y3 = fpAdd(y3, t0);
+    t0 = fpMul(p.y, p.z);
+    t0 = fpAdd(t0, t0);
+    z3 = fpMul(t0, z3);
+    x3 = fpSub(x3, z3);
+    z3 = fpMul(t0, t1);
+    z3 = fpAdd(z3, z3);
+    z3 = fpAdd(z3, z3);
+    return ProjectivePoint { x: x3, y: y3, z: z3 };
+}
+
+/// k·P for a scalar of four limbs (any value below 2^256), in 64 windows of 4 bits from the top: four doublings,
+/// then the addition of the table's entry for the window, read by a mask from all 16 entries.
+fn scalarMul(k: [u64; 4], p: ProjectivePoint) -> ProjectivePoint {
+    var table = [ProjectivePoint.infinity(); 16];
+    table[1] = p;
+    for (i in 2..16usize) {
+        table[i] = pointAdd(table[i - 1], p);
+    }
+    var r = ProjectivePoint.infinity();
+    var window: usize = 64;
+    while (window > 0) {
+        window -= 1;
+        r = pointDouble(pointDouble(pointDouble(pointDouble(r))));
+        let digit = (k[window / 16] >> ((window % 16) * 4) as u64) & 15;
+        var chosen = ProjectivePoint.infinity();
+        for (i in 0..16usize) {
+            let mask = zeroMask(digit ^ (i as u64));
+            chosen.x = select4(mask, table[i].x, chosen.x);
+            chosen.y = select4(mask, table[i].y, chosen.y);
+            chosen.z = select4(mask, table[i].z, chosen.z);
+        }
+        r = pointAdd(r, chosen);
+    }
+    Secret.wipe(mut table);
+    return r;
+}
+
+/// The affine coordinates (Montgomery form) of `p`, and all ones when it is the point at infinity (then they are
+/// 0 and 0).
+fn toAffine(p: ProjectivePoint) -> ([u64; 4], [u64; 4], u64) {
+    let zInverse = fpInvert(p.z);
+    return (fpMul(p.x, zInverse), fpMul(p.y, zInverse), isZero4(p.z));
+}
+
+/// Whether (x, y), in Montgomery form, is on the curve: y² = x³ - 3x + b.
+fn onCurve(x: [u64; 4], y: [u64; 4]) -> bool {
+    let left = fpSquare(y);
+    let x3 = fpMul(fpSquare(x), x);
+    let threeX = fpAdd(fpAdd(x, x), x);
+    let right = fpAdd(fpSub(x3, threeX), P256_B);
+    return isZero4([left[0] ^ right[0], left[1] ^ right[1], left[2] ^ right[2], left[3] ^ right[3]]) != 0;
+}
+
+// ---- Keys ----
+
+/// A P-256 public key: a point on the curve other than the point at infinity, checked when it is made.
+public struct P256PublicKey {
+    x: [u64; 4]; // Montgomery form
+    y: [u64; 4];
+
+    /// The key of an uncompressed point (SEC 1 §2.3.4): 0x04, then x and y as 32 big-endian bytes each. Null for
+    /// any other length or first byte (a compressed point among them: TLS 1.3 sends uncompressed ones only), for a
+    /// coordinate not below p, and for a point not on the curve.
+    public fn fromBytes(bytes: Slice<u8>) -> P256PublicKey? {
+        if (bytes.length != 65 || bytes[0] != 4) {
+            return null;
+        }
+        let x = limbsFromBytes(bytes, 1);
+        let y = limbsFromBytes(bytes, 33);
+        if (lessMask(x, P256_P) == 0 || lessMask(y, P256_P) == 0) {
+            return null;
+        }
+        let key = P256PublicKey { x: fpToMont(x), y: fpToMont(y) };
+        if (!onCurve(key.x, key.y)) {
+            return null;
+        }
+        return key;
+    }
+
+    /// The uncompressed point: 0x04, x and y.
+    public fn toBytes(borrow this) -> [u8; 65] {
+        var out = [0u8; 65];
+        out[0] = 4;
+        limbsToBytes(fpFromMont(this.x), mut out[..], 1);
+        limbsToBytes(fpFromMont(this.y), mut out[..], 33);
+        return out;
+    }
+
+    fn point(borrow this) -> ProjectivePoint => ProjectivePoint { x: this.x, y: this.y, z: P256_ONE_P };
+
+    /// Whether `signature`, 64 bytes r ‖ s (IEEE P1363), is this key's over `digest`, a hash of any length (its
+    /// leftmost 256 bits are used). False for any other length, and for r or s not from 1 to n - 1.
+    public fn verify(borrow this, digest: Slice<u8>, signature: Slice<u8>) -> bool {
+        if (signature.length != 64) {
+            return false;
+        }
+        return ecdsaVerify(this.point(), digest, limbsFromBytes(signature, 0), limbsFromBytes(signature, 32));
+    }
+
+    /// Whether `der`, a DER `ECDSA-Sig-Value` (SEQUENCE of two INTEGERs), is this key's signature over `digest`.
+    /// The encoding must be DER exactly: short lengths, minimal integers, nothing after; BER's other forms are
+    /// refused.
+    public fn verifyDer(borrow this, digest: Slice<u8>, der: Slice<u8>) -> bool {
+        let raw = P256.signatureFromDer(der) ?? { return false; };
+        return this.verify(digest, raw[..]);
+    }
+}
+
+/// A P-256 private key: a scalar from 1 to n - 1, wiped when the value is dropped. ECDH, and ECDSA signing (the
+/// arithmetic in ecdsa.cee).
+public struct P256PrivateKey {
+    d: [u64; 4]; // plain, not Montgomery form
+
+    /// A new key from the system's random source (32 random bytes, drawn again while they are 0 or not below n);
+    /// null where there is no source.
+    public fn generate() -> P256PrivateKey? {
+        var bytes = [0u8; 32];
+        while (true) {
+            if (Random.fill(mut bytes[..]).isErr()) {
+                return null;
+            }
+            let key = P256PrivateKey.fromBytes(bytes[..]);
+            if (key.isSome()) {
+                Secret.wipe(mut bytes);
+                return key;
+            }
+        }
+        return null;
+    }
+
+    /// The key of a 32-byte big-endian scalar; null unless there are 32 bytes and the scalar is from 1 to n - 1.
+    public fn fromBytes(bytes: Slice<u8>) -> P256PrivateKey? {
+        if (bytes.length != 32) {
+            return null;
+        }
+        var d = limbsFromBytes(bytes, 0);
+        // Whether the scalar is valid says nothing of it beyond what the caller learns anyway.
+        let valid = lessMask(d, P256_N) & ~isZero4(d);
+        if (valid == 0) {
+            Secret.wipe(mut d);
+            return null;
+        }
+        let key = P256PrivateKey { d: d };
+        Secret.wipe(mut d);
+        return key;
+    }
+
+    /// The public key: d·G.
+    public fn publicKey(borrow this) -> P256PublicKey {
+        let (x, y, infinity) = toAffine(scalarMul(this.d, ProjectivePoint.generator()));
+        return P256PublicKey { x: x, y: y };
+    }
+
+    /// The ECDH shared secret (SEC 1 §3.3.1): the x coordinate of d·Q, 32 big-endian bytes. `peer` was checked
+    /// when it was made and d is from 1 to n - 1, so on this curve of prime order the product is never the point
+    /// at infinity.
+    public fn sharedSecret(borrow this, peer: borrow P256PublicKey) -> [u8; 32] {
+        let (x, y, infinity) = toAffine(scalarMul(this.d, peer.point()));
+        var out = [0u8; 32];
+        limbsToBytes(fpFromMont(x), mut out[..], 0);
+        return out;
+    }
+
+    /// ECDSA with SHA-256 (`ecdsa_secp256r1_sha256`): the signature of a SHA-256 digest, as r ‖ s, with RFC 6979's
+    /// deterministic nonce under HMAC-SHA-256.
+    public fn signSha256(borrow this, digest: [u8; 32]) -> [u8; 64] => ecdsaSign(this.d, digest[..], false);
+
+    /// ECDSA with SHA-384 on P-256: the signature of a SHA-384 digest (its leftmost 256 bits), as r ‖ s, with RFC
+    /// 6979's nonce under HMAC-SHA-384.
+    public fn signSha384(borrow this, digest: [u8; 48]) -> [u8; 64] => ecdsaSign(this.d, digest[..], true);
+
+    drop {
+        Secret.wipe(mut this.d);
+    }
+}

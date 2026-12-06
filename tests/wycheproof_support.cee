@@ -102,3 +102,41 @@ fn x25519WycheproofCase(publicKey: StringView, privateKey: StringView, shared: S
     let k = exchanged ?? { return false; };
     return ConstantTime.equal(expected.view(), k[..]);
 }
+
+/// P-256 ECDH of a case. Valid: the point is taken and the shared secret is `shared`. Invalid (a point off the
+/// curve, on another curve, compressed, or badly encoded): the point is refused. Acceptable (a compressed point):
+/// refused, or taken with the right secret. The private key is a big-endian number of any length.
+fn p256EcdhCase(publicKey: StringView, privateKey: StringView, shared: StringView, result: i32) -> bool {
+    let pub = unhex(publicKey);
+    let privBytes = unhex(privateKey);
+    var priv = [0u8; 32];
+    if (privBytes.length >= 32) {
+        priv[..].copyFrom(privBytes.view()[privBytes.length - 32..]);
+    } else {
+        priv[32 - privBytes.length..].copyFrom(privBytes.view());
+    }
+    let key = P256PrivateKey.fromBytes(priv[..]) ?? { return false; };
+    let peerOrNull = P256PublicKey.fromBytes(pub.view());
+    if (result == 2) {
+        return peerOrNull.isNull();
+    }
+    if (result == 1 && peerOrNull.isNull()) {
+        return true;
+    }
+    let peer = peerOrNull ?? { return false; };
+    let secret = key.sharedSecret(peer);
+    let expected = unhex(shared);
+    return ConstantTime.equal(expected.view(), secret[..]);
+}
+
+/// ECDSA P-256 with SHA-256 of a case: `verifyDer` (or `verify`, for P1363's r ‖ s) of `sig` over SHA-256(msg)
+/// under the uncompressed `publicKey` is `valid`.
+fn p256EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: bool, valid: bool) -> bool {
+    let pub = unhex(publicKey);
+    let key = P256PublicKey.fromBytes(pub.view()) ?? { return false; };
+    let m = unhex(msg);
+    let s = unhex(sig);
+    let digest = Sha256.of(m.view());
+    let accepted = if (der) key.verifyDer(digest[..], s.view()) else key.verify(digest[..], s.view());
+    return accepted == valid;
+}

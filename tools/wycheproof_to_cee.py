@@ -118,12 +118,45 @@ def x25519():
     (TESTS / "wycheproof_x25519.cee").write_text(header([name]) + tests_of("wycheproofX25519Cases", calls, 20))
 
 
+def p256():
+    calls_ecdh = []
+    name = "ecdh_secp256r1_ecpoint_test.json"
+    data = json.loads((VECTORS / name).read_text())
+    codes = {"valid": 0, "acceptable": 1, "invalid": 2}
+    for group in data["testGroups"]:
+        assert group["curve"] == "secp256r1" and group["encoding"] == "ecpoint", group
+        for t in group["tests"]:
+            calls_ecdh.append((t["tcId"], 'p256EcdhCase("%s", "%s", "%s", %d)' % (
+                t["public"], t["private"], t["shared"], codes[t["result"]])))
+    assert len(calls_ecdh) == data["numberOfTests"], name
+    sources = [name]
+    text = []
+    text.append(tests_of("wycheproofP256EcdhCases", calls_ecdh, 20))
+    for name, der, prefix in (("ecdsa_secp256r1_sha256_test.json", True, "wycheproofP256EcdsaDerCases"),
+                              ("ecdsa_secp256r1_sha256_p1363_test.json", False, "wycheproofP256EcdsaP1363Cases")):
+        data = json.loads((VECTORS / name).read_text())
+        calls = []
+        for group in data["testGroups"]:
+            assert group["sha"] == "SHA-256" and group["publicKey"]["curve"] == "secp256r1", group
+            for t in group["tests"]:
+                # No case of these sets is "acceptable": each is valid or invalid.
+                assert t["result"] in ("valid", "invalid"), t
+                calls.append((t["tcId"], 'p256EcdsaCase("%s", "%s", "%s", %s, %s)' % (
+                    group["publicKey"]["uncompressed"], t["msg"], t["sig"], "true" if der else "false",
+                    "true" if t["result"] == "valid" else "false")))
+        assert len(calls) == data["numberOfTests"], name
+        sources.append(name)
+        text.append(tests_of(prefix, calls, 20))
+    (TESTS / "wycheproof_p256.cee").write_text(header(sources) + "".join(text))
+
+
 GENERATED = ["tests/wycheproof_hkdf.cee", "tests/wycheproof_hmac_sha384.cee", "tests/wycheproof_chacha20_poly1305.cee",
-             "tests/wycheproof_x25519.cee"]
+             "tests/wycheproof_x25519.cee", "tests/wycheproof_p256.cee"]
 
 if __name__ == "__main__":
     hkdf()
     hmac_sha384()
     chacha20_poly1305()
     x25519()
+    p256()
     subprocess.run(["ceesafec", "fmt"] + GENERATED, cwd=ROOT, check=True)

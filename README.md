@@ -5,7 +5,8 @@ library does not already have. It is meant to stand beside OpenSSL, which CeeSaf
 CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
 
 **Status: stage 1 (the cryptography) under way.** Done: SHA-384, HMAC-SHA-384, HKDF (SHA-256 and SHA-384), TLS 1.3's
-HKDF-Expand-Label, ChaCha20, Poly1305, ChaCha20-Poly1305 and X25519. Next: P-256. The plan, accepted 2026-12-06, is in
+HKDF-Expand-Label, ChaCha20, Poly1305, ChaCha20-Poly1305, X25519, and P-256 ECDH and ECDSA: every primitive of
+stage 1. Next: stage 1's remaining checks (the OpenSSL differential test, the timing test, GCC's assembly scan). The plan, accepted 2026-12-06, is in
 [docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md). Until it has had outside review,
 do not use it to protect anything.
 

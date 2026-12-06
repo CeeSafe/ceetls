@@ -4,7 +4,8 @@
 It emits the package's C (`ceesafec build --emit c`), makes the named functions external so that `-O2` keeps them,
 compiles to assembly with each compiler given, at the flags `ceesafec build` uses (tooling.md §4: `-std=c11
 -ffp-contract=off -fno-math-errno -O2`), and lists every conditional branch, select and call in each function.
-A reader then checks that each one depends on a length, a counter or an index bound, never on a secret.
+A reader then checks that each conditional branch depends on a length, a counter, an index bound or a public
+constant, never on a secret. Selects (csel, cmov) are listed apart: they do not branch.
 
     python3 tools/asm_scan.py [--cc clang] [--cc gcc-14] [function ...]
 
@@ -29,12 +30,30 @@ DEFAULT = [
     "ceeF_chachaXor",
     "ceeF_aeadTag",
     "ceeM_12ConstantTime_equal",
+    "ceeF_feMul",
+    "ceeF_feSwap",
+    "ceeF_feToBytes",
+    "ceeF_x25519Ladder",
+    "ceeF_mac",
+    "ceeF_adc",
+    "ceeF_sbb",
+    "ceeF_reduceOnce",
+    "ceeF_montMul",
+    "ceeF_modAdd",
+    "ceeF_modSub",
+    "ceeF_pointAdd",
+    "ceeF_pointDouble",
+    "ceeF_scalarMul",
+    "ceeF_toAffine",
+    "ceeF_ecdsaSign",
 ]
 
-# Conditional branches, selects and calls: arm64 and x86-64.
-INTERESTING = re.compile(
-    r"\s+(b\.\w+|cbn?z|tbn?z|csel|csinc|csinv|csneg|csetm?|cinc|cinv|cneg|ccmp|ccmn|bl|"
-    r"j(?!mp\b)\w+|cmov\w+|set\w+|call\w*)\b")
+# Conditional branches (arm64, x86-64): what ADR 0001 §4 rules out on secrets.
+BRANCH = re.compile(r"\s+(b\.\w+|cbn?z|tbn?z|j(?!mp\b)\w+)\b")
+# Conditional selects and sets: constant-time on both (Arm lists CSEL among its data-independent-timing
+# instructions; x86's CMOV does not branch), so reported apart, for the record.
+SELECT = re.compile(r"\s+(csel|csinc|csinv|csneg|csetm?|cinc|cinv|cneg|ccmp|ccmn|cmov\w+|set\w+)\b")
+CALL = re.compile(r"\s+(bl|call\w*)\b")
 
 
 def functions_of(asm, name):
@@ -76,10 +95,17 @@ def main():
                 if body is None:
                     print("%s: not found (inlined everywhere, or renamed)" % name)
                     continue
-                hits = [l.strip() for l in body if INTERESTING.match(l)]
-                print("%s: %d lines, %d branches, selects and calls" % (name, len(body), len(hits)))
-                for h in hits:
-                    print("    " + h)
+                branches = [l.strip() for l in body if BRANCH.match(l)]
+                selects = [l.strip() for l in body if SELECT.match(l)]
+                calls = sorted(set(l.strip() for l in body if CALL.match(l)))
+                print("%s: %d lines, %d conditional branches, %d selects, %d callees" % (
+                    name, len(body), len(branches), len(selects), len(calls)))
+                for h in branches:
+                    print("    branch  " + h)
+                for h in selects:
+                    print("    select  " + h)
+                for h in calls:
+                    print("    call    " + h)
 
 
 if __name__ == "__main__":

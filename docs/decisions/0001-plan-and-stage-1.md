@@ -173,3 +173,34 @@ into a conditional jump. Measures:
   average of 76 was seen): they are to be measured again on an idle one before they are quoted.
   The interpreter is slow at X25519 (the 1 000-iteration test alone takes minutes there): `ceesafec test --interp`
   wants `--timeout 900`. Next: P-256.
+- 2026-12-06: P-256 ECDH and ECDSA, in `src/crypto/p256.cee` and `ecdsa.cee`: **every primitive of §2.3 is in.**
+  `P256PrivateKey` (`generate`, `fromBytes` for 1 ≤ d < n, `publicKey`, `sharedSecret`, `signSha256`,
+  `signSha384`; wiped on drop), `P256PublicKey` (`fromBytes` of an uncompressed point, checked to be on the curve
+  with coordinates below p; `toBytes`; `verify` for r ‖ s, `verifyDer` for DER), and `P256.signatureToDer` and
+  `signatureFromDer`, which takes exactly DER and nothing of BER. Compressed points are refused: TLS 1.3 sends
+  uncompressed ones only, and Wycheproof's ECDH set has no valid compressed case. As §2.3 says: Montgomery
+  arithmetic on four 64-bit limbs (CIOS, one implementation for p and for n), carries and borrows by the full
+  adder's bit formulas, the wrapping operations throughout. Points use the complete projective formulas of Renes,
+  Costello and Batina (2016, algorithms 4 and 6 for a = -3), so the point at infinity and P + P need no branch;
+  they were first checked in a Python model against affine arithmetic, exceptional cases included. A scalar
+  multiplication is 64 windows of 4 bits with a 16-entry table read whole and kept by a mask. Inverses are by
+  Fermat, over the public exponents p - 2 and n - 2. Nonces are RFC 6979's (HMAC_DRBG with HMAC-SHA-256 or
+  HMAC-SHA-384).
+  Tests: RFC 6979 A.2.5 (the key pair; the SHA-256 and SHA-384 signatures over "sample" and "test", byte for
+  byte, each also verified raw and as DER and refused when changed), the keys' and DER's refusals, ECDH between
+  generated keys, and Wycheproof's `ecdh_secp256r1_ecpoint` (355), `ecdsa_secp256r1_sha256` (484, DER) and
+  `ecdsa_secp256r1_sha256_p1363` (262) sets. The package has 138 tests; they pass compiled and interpreted (the
+  interpreter takes 27 minutes on 8 jobs, mostly P-256's 1 101 Wycheproof cases), and the allocation sweep is
+  clean (8 189 runs). Six mutations (the reduction's select, a step of the addition formula, the
+  table lookup's mask, DER's minimal-integer rule, the range check of s, RFC 6979's initial V) are each caught;
+  DER's needless-zero rule only by this package's own test, not by Wycheproof's set.
+  **§4:** `mac`, `adc`, `sbb`, `reduceOnce`, `modSub` have no branch and no select. Clang turns the mask in
+  `modAdd`'s reduction back into `cmp`/`csel`: a select, not a branch, and constant-time on arm64 (Arm lists CSEL
+  among its data-independent-timing instructions) and on x86-64 (CMOV). The table lookup becomes NEON `bit`. The
+  remaining branches are loop counters, the bits of the public exponents, the lengths, and in `ecdsaSign` the
+  rejection of a nonce candidate out of range (RFC 6979 §3.2 h.3) and the r = 0 and s = 0 checks on the
+  signature's own values. `tools/asm_scan.py` now lists conditional branches and selects apart, and scans every
+  primitive by default. So far no optimisation barrier is needed (§4 item 2): clang has not turned a mask into a
+  branch anywhere. GCC's scan is still to do.
+  **Stage 1 is not done yet:** §3's differential test against OpenSSL and the dudect-style timing test, GCC's
+  scan, and speed measured on an idle machine remain. Next: those.

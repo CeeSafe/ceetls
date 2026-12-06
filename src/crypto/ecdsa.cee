@@ -1,0 +1,249 @@
+// ECDSA on P-256 (FIPS 186-5 §6.4, SEC 1 §4.1): signing with RFC 6979's deterministic nonces, verifying, and the
+// two signature encodings: the raw r ‖ s of IEEE P1363 (64 bytes) and the DER `ECDSA-Sig-Value` of X.509 and
+// TLS (RFC 5480, RFC 8446 §4.2.3). Nothing allocates.
+
+/// The leftmost 256 bits of a digest as an integer, reduced mod n (bits2int, then mod n: RFC 6979 §2.3.2 and
+/// §2.3.4). A digest shorter than 32 bytes is taken as it is, as a smaller number.
+fn digestToScalar(digest: Slice<u8>) -> [u64; 4] {
+    var bytes = [0u8; 32];
+    if (digest.length >= 32) {
+        bytes[..].copyFrom(digest[..32]);
+    } else {
+        bytes[32 - digest.length..].copyFrom(digest);
+    }
+    let e = fnReduce(limbsFromBytes(bytes[..], 0));
+    Secret.wipe(mut bytes);
+    return e;
+}
+
+/// HMAC of a ‖ b ‖ c ‖ d under `key`, with SHA-384 when `sha384`, else SHA-256, into `out` (48 or 32 bytes).
+fn hmacOfParts(
+    sha384: bool,
+    key: Slice<u8>,
+    a: Slice<u8>,
+    b: Slice<u8>,
+    c: Slice<u8>,
+    d: Slice<u8>,
+    out: SliceMut<u8>,
+) {
+    if (sha384) {
+        var h = HmacSha384.create(key);
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        h.update(d);
+        var t = h.finish();
+        out.copyFrom(t[..]);
+        Secret.wipe(mut t);
+    } else {
+        var h = HmacSha256.create(key);
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        h.update(d);
+        var t = h.finish();
+        out.copyFrom(t[..]);
+        Secret.wipe(mut t);
+    }
+}
+
+/// RFC 6979 §3.2's HMAC_DRBG, for P-256 (qlen = 256) with HMAC-SHA-256 or HMAC-SHA-384: K, V and their length.
+struct NonceGenerator {
+    k: [u8; 48];
+    v: [u8; 48];
+    length: usize; // 32 or 48
+    sha384: bool;
+
+    /// Steps b to g: seeded with the key x and the digest's bits2octets.
+    fn create(sha384: bool, x: Slice<u8>, h1: Slice<u8>) -> NonceGenerator {
+        let length: usize = if (sha384) 48 else 32;
+        var g = NonceGenerator { k: [0u8; 48], v: [0u8; 48], length: length, sha384: sha384 };
+        g.v[..length].fill(1);
+        let zero = [0u8];
+        let one = [1u8];
+        g.update(zero[..], x, h1);
+        g.update(one[..], x, h1);
+        return g;
+    }
+
+    /// K = HMAC_K(V ‖ separator ‖ x ‖ h1); V = HMAC_K(V). With empty x and h1, the step that follows a refused k.
+    fn update(borrow mut this, separator: Slice<u8>, x: Slice<u8>, h1: Slice<u8>) {
+        var newK = [0u8; 48];
+        let n = this.length;
+        let empty: Slice<u8> = [];
+        hmacOfParts(this.sha384, this.k[..n], this.v[..n], separator, x, h1, mut newK[..n]);
+        this.k = newK;
+        var newV = [0u8; 48];
+        hmacOfParts(this.sha384, this.k[..n], this.v[..n], empty, empty, empty, mut newV[..n]);
+        this.v = newV;
+        Secret.wipe(mut newK);
+        Secret.wipe(mut newV);
+    }
+
+    /// Step h: the next candidate: V = HMAC_K(V), its leftmost 256 bits as an integer (hlen ≥ qlen here, so one
+    /// V is enough). The caller keeps it if it is from 1 to n - 1, else calls `reject` and asks again.
+    fn candidate(borrow mut this) -> [u64; 4] {
+        let n = this.length;
+        let empty: Slice<u8> = [];
+        var newV = [0u8; 48];
+        hmacOfParts(this.sha384, this.k[..n], this.v[..n], empty, empty, empty, mut newV[..n]);
+        this.v = newV;
+        Secret.wipe(mut newV);
+        return limbsFromBytes(this.v[..], 0);
+    }
+
+    /// K = HMAC_K(V ‖ 0x00); V = HMAC_K(V).
+    fn reject(borrow mut this) {
+        let zero = [0u8];
+        let empty: Slice<u8> = [];
+        this.update(zero[..], empty, empty);
+    }
+
+    drop {
+        Secret.wipe(mut this.k);
+        Secret.wipe(mut this.v);
+    }
+}
+
+/// Signs: (r, s) as 64 bytes r ‖ s, with RFC 6979's nonce under HMAC-SHA-384 when `sha384`, else HMAC-SHA-256.
+fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool) -> [u8; 64] {
+    let e = digestToScalar(digest);
+    var x = [0u8; 32];
+    limbsToBytes(d, mut x[..], 0);
+    var h1 = [0u8; 32];
+    limbsToBytes(e, mut h1[..], 0);
+    var nonces = NonceGenerator.create(sha384, x[..], h1[..]);
+    let dMont = fnToMont(d);
+    let eMont = fnToMont(e);
+    var out = [0u8; 64];
+    while (true) {
+        var k = nonces.candidate();
+        // Whether a candidate is refused depends only on it, and the next one is independent of it.
+        if ((lessMask(k, P256_N) & ~isZero4(k)) == 0) {
+            nonces.reject();
+            continue;
+        }
+        let (rx, ry, infinity) = toAffine(scalarMul(k, ProjectivePoint.generator()));
+        let r = fnReduce(fpFromMont(rx));
+        // r and s are the signature: testing them for 0 reveals nothing more.
+        if (isZero4(r) != 0) {
+            nonces.reject();
+            continue;
+        }
+        // s = k^-1 (e + r d) mod n
+        let kInverse = fnInvert(fnToMont(k));
+        let rd = fnMul(fnToMont(r), dMont);
+        let s = fnFromMont(fnMul(kInverse, fnAdd(eMont, rd)));
+        Secret.wipe(mut k);
+        if (isZero4(s) != 0) {
+            nonces.reject();
+            continue;
+        }
+        limbsToBytes(r, mut out[..], 0);
+        limbsToBytes(s, mut out[..], 32);
+        break;
+    }
+    Secret.wipe(mut x);
+    return out;
+}
+
+/// Verifies (r, s) over a digest: r and s from 1 to n - 1, then R = (e·w)·G + (r·w)·Q with w = s^-1, and x(R)
+/// mod n = r. Everything here is public; the constant-time arithmetic is reused as it is.
+fn ecdsaVerify(q: ProjectivePoint, digest: Slice<u8>, r: [u64; 4], s: [u64; 4]) -> bool {
+    let inRange = lessMask(r, P256_N) & ~isZero4(r) & lessMask(s, P256_N) & ~isZero4(s);
+    if (inRange == 0) {
+        return false;
+    }
+    let e = digestToScalar(digest);
+    let w = fnInvert(fnToMont(s));
+    let u1 = fnFromMont(fnMul(fnToMont(e), w));
+    let u2 = fnFromMont(fnMul(fnToMont(r), w));
+    let point = pointAdd(scalarMul(u1, ProjectivePoint.generator()), scalarMul(u2, q));
+    let (x, y, infinity) = toAffine(point);
+    if (infinity != 0) {
+        return false;
+    }
+    let v = fnReduce(fpFromMont(x));
+    return isZero4([v[0] ^ r[0], v[1] ^ r[1], v[2] ^ r[2], v[3] ^ r[3]]) != 0;
+}
+
+/// The value of a DER INTEGER's content for ECDSA: positive, minimal, at most 32 bytes of value. Null for a
+/// negative number, a needless leading zero, an empty content or a value of more than 256 bits.
+fn derIntegerValue(content: Slice<u8>) -> [u64; 4]? {
+    if (content.length == 0 || content[0] >= 0x80) {
+        return null;
+    }
+    var start: usize = 0;
+    if (content[0] == 0) {
+        // A zero byte is there only to keep the next one's top bit from making the number negative.
+        if (content.length > 1 && content[1] < 0x80) {
+            return null;
+        }
+        start = 1;
+    }
+    let value = content[start..];
+    if (value.length > 32) {
+        return null;
+    }
+    var bytes = [0u8; 32];
+    bytes[32 - value.length..].copyFrom(value);
+    return limbsFromBytes(bytes[..], 0);
+}
+
+/// Writes `value` as a DER INTEGER at `at` of `out`; its length.
+fn derWriteInteger(value: Slice<u8>, out: SliceMut<u8>, at: usize) -> usize {
+    var start: usize = 0;
+    while (start < 31 && value[start] == 0) {
+        start += 1;
+    }
+    let pad: usize = if (value[start] >= 0x80) 1 else 0;
+    let length = 32 - start + pad;
+    out[at] = 0x02;
+    out[at + 1] = truncate<u8>(length);
+    out[at + 2] = 0;
+    out[at + 2 + pad..at + 2 + length].copyFrom(value[start..]);
+    return 2 + length;
+}
+
+/// The signature encodings.
+public struct P256 {
+    /// The DER `ECDSA-Sig-Value` of a 64-byte r ‖ s, written into `out` (72 bytes are always enough); its length.
+    /// Null when `raw` is not 64 bytes or `out` is shorter than 72.
+    public fn signatureToDer(raw: Slice<u8>, out: SliceMut<u8>) -> usize? {
+        if (raw.length != 64 || out.length < 72) {
+            return null;
+        }
+        let rLength = derWriteInteger(raw[..32], out, 2);
+        let sLength = derWriteInteger(raw[32..], out, 2 + rLength);
+        out[0] = 0x30;
+        out[1] = truncate<u8>(rLength + sLength);
+        return 2 + rLength + sLength;
+    }
+
+    /// The 64-byte r ‖ s of a DER `ECDSA-Sig-Value`; null unless it is exactly DER: a SEQUENCE of two INTEGERs,
+    /// each positive and minimal and at most 256 bits, with short-form lengths (every valid one is below 128) and
+    /// nothing after it.
+    public fn signatureFromDer(der: Slice<u8>) -> [u8; 64]? {
+        if (der.length < 8 || der[0] != 0x30 || der[1] >= 0x80 || (der[1] as usize) != der.length - 2) {
+            return null;
+        }
+        var at: usize = 2;
+        var raw = [0u8; 64];
+        for (half in 0..2usize) {
+            if (der.length - at < 2 || der[at] != 0x02 || der[at + 1] >= 0x80) {
+                return null;
+            }
+            let length = der[at + 1] as usize;
+            if (der.length - at - 2 < length) {
+                return null;
+            }
+            let value = derIntegerValue(der[at + 2..at + 2 + length]) ?? { return null; };
+            limbsToBytes(value, mut raw[..], 32 * half);
+            at += 2 + length;
+        }
+        if (at != der.length) {
+            return null;
+        }
+        return raw;
+    }
+}
