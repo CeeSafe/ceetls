@@ -334,3 +334,20 @@ The risk is in interop: what real clients send that the RFC allows and the trace
   - `setAlpn` now reports running out of memory.
   159 tests pass; the allocation sweep is clean (11 063 runs). Next: the SNI table and the remaining
   configuration (PEM loading), then `ceetls_web`.
+- 2026-12-07: certificates from PEM, and the SNI table (`src/tls/pem.cee`, `config.cee`).
+  - `ServerConfig.create(chainPem, keyPem)`, `reload`, `addName` and `removeName` work as §2.3 and web_tls do.
+    They fail with `TlsSetupError`.
+  - The key is P-256 in PKCS#8 or SEC 1, exactly one, with the named curve. Explicit parameters, P-384 and RSA
+    are `UnsupportedKey`.
+  - The leaf's SubjectPublicKeyInfo must hold the key's public point, or the result is `BadCertificate`.
+  - A block whose base64 is bad, or that does not end, fails the load (`BadPem`).
+  - The base64 is decoded without branches or tables on its characters, since it carries the key. The decoded
+    key's DER is wiped.
+  - The DER reader is `cp_tls`'s, credited in the file.
+  - The table matches an exact name first, in any case, then `*.` one label up, then the default.
+  - The test client checks that the leaf it receives is the one the configuration serves for its name, and
+    verifies the signature with that leaf's key. A configuration from PEM with an entry for the client's name
+    handshakes and resumes.
+  - The fixtures are OpenSSL-made test keys and certificates (`tests/vectors/pem`).
+  163 tests pass; the allocation sweep is clean (11 593 runs). Next: `ceetls_web`, the web_transport
+  `Acceptor` over the sans-I/O connection.

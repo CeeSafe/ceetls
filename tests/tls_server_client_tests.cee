@@ -200,7 +200,13 @@ fn connect(
     offer: Offer?,
 ) -> Result<Outcome, TestFailure> {
     let sha384 = suiteUsesSha384(suite);
-    let verifier = serverKey().publicKey();
+    // The certificate the configuration serves for the client's name, and the key that signs for it.
+    let served = config.get().certificateFor("example.com".bytes());
+    let verifier = match (borrow served.key) {
+        Some(k) => k.publicKey(),
+        null => { Check.fail("a replayed key")?; panic("unreachable"); }
+    };
+    let leaf = joined(served.chain[0].view(), []);
     var server = ServerConnection.create(config.clone());
 
     // The client's key share.
@@ -293,6 +299,8 @@ fn connect(
     Check.equalU64(messages[at] as u64, if (resumed) 20 else 11)?;
     if (!resumed) {
         let certEnd = at + messageLength(messages.view()[at..]);
+        // type(1), length(3), context(1), list length(3), then the leaf's length(3) and DER.
+        Check.equalBytes(messages.view()[at + 11..at + 11 + leaf.length], leaf.view())?;
         transcript.update(messages.view()[at..certEnd]);
         at = certEnd;
         var content = Vector<u8>.create();

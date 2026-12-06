@@ -613,7 +613,8 @@ public struct ServerConnection {
             }
         }
         this.pskAccepted = psk.isSome();
-        let scheme = if (c.certificate.key.isSome()) SCHEME_ECDSA_SECP256R1_SHA256 else c.certificate.replayScheme;
+        let certified = c.certificateFor(ch.serverName.view());
+        let scheme = if (certified.key.isSome()) SCHEME_ECDSA_SECP256R1_SHA256 else certified.replayScheme;
         if (!this.pskAccepted) {
             if (!ch.hasSchemes) {
                 return Err(TlsError.Alert(AlertDescription.MissingExtension));
@@ -780,7 +781,7 @@ public struct ServerConnection {
         this.transcript.update(flight.bytes.view()[..eeEnd]);
 
         if (!this.pskAccepted) {
-            this.writeCertificate(mut flight, c, scheme)?;
+            this.writeCertificate(mut flight, certified, scheme)?;
         }
         let finishedAt = flight.bytes.length;
 
@@ -805,7 +806,7 @@ public struct ServerConnection {
     fn writeCertificate(
         borrow mut this,
         flight: borrow mut Writer,
-        c: borrow ServerConfig,
+        certified: borrow CertifiedKey,
         scheme: u16,
     ) -> Result<void, TlsError> {
         let start = flight.bytes.length;
@@ -813,7 +814,7 @@ public struct ServerConnection {
         let certAt = memory(flight.open(3))?;
         memory(flight.u8(0))?; // certificate_request_context
         let list = memory(flight.open(3))?;
-        for (der in c.certificate.chain.view()) {
+        for (der in certified.chain.view()) {
             let entry = memory(flight.open(3))?;
             memory(flight.put(der.view()))?;
             flight.close(entry, 3);
@@ -837,7 +838,7 @@ public struct ServerConnection {
         let cvAt = memory(flight.open(3))?;
         memory(flight.u16(scheme))?;
         let sig = memory(flight.open(2))?;
-        match (borrow c.certificate.key) {
+        match (borrow certified.key) {
             Some(k) => {
                 let raw = k.signSha256(Sha256.of(content.view()));
                 var der = [0u8; 72];
@@ -846,7 +847,7 @@ public struct ServerConnection {
                 };
                 memory(flight.put(der[..n]))?;
             }
-            null => { memory(flight.put(c.certificate.replaySignature.view()))?; }
+            null => { memory(flight.put(certified.replaySignature.view()))?; }
         }
         flight.close(sig, 2);
         flight.close(cvAt, 3);

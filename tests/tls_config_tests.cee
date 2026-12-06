@@ -1,0 +1,189 @@
+// The server's configuration: base64 and PEM, the keys and certificates it takes and refuses (ADR 0002 §2.3), and
+// the SNI table.
+
+fn decoded(text: StringView) -> Vector<u8>? {
+    var out = Vector<u8>.create();
+    if (!decodeBase64(text.bytes(), mut out)!) {
+        return null;
+    }
+    return out;
+}
+
+@test
+fn base64Decoding() -> Result<void, TestFailure> {
+    // RFC 4648 §10, with a line break and spaces.
+    Check.equalBytes((decoded("") ?? { return Check.fail("empty"); }).view(), [])?;
+    Check.equalBytes((decoded("Zg==") ?? { return Check.fail("f"); }).view(), "f".bytes())?;
+    Check.equalBytes((decoded("Zm8=") ?? { return Check.fail("fo"); }).view(), "fo".bytes())?;
+    Check.equalBytes((decoded("Zm9v") ?? { return Check.fail("foo"); }).view(), "foo".bytes())?;
+    Check.equalBytes((decoded("Zm9v\r\nYmFy") ?? { return Check.fail("foobar"); }).view(), "foobar".bytes())?;
+    Check.equalBytes((decoded(" Zm9vYg== ") ?? { return Check.fail("foob"); }).view(), "foob".bytes())?;
+    Check.equalBytes((decoded("+/+/") ?? { return Check.fail("+/"); }).view(), [0xfbu8, 0xff, 0xbf][..])?;
+    Check.isTrue(decoded("Zm9v!").isNull(), "a character that is not base64")?;
+    Check.isTrue(decoded("Zg==Zg==").isNull(), "data after padding")?;
+    Check.isTrue(decoded("Z").isNull(), "one character left over")?;
+    Check.isTrue(decoded("Zm9vY===").isNull(), "too much padding")?;
+    return Check.isTrue(decoded("Zm-v").isNull(), "base64url is not base64");
+}
+
+fn setupCode(e: TlsSetupError) -> u8 => match (e) {
+    TlsSetupError.BadPem => 1,
+    TlsSetupError.UnsupportedKey => 2,
+    TlsSetupError.BadCertificate => 3,
+    TlsSetupError.BadName => 4,
+    TlsSetupError.OutOfMemory => 5,
+};
+
+/// A setup result for the allocation sweep: out of memory as an `AllocError` (which a test's `!` may stop on),
+/// else 0 for success or the error's code.
+fn outcome<T>(r: Result<T, TlsSetupError>) -> Result<u8, AllocError> => match (r) {
+    Ok(_) => Ok(0),
+    Err(TlsSetupError.OutOfMemory) => Err(AllocError.OutOfMemory),
+    Err(e) => Ok(setupCode(e)),
+};
+
+/// A setup result's value: out of memory as an `AllocError`, and any other error a mistake in the test.
+fn taken<T>(r: Result<T, TlsSetupError>) -> Result<T, AllocError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(TlsSetupError.OutOfMemory) => Err(AllocError.OutOfMemory),
+    Err(_) => { panic("the test's certificate or key was refused"); }
+};
+
+/// Whether making a configuration from `chain` and `key` fails with `expected`.
+fn refusedWith(chain: StringView, key: StringView, expected: TlsSetupError) -> bool =>
+    outcome(ServerConfig.create(chain.bytes(), key.bytes()))! == setupCode(expected);
+
+@test
+fn configurationFromPem() -> Result<void, TestFailure> {
+    // The key in PKCS#8 and in SEC 1; the chain's leaf carries its public key.
+    Check.isTrue(outcome(ServerConfig.create(PEM_DEFAULT_CRT.bytes(), PEM_A_PKCS8_KEY.bytes()))! == 0, "PKCS#8")?;
+    Check.isTrue(outcome(ServerConfig.create(PEM_DEFAULT_CRT.bytes(), PEM_A_SEC1_KEY.bytes()))! == 0, "SEC 1")?;
+    // The chain and key may come in one file.
+    var both = joined(PEM_DEFAULT_CRT.bytes(), "\n".bytes());
+    both.extend(PEM_A_SEC1_KEY.bytes())!;
+    Check.isTrue(outcome(ServerConfig.create(both.view(), both.view()))! == 0, "one file")?;
+
+    // Another key than the leaf's, keys on other curves or of other kinds, two keys, no key.
+    Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_B_PKCS8_KEY, TlsSetupError.BadCertificate), "the wrong key")?;
+    Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_P384_KEY, TlsSetupError.UnsupportedKey), "P-384")?;
+    Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_EXPLICIT_KEY, TlsSetupError.UnsupportedKey), "explicit")?;
+    Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_RSA_KEY, TlsSetupError.UnsupportedKey), "RSA")?;
+    var two = joined(PEM_A_PKCS8_KEY.bytes(), PEM_B_PKCS8_KEY.bytes());
+    Check.isTrue(
+        outcome(ServerConfig.create(PEM_DEFAULT_CRT.bytes(), two.view()))! == setupCode(TlsSetupError.UnsupportedKey),
+        "two keys",
+    )?;
+    Check.isTrue(refusedWith(PEM_DEFAULT_CRT, "", TlsSetupError.UnsupportedKey), "no key")?;
+
+    // No certificate, a certificate whose base64 is bad, and one that does not end.
+    Check.isTrue(refusedWith("", PEM_A_PKCS8_KEY, TlsSetupError.BadPem), "no certificate")?;
+    var spoiled = joined(PEM_DEFAULT_CRT.bytes(), []);
+    spoiled[40] = 0x21;
+    Check.isTrue(
+        outcome(ServerConfig.create(spoiled.view(), PEM_A_PKCS8_KEY.bytes()))! == setupCode(TlsSetupError.BadPem),
+        "bad base64",
+    )?;
+    let cut = PEM_DEFAULT_CRT.bytes();
+    Check.isTrue(
+        outcome(
+            ServerConfig.create(cut[..cut.length - 10], PEM_A_PKCS8_KEY.bytes()),
+        )! == setupCode(TlsSetupError.BadPem),
+        "an unended block",
+    )?;
+    // A key used as a certificate is not a certificate.
+    return Check.isTrue(refusedWith(PEM_A_PKCS8_KEY, PEM_A_PKCS8_KEY, TlsSetupError.BadPem), "no CERTIFICATE");
+}
+
+/// The DER of the first certificate in `pem`.
+fn derOf(pem: StringView) -> Vector<u8> {
+    var blocks = Vector<Vector<u8>>.create();
+    if (!pemBlocks(pem.bytes(), "CERTIFICATE", mut blocks)!) {
+        panic("bad PEM");
+    }
+    return joined(blocks[0].view(), []);
+}
+
+/// A configuration with the default certificate, www.example.com's and *.example.com's.
+fn namedConfig() -> ServerConfig {
+    var config = taken(ServerConfig.create(PEM_DEFAULT_CRT.bytes(), PEM_A_PKCS8_KEY.bytes()))!;
+    taken(config.addName("www.example.com", PEM_EXACT_CRT.bytes(), PEM_B_PKCS8_KEY.bytes()))!;
+    taken(config.addName("*.example.com", PEM_WILDCARD_CRT.bytes(), PEM_C_PKCS8_KEY.bytes()))!;
+    return config;
+}
+
+/// A copy of the leaf `config` serves for `name`.
+fn leafFor(config: borrow ServerConfig, name: StringView) -> Vector<u8> {
+    let served = config.certificateFor(name.bytes());
+    return joined(served.chain[0].view(), []);
+}
+
+@test
+fn sniTable() -> Result<void, TestFailure> {
+    var config = namedConfig();
+    let fallback = derOf(PEM_DEFAULT_CRT);
+    let exact = derOf(PEM_EXACT_CRT);
+    let wildcard = derOf(PEM_WILDCARD_CRT);
+    // The exact name wins, in any case; the wildcard covers one label; anything else gets the default.
+    Check.equalBytes(leafFor(config, "www.example.com").view(), exact.view())?;
+    Check.equalBytes(leafFor(config, "WWW.Example.COM").view(), exact.view())?;
+    Check.equalBytes(leafFor(config, "api.example.com").view(), wildcard.view())?;
+    Check.equalBytes(leafFor(config, "a.b.example.com").view(), fallback.view())?;
+    Check.equalBytes(leafFor(config, "example.com").view(), fallback.view())?;
+    Check.equalBytes(leafFor(config, "").view(), fallback.view())?;
+    Check.equalBytes(leafFor(config, "other.org").view(), fallback.view())?;
+
+    // Names the table does not take; a name's certificate must still match its key.
+    for (bad in ["", "*.", "*", "a.*.example.com", "*.*.example.com"]) {
+        Check.isTrue(
+            outcome(
+                config.addName(bad, PEM_EXACT_CRT.bytes(), PEM_B_PKCS8_KEY.bytes()),
+            )! == setupCode(TlsSetupError.BadName),
+            "a bad name",
+        )?;
+    }
+    Check.isTrue(
+        outcome(
+            config.addName("x.org", PEM_EXACT_CRT.bytes(), PEM_A_PKCS8_KEY.bytes()),
+        )! == setupCode(TlsSetupError.BadCertificate),
+        "the wrong key for a name",
+    )?;
+
+    // Adding a name again replaces it; removing it falls back to the wildcard, then to the default.
+    Check.isTrue(
+        outcome(config.addName("WWW.example.com", PEM_DEFAULT_CRT.bytes(), PEM_A_SEC1_KEY.bytes()))! == 0,
+        "again",
+    )?;
+    Check.equalU64(config.names.length as u64, 2)?;
+    Check.equalBytes(leafFor(config, "www.example.com").view(), fallback.view())?;
+    Check.isTrue(config.removeName("www.example.com"), "removed")?;
+    Check.isFalse(config.removeName("www.example.com"), "already removed")?;
+    Check.equalBytes(leafFor(config, "www.example.com").view(), wildcard.view())?;
+    Check.isTrue(config.removeName("*.example.com"), "the wildcard removed")?;
+    Check.equalBytes(leafFor(config, "www.example.com").view(), fallback.view())?;
+
+    // reload replaces the default.
+    Check.isTrue(outcome(config.reload(PEM_EXACT_CRT.bytes(), PEM_B_PKCS8_KEY.bytes()))! == 0, "reload")?;
+    return Check.equalBytes(leafFor(config, "other.org").view(), exact.view());
+}
+
+@test
+fn serverServesByName() -> Result<void, TestFailure> {
+    // The test client asks for example.com: a server with only a default certificate sends it, and one with an
+    // entry for example.com sends that, signed by its own key. Both resume.
+    var plain = taken(ServerConfig.create(PEM_DEFAULT_CRT.bytes(), PEM_A_PKCS8_KEY.bytes()))!;
+    let _ = plain.setAlpn(["http/1.1"][..])!;
+    let first = Arc.create(plain)!;
+    let full = connect(first, CipherSuite.Aes128GcmSha256, GROUP_X25519, null)?;
+    Check.isTrue(connect(first, CipherSuite.Aes128GcmSha256, GROUP_X25519, offerOf(full))?.resumed, "resumes")?;
+
+    var named = namedConfig();
+    Check.isTrue(
+        outcome(named.addName("example.com", PEM_EXACT_CRT.bytes(), PEM_B_PKCS8_KEY.bytes()))! == 0,
+        "addName",
+    )?;
+    let _ = named.setAlpn(["http/1.1"][..])!;
+    let second = Arc.create(named)!;
+    let again = connect(second, CipherSuite.ChaCha20Poly1305Sha256, GROUP_SECP256R1, null)?;
+    Check.isFalse(again.resumed, "a full handshake")?;
+    return Ok();
+}
