@@ -5,7 +5,7 @@ library does not already have. It is meant to stand beside OpenSSL, which CeeSaf
 CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
 
 **Status: stage 1 (the cryptography) under way.** Done: SHA-384, HMAC-SHA-384, HKDF (SHA-256 and SHA-384), TLS 1.3's
-HKDF-Expand-Label, ChaCha20, Poly1305 and ChaCha20-Poly1305. Next: X25519, then P-256. The plan, accepted 2026-12-06, is in
+HKDF-Expand-Label, ChaCha20, Poly1305, ChaCha20-Poly1305 and X25519. Next: P-256. The plan, accepted 2026-12-06, is in
 [docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md). Until it has had outside review,
 do not use it to protect anything.
 
@@ -22,7 +22,7 @@ do not use it to protect anything.
 ```sh
 ceesafec check
 ceesafec test              # compiled
-ceesafec test --interp     # interpreted
+ceesafec test --interp --timeout 900   # interpreted: X25519's tests are slow there
 ceesafec test --sweep alloc
 ```
 

@@ -149,3 +149,27 @@ into a conditional jump. Measures:
   minimum; more needs SIMD, which is not stage 1's.
   Still to do for this primitive, as for the others: §3's differential test against OpenSSL and the timing test.
   Next: X25519.
+- 2026-12-06: X25519 (RFC 7748), in `src/crypto/x25519.cee`: `X25519.scalarMult`, the function itself, and
+  `X25519PrivateKey` (`generate`, `fromBytes`, `publicKey`, `sharedSecret`; wiped on drop), whose `sharedSecret`
+  refuses the all-zero result of a peer's point of small order, as RFC 8446 §7.4.2 requires of TLS 1.3. As §2.3
+  says: five 51-bit limbs, `mulHigh`, a ladder of 255 steps for every scalar, swaps by a mask, no index by a secret.
+  `feMul` splits each of its 25 products at bit 51 as it is made, so that every sum fits in 64 bits and no 128-bit
+  carry chain is needed; its comment gives the bounds. Tests: RFC 7748 §5.2 (and the iterated test to 1 000) and
+  §6.1, the API's refusals, generated keys agreeing, and all 518 of Wycheproof's `x25519` cases. 74 tests pass
+  compiled and interpreted; the allocation sweep is clean (4 887 runs); four mutations (the swap's mask, a carry,
+  the canonical reduction, a24) are each caught.
+  **§4: the scan found branches on secrets, now gone.** The first version wrote limb arithmetic with `+` and `*`,
+  which CeeSafe checks for overflow: each check is a conditional branch on secret limbs (never taken while the
+  bounds hold, but a branch on the secret all the same), and the scan listed dozens in `feMul`, `feToBytes` and the
+  ladder. The arithmetic is now `wrappingAdd`, `wrappingSub` and `wrappingMul`, as Poly1305's was from the start;
+  the bounds rest on the comments' argument and on the edge-case vectors, which the mutations show are sharp. After
+  it, `feMul`, `feSub` and `feSwap` have no branch and no select, and the ladder's branches are its inputs' lengths,
+  its bit counter and the squarings' counters. **The rule for this package: arithmetic on secrets is written with the
+  wrapping operations, never `+`, `-` or `*`.** A search of `src/` finds the checked operators only on lengths,
+  indexes and counters. P-256 follows the rule from the start.
+  **Speed:** about 165 µs per X25519 on Apple silicon, against OpenSSL's 50 µs on the same machine; a dedicated
+  squaring (15 products instead of 25) is the next step, and stage 2's handshake needs only two per connection.
+  These timings, and ChaCha20-Poly1305's above, were taken on a machine shared with other heavy jobs (a load
+  average of 76 was seen): they are to be measured again on an idle one before they are quoted.
+  The interpreter is slow at X25519 (the 1 000-iteration test alone takes minutes there): `ceesafec test --interp`
+  wants `--timeout 900`. Next: P-256.

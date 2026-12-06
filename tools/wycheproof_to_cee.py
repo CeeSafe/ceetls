@@ -31,11 +31,11 @@ def header(sources):
     )
 
 
-def tests_of(prefix, calls):
+def tests_of(prefix, calls, chunk=CHUNK):
     """Splits `calls` (tcId, CeeSafe expression) into @test functions of CHUNK cases each."""
     out = []
-    for start in range(0, len(calls), CHUNK):
-        part = calls[start:start + CHUNK]
+    for start in range(0, len(calls), chunk):
+        part = calls[start:start + chunk]
         first, last = part[0][0], part[-1][0]
         out.append("\n@test\n")
         out.append("fn %s%04dTo%04d() -> Result<void, TestFailure> {\n" % (prefix, first, last))
@@ -103,10 +103,27 @@ def chacha20_poly1305():
         header([name]) + note + tests_of("wycheproofChaCha20Poly1305Cases", calls))
 
 
-GENERATED = ["tests/wycheproof_hkdf.cee", "tests/wycheproof_hmac_sha384.cee", "tests/wycheproof_chacha20_poly1305.cee"]
+def x25519():
+    name = "x25519_test.json"
+    data = json.loads((VECTORS / name).read_text())
+    calls = []
+    for group in data["testGroups"]:
+        assert group["curve"] == "curve25519", group
+        for t in group["tests"]:
+            # Every case, valid or acceptable, has the function's value; none is invalid.
+            assert t["result"] in ("valid", "acceptable"), t
+            calls.append((t["tcId"], 'x25519WycheproofCase("%s", "%s", "%s")' % (t["public"], t["private"], t["shared"])))
+    assert len(calls) == data["numberOfTests"], name
+    # Smaller tests: each case is a scalar multiplication, slow in the interpreter.
+    (TESTS / "wycheproof_x25519.cee").write_text(header([name]) + tests_of("wycheproofX25519Cases", calls, 20))
+
+
+GENERATED = ["tests/wycheproof_hkdf.cee", "tests/wycheproof_hmac_sha384.cee", "tests/wycheproof_chacha20_poly1305.cee",
+             "tests/wycheproof_x25519.cee"]
 
 if __name__ == "__main__":
     hkdf()
     hmac_sha384()
     chacha20_poly1305()
+    x25519()
     subprocess.run(["ceesafec", "fmt"] + GENERATED, cwd=ROOT, check=True)

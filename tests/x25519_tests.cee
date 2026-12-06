@@ -1,0 +1,91 @@
+// X25519: RFC 7748 §5.2's two vectors and its iterated test (1 and 1 000 iterations; not the 1 000 000, about
+// two minutes compiled), and §6.1's Alice and Bob. Wycheproof's set is in wycheproof_x25519.cee.
+
+fn x25519Case(scalar: StringView, u: StringView, expected: StringView) -> Result<void, TestFailure> {
+    let k = unhex(scalar);
+    let p = unhex(u);
+    let out = X25519.scalarMult(k.view(), p.view()) ?? { return Check.fail("32-byte inputs were refused"); };
+    return expectHex(out[..], expected);
+}
+
+@test
+fn x25519Rfc7748Vectors() -> Result<void, TestFailure> {
+    x25519Case(
+        "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+        "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+        "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+    )?;
+    // Its u has the top bit set, which X25519 ignores.
+    return x25519Case(
+        "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+        "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+        "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+    );
+}
+
+/// RFC 7748 §5.2's iterated test: k = u = 9; then k, u = X25519(k, u), k, `count` times.
+fn x25519Iterated(count: i32, expected: StringView) -> Result<void, TestFailure> {
+    var k = [0u8; 32];
+    var u = [0u8; 32];
+    k[0] = 9;
+    u[0] = 9;
+    for (i in 0..count) {
+        let next = X25519.scalarMult(k[..], u[..]) ?? { return Check.fail("32-byte inputs were refused"); };
+        u = k;
+        k = next;
+    }
+    return expectHex(k[..], expected);
+}
+
+@test
+fn x25519Iterated1() -> Result<void, TestFailure> {
+    return x25519Iterated(1, "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
+}
+
+@test
+fn x25519Iterated1000() -> Result<void, TestFailure> {
+    return x25519Iterated(1000, "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
+}
+
+@test
+fn x25519DiffieHellmanRfc7748() -> Result<void, TestFailure> {
+    let a = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let b = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    let alice = X25519PrivateKey.fromBytes(a.view()) ?? { return Check.fail("a 32-byte key was refused"); };
+    let bob = X25519PrivateKey.fromBytes(b.view()) ?? { return Check.fail("a 32-byte key was refused"); };
+    let ka = alice.publicKey();
+    let kb = bob.publicKey();
+    expectHex(ka[..], "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")?;
+    expectHex(kb[..], "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")?;
+    let k1 = alice.sharedSecret(kb[..]) ?? { return Check.fail("Alice refused Bob's key"); };
+    let k2 = bob.sharedSecret(ka[..]) ?? { return Check.fail("Bob refused Alice's key"); };
+    expectHex(k1[..], "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")?;
+    return expectHex(k2[..], "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+}
+
+@test
+fn x25519Refusals() -> Result<void, TestFailure> {
+    let short = zeros(31);
+    let key = repeated(0x42, 32);
+    Check.isTrue(X25519.scalarMult(short.view(), key.view()).isNull(), "a 31-byte scalar was taken")?;
+    Check.isTrue(X25519PrivateKey.fromBytes(short.view()).isNull(), "a 31-byte private key was taken")?;
+    let k = X25519PrivateKey.fromBytes(key.view()) ?? { return Check.fail("a 32-byte key was refused"); };
+    Check.isTrue(k.sharedSecret(short.view()).isNull(), "a 31-byte public key was taken")?;
+    // u = 0 and u = 1 are of small order: the shared secret is all zero, which a key exchange refuses.
+    let zero = zeros(32);
+    var one = zeros(32);
+    one[0] = 1;
+    Check.isTrue(k.sharedSecret(zero.view()).isNull(), "the all-zero shared secret of u = 0 was given")?;
+    return Check.isTrue(k.sharedSecret(one.view()).isNull(), "the all-zero shared secret of u = 1 was given");
+}
+
+@test
+fn x25519GeneratedKeysAgree() -> Result<void, TestFailure> {
+    let a = X25519PrivateKey.generate() ?? { return Check.fail("no random source"); };
+    let b = X25519PrivateKey.generate() ?? { return Check.fail("no random source"); };
+    let pa = a.publicKey();
+    let pb = b.publicKey();
+    let k1 = a.sharedSecret(pb[..]) ?? { return Check.fail("a refused b's key"); };
+    let k2 = b.sharedSecret(pa[..]) ?? { return Check.fail("b refused a's key"); };
+    return Check.equalBytes(k1[..], k2[..]);
+}

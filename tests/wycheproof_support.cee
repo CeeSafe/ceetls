@@ -82,3 +82,23 @@ fn chacha20Poly1305Case(
     let ciphertext = unhex(ct);
     return ConstantTime.equal(ciphertext.view(), data.view()) && ConstantTime.equal(t.view(), sealed[..]);
 }
+
+/// X25519 of a case: the function gives `shared`, valid and acceptable cases alike; a key exchange gives it too,
+/// unless it is all zero (a public key of small order), which it refuses.
+fn x25519WycheproofCase(publicKey: StringView, privateKey: StringView, shared: StringView) -> bool {
+    let pub = unhex(publicKey);
+    let priv = unhex(privateKey);
+    let expected = unhex(shared);
+    let raw = X25519.scalarMult(priv.view(), pub.view()) ?? { return false; };
+    if (!ConstantTime.equal(expected.view(), raw[..])) {
+        return false;
+    }
+    let key = X25519PrivateKey.fromBytes(priv.view()) ?? { return false; };
+    let none = zeros(32);
+    let exchanged = key.sharedSecret(pub.view());
+    if (ConstantTime.equal(none.view(), expected.view())) {
+        return exchanged.isNull();
+    }
+    let k = exchanged ?? { return false; };
+    return ConstantTime.equal(expected.view(), k[..]);
+}
