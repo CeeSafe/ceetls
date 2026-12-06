@@ -1,0 +1,26 @@
+# ceetls
+
+TLS written in CeeSafe, with no C library: the protocol, the certificates and the cryptography that CeeSafe's standard
+library does not already have. It is meant to stand beside OpenSSL, which CeeSafe.Web's `web_tls`, `web_quic` and
+CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
+
+**Status: planning.** Nothing works yet. The plan, its stages and its open questions are in
+[docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md). Until it has had outside review,
+do not use it to protect anything.
+
+## Why
+
+- **No C dependency:** no OpenSSL to build for each phone and each target, and TLS in the interpreter and in
+  freestanding builds.
+- **The checker and the sweeps reach inside TLS:** ownership and bounds checks hold in the parser and the state
+  machine, and the allocation and cancellation sweeps cover the handshake. With OpenSSL they stop at the C boundary,
+  and OpenSSL's own failure paths are where the sweeps found leaks (CeeSafe.Web's Web ADR 0002, amendments 5 and 7).
+
+## Building
+
+```sh
+ceesafec check
+ceesafec test
+```
+
+`ceesafec` 0.95.59 or later.

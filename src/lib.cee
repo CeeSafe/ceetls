@@ -1,0 +1,4 @@
+// ceetls: TLS in CeeSafe, with no C library. Planning: docs/decisions/0001-plan-and-stage-1.md.
+
+/// The package's version, as its manifest gives it.
+public const VERSION: StringView = "0.1.0";
