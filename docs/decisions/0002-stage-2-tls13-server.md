@@ -267,4 +267,15 @@ The risk is in interop: what real clients send that the RFC allows and the trace
 
 ## 6. Progress
 
-(Entries as the work lands, as in ADR 0001 §6.)
+- 2026-12-06: the key schedule and record layer (`src/tls/keyschedule.cee`, `record.cee`). The three suites and
+  their hashes; the transcript hash; RFC 8446 §7.1's schedule (early, handshake and master secrets,
+  Derive-Secret, traffic keys and IVs, Finished, KeyUpdate's next secret, the ticket's PSK); record protection
+  for each suite's AEAD, with the per-record nonce, inner content type and padding. Padding is removed by
+  reading the whole plaintext with masks, so its time depends on the record's length only.
+  `tools/rfc8448_to_cee.py` makes `tests/rfc8448_vectors.cee` from the RFC's text (vendored in
+  `tests/vectors/rfc/`): 528 values across the five traces, each length-checked against the octet count the
+  RFC prints. Against §3: every secret, key, IV and Finished value the trace prints is reproduced, and every
+  protected record of both sides (the server's handshake flight, its NewSessionTicket, its data and alert; the
+  client's Finished, data and alert) seals or opens byte for byte. Refusals: a changed ciphertext or header, a
+  record out of order, and a record of padding only. AES-256-GCM-SHA384 and ChaCha20-Poly1305 round-trip.
+  143 tests pass, and the allocation sweep is clean (8 800 runs). Next: the handshake.

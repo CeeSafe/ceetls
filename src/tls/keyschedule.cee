@@ -1,0 +1,198 @@
+// TLS 1.3's cipher suites and key schedule (RFC 8446 §7): the hash a suite uses, the transcript hash, and the
+// secrets, keys and Finished values derived from them. Secrets are held in 48-byte arrays with the suite's hash
+// length beside them (32 for SHA-256, 48 for SHA-384), and wiped when they are dropped.
+
+/// A TLS 1.3 cipher suite (RFC 8446 §B.4).
+public enum CipherSuite {
+    Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
+}
+
+/// The suite's code on the wire.
+fn suiteCode(suite: CipherSuite) -> u16 => match (suite) {
+    CipherSuite.Aes128GcmSha256 => 0x1301,
+    CipherSuite.Aes256GcmSha384 => 0x1302,
+    CipherSuite.ChaCha20Poly1305Sha256 => 0x1303,
+};
+
+/// The suite of a code, or null for one this server does not know.
+fn suiteOf(code: u16) -> CipherSuite? {
+    if (code == 0x1301) {
+        return CipherSuite.Aes128GcmSha256;
+    }
+    if (code == 0x1302) {
+        return CipherSuite.Aes256GcmSha384;
+    }
+    if (code == 0x1303) {
+        return CipherSuite.ChaCha20Poly1305Sha256;
+    }
+    return null;
+}
+
+/// Whether the suite's hash is SHA-384.
+fn suiteUsesSha384(suite: CipherSuite) -> bool => match (suite) {
+    CipherSuite.Aes256GcmSha384 => true,
+    _ => false,
+};
+
+/// The length of the suite's AEAD key.
+fn suiteKeyLength(suite: CipherSuite) -> usize => match (suite) {
+    CipherSuite.Aes128GcmSha256 => 16,
+    _ => 32,
+};
+
+/// A hash value or secret of 32 or 48 bytes.
+struct HashValue {
+    bytes: [u8; 48];
+    length: usize;
+
+    fn empty(length: usize) -> HashValue => HashValue { bytes: [0u8; 48], length: length };
+
+    fn of(bytes: Slice<u8>) -> HashValue {
+        var h = HashValue { bytes: [0u8; 48], length: bytes.length };
+        h.bytes[..bytes.length].copyFrom(bytes);
+        return h;
+    }
+
+    fn view(borrow this) -> Slice<u8> => this.bytes[..this.length];
+
+    fn clone(borrow this) -> HashValue => HashValue { bytes: this.bytes, length: this.length };
+
+    drop {
+        Secret.wipe(mut this.bytes);
+    }
+}
+
+/// The running hash of the handshake's messages (RFC 8446 §4.4.1), with SHA-256 or SHA-384.
+struct Transcript {
+    sha384: bool;
+    h256: Sha256;
+    h384: Sha384;
+
+    fn create(sha384: bool) -> Transcript =>
+        Transcript { sha384: sha384, h256: Sha256.create(), h384: Sha384.create() };
+
+    fn update(borrow mut this, bytes: Slice<u8>) {
+        if (this.sha384) {
+            this.h384.update(bytes);
+        } else {
+            this.h256.update(bytes);
+        }
+    }
+
+    /// The hash of everything so far; the transcript goes on.
+    fn current(borrow this) -> HashValue {
+        if (this.sha384) {
+            let d = this.h384.finish();
+            return HashValue.of(d[..]);
+        }
+        let d = this.h256.finish();
+        return HashValue.of(d[..]);
+    }
+}
+
+/// Hash(bytes) with the suite's hash.
+fn hashOf(sha384: bool, bytes: Slice<u8>) -> HashValue {
+    if (sha384) {
+        let d = Sha384.of(bytes);
+        return HashValue.of(d[..]);
+    }
+    let d = Sha256.of(bytes);
+    return HashValue.of(d[..]);
+}
+
+/// HMAC(key, data) with the suite's hash.
+fn hmacOf(sha384: bool, key: Slice<u8>, data: Slice<u8>) -> HashValue {
+    if (sha384) {
+        var t = HmacSha384.of(key, data);
+        let h = HashValue.of(t[..]);
+        Secret.wipe(mut t);
+        return h;
+    }
+    var t = HmacSha256.of(key, data);
+    let h = HashValue.of(t[..]);
+    Secret.wipe(mut t);
+    return h;
+}
+
+/// HKDF-Extract(salt, ikm) with the suite's hash.
+fn extract(sha384: bool, salt: Slice<u8>, ikm: Slice<u8>) -> HashValue {
+    if (sha384) {
+        var prk = HkdfSha384.extract(salt, ikm);
+        let h = HashValue.of(prk[..]);
+        Secret.wipe(mut prk);
+        return h;
+    }
+    var prk = HkdfSha256.extract(salt, ikm);
+    let h = HashValue.of(prk[..]);
+    Secret.wipe(mut prk);
+    return h;
+}
+
+/// HKDF-Expand-Label(secret, label, context, out.length) with the suite's hash. Every label and length here is
+/// the package's own and within the limits, so a refusal is a bug.
+fn expandLabelInto(sha384: bool, secret: Slice<u8>, label: StringView, context: Slice<u8>, out: SliceMut<u8>) {
+    let ok = if (sha384) {
+        HkdfSha384.expandLabel(secret, label.bytes(), context, out).isOk()
+    } else {
+        HkdfSha256.expandLabel(secret, label.bytes(), context, out).isOk()
+    };
+    if (!ok) {
+        panic("HKDF-Expand-Label refused the package's own arguments");
+    }
+}
+
+/// HKDF-Expand-Label(secret, label, context, Hash.length).
+fn expandLabel(sha384: bool, secret: Slice<u8>, label: StringView, context: Slice<u8>) -> HashValue {
+    let length: usize = if (sha384) 48 else 32;
+    var out = HashValue.empty(length);
+    expandLabelInto(sha384, secret, label, context, mut out.bytes[..length]);
+    return out;
+}
+
+/// The stages of RFC 8446 §7.1's key schedule: each holds the secret that the next is extracted from.
+struct KeySchedule {
+    sha384: bool;
+    secret: HashValue; // the early, then the handshake, then the master secret
+
+    /// The early secret: HKDF-Extract(0, PSK), with a PSK of zeros when there is none.
+    fn create(sha384: bool, psk: Slice<u8>) -> KeySchedule {
+        let length: usize = if (sha384) 48 else 32;
+        let zeros = [0u8; 48];
+        let ikm = if (psk.length == 0) zeros[..length] else psk;
+        return KeySchedule { sha384: sha384, secret: extract(sha384, zeros[..length], ikm) };
+    }
+
+    fn hashLength(borrow this) -> usize => if (this.sha384) 48 else 32;
+
+    /// Derive-Secret(current, label, transcript hash).
+    fn derive(borrow this, label: StringView, transcriptHash: Slice<u8>) -> HashValue =>
+        expandLabel(this.sha384, this.secret.view(), label, transcriptHash);
+
+    /// The next stage: HKDF-Extract(Derive-Secret(current, "derived", Hash("")), ikm), with zeros for no ikm.
+    fn advance(borrow mut this, ikm: Slice<u8>) {
+        let empty = hashOf(this.sha384, []);
+        let salt = this.derive("derived", empty.view());
+        let zeros = [0u8; 48];
+        let input = if (ikm.length == 0) zeros[..this.hashLength()] else ikm;
+        this.secret = extract(this.sha384, salt.view(), input);
+    }
+}
+
+/// The key and IV of a traffic secret (RFC 8446 §7.3).
+fn trafficKey(suite: CipherSuite, secret: Slice<u8>, key: SliceMut<u8>, iv: SliceMut<u8>) {
+    let sha384 = suiteUsesSha384(suite);
+    expandLabelInto(sha384, secret, "key", [], key);
+    expandLabelInto(sha384, secret, "iv", [], iv);
+}
+
+/// The next traffic secret after a KeyUpdate (RFC 8446 §7.2).
+fn nextTrafficSecret(sha384: bool, secret: Slice<u8>) -> HashValue => expandLabel(sha384, secret, "traffic upd", []);
+
+/// A Finished message's verify_data (RFC 8446 §4.4.4): HMAC(finished_key, transcript hash), where finished_key
+/// is HKDF-Expand-Label(base key, "finished", "", Hash.length).
+fn finishedData(sha384: bool, baseKey: Slice<u8>, transcriptHash: Slice<u8>) -> HashValue {
+    let key = expandLabel(sha384, baseKey, "finished", []);
+    return hmacOf(sha384, key.view(), transcriptHash);
+}

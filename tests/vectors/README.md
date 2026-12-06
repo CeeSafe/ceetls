@@ -31,3 +31,8 @@ and commit both.
 | `chacha20_poly1305_tests.cee` | RFC 8439 §2.5.2, §2.8.2 and every vector of Appendix A (A.1–A.5, Poly1305's edge cases #5–#11 among them), transcribed from the RFC's text by a script and checked against an independent Python model |
 | `x25519_tests.cee` | RFC 7748 §5.2 (its two vectors, and the iterated test to 1 000) and §6.1 (Alice and Bob) |
 | `p256_tests.cee` | RFC 6979 A.2.5: the P-256 key pair and the ECDSA signatures with SHA-256 and SHA-384 over "sample" and "test" |
+
+## RFC texts
+
+`rfc/rfc8448.txt` is RFC 8448 ("Example Handshake Traces for TLS 1.3"), from the RFC Editor. `tools/rfc8448_to_cee.py`
+makes `tests/rfc8448_vectors.cee` from it.

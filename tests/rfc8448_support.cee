@@ -1,0 +1,42 @@
+// Looking values up in RFC 8448's traces (tests/rfc8448_vectors.cee, made by tools/rfc8448_to_cee.py).
+
+/// The value `name` of the `nth` step (0 the first) of `trace` whose action contains `action`. A missing value is
+/// a mistake in the test, so it panics.
+fn traceValue(trace: StringView, action: StringView, name: StringView, nth: usize) -> Vector<u8> {
+    var seen: usize = 0;
+    for (line in trace.split("\n")) {
+        var fields = Vector<StringView>.withCapacity(3)!;
+        for (field in line.split("|")) {
+            fields.push(field)!;
+        }
+        if (fields.length == 3 && fields[1] == name && fields[0].contains(action)) {
+            if (seen == nth) {
+                return unhex(fields[2]);
+            }
+            seen += 1;
+        }
+    }
+    Console.writeErrorLine(action);
+    Console.writeErrorLine(name);
+    panic("no such value in the RFC 8448 trace");
+}
+
+/// The first such value.
+fn trace1(trace: StringView, action: StringView, name: StringView) -> Vector<u8> => traceValue(trace, action, name, 0);
+
+/// a ‖ b.
+fn joined(a: Slice<u8>, b: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(a.length + b.length)!;
+    out.extend(a)!;
+    out.extend(b)!;
+    return out;
+}
+
+@test
+fn rfc8448Lookup() -> Result<void, TestFailure> {
+    let k = trace1(RFC8448_SIMPLE, "client create an ephemeral x25519", "private key");
+    expectHex(k.view(), "49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")?;
+    // The second record the server sends is its first protected one.
+    let r = traceValue(RFC8448_SIMPLE, "server send handshake record", "complete record", 1);
+    return Check.equalU64(r[0] as u64, 23);
+}
