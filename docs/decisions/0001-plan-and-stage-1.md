@@ -115,3 +115,37 @@ into a conditional jump. Measures:
 
 - 2026-12-06: accepted. Stage 1 starts with SHA-384 and HKDF (§5 question 4), in `src/crypto/`, with their vectors
   under `tests/vectors/`.
+- 2026-12-06: SHA-384, HMAC-SHA-384, HKDF on HMAC-SHA-256 and HMAC-SHA-384, and HKDF-Expand-Label, in
+  `src/crypto/sha384.cee`, `hmac.cee` and `hkdf.cee`. Their API is lib/std's `Sha256` and `HmacSha256`'s (`create`,
+  `update`, `finish`, `of`; an HMAC is wiped on drop and copied by `clone`); HKDF writes into the caller's buffer
+  and refuses, with `HkdfError`, an output longer than 255 blocks or a label or context longer than RFC 8446 allows.
+  Nothing allocates. Tests: FIPS 180-4's examples and the padding's edges, RFC 4231, RFC 5869 A.1–A.3, RFC 8448 §3's
+  key schedule and `info` bytes, and Wycheproof's `hkdf_sha256`, `hkdf_sha384` and `hmac_sha384` sets (343 cases,
+  generated into `.cee` by `tools/wycheproof_to_cee.py`). 27 tests pass compiled and interpreted; the allocation
+  sweep is clean (1 334 runs, every fault in the tests' own helpers); a mutated HKDF counter and HMAC pad are
+  caught. Two notes on §2.1: a CeeSafe package is one scope, so "`ceetls.crypto`" is the directory `src/crypto/` and
+  the names are `ceetls.Sha384` and so on; and SHA-512's compression is written here rather than taken from
+  CeeSafeLibs' `sha512`, so that ceetls has no dependency. These primitives branch and index on lengths and
+  counters only, never on secret bytes, so §4's assembly scan starts with ChaCha20-Poly1305. Next:
+  ChaCha20-Poly1305.
+- 2026-12-06: ChaCha20, Poly1305 and ChaCha20-Poly1305 (RFC 8439), in `src/crypto/chacha20.cee`, `poly1305.cee`
+  and `aead.cee`. `ChaCha20Poly1305` has lib/std's `Aes256Gcm` API (`create`, `seal` in place returning the tag,
+  `open` in place or refuse with the buffer zeroed); `ChaCha20` (the bare stream, for QUIC's header protection) and
+  `Poly1305` are public too. Every key holder wipes on drop. Poly1305 is OpenSSL's base-2^64 arithmetic on
+  `wrappingMul` and `mulHigh`, with carries from the full adder's bit formula rather than comparisons, and the final
+  reduction chosen by a mask. Tests: RFC 8439 §2.5.2, §2.8.2 and all of Appendix A (Poly1305's edge cases #5–#11
+  among them), each AEAD case also refused with a changed tag, ciphertext and associated data; and Wycheproof's
+  `chacha20_poly1305` set: its 316 cases with a 12-byte nonce. Its 9 other cases (`InvalidNonceSize`) do not
+  type-check against the `[u8; 12]` nonce, so the type refuses them. 42 tests pass compiled and interpreted, the
+  allocation sweep is clean (2 797 runs), and four mutations (the final reduction's mask, two carries, a rotation)
+  are each caught.
+  **§4, first scan** (`tools/asm_scan.py`; clang 21, arm64, `-O2`): `polyBlock` and `carryOut`, the arithmetic on
+  the key and the message, compile with no branch and no select; `Poly1305.finish`'s mask stays `and`/`bic`/`orr`.
+  Every other branch compares a length, a counter or an index bound, or is the public accepted-or-refused result
+  of `open`; lib/std's `ConstantTime.equal` branches on the lengths only. No GCC is on this machine: the same scan
+  with GCC is still to do, on Linux. No optimisation barrier is needed so far (§4 item 2).
+  **Speed** (Apple silicon, one core, 16 KiB records): ChaCha20 435 MB/s, Poly1305 1.1 GB/s, ChaCha20-Poly1305
+  330 MB/s. The double round is written out on sixteen local words and compiles to 98 instructions, the scalar
+  minimum; more needs SIMD, which is not stage 1's.
+  Still to do for this primitive, as for the others: §3's differential test against OpenSSL and the timing test.
+  Next: X25519.

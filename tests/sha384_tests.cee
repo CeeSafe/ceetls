@@ -1,0 +1,224 @@
+// SHA-384 and HMAC-SHA-384. The digests of FIPS 180-4's examples (NIST's "SHA384.pdf", and the one-million-'a'
+// message), and digests at the padding's edges from Python's hashlib; RFC 4231 §4.2–4.8 for HMAC-SHA-384.
+// Wycheproof's HMAC-SHA-384 set is in wycheproof_hmac_sha384.cee.
+
+@test
+fn sha384Empty() -> Result<void, TestFailure> {
+    let text: StringView = "";
+    let d = Sha384.of(text.bytes());
+    return expectHex(
+        d[..],
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+    );
+}
+
+@test
+fn sha384Abc() -> Result<void, TestFailure> {
+    let text: StringView = "abc";
+    let d = Sha384.of(text.bytes());
+    return expectHex(
+        d[..],
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+    );
+}
+
+@test
+fn sha384Message448Bits() -> Result<void, TestFailure> {
+    let text: StringView = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let d = Sha384.of(text.bytes());
+    return expectHex(
+        d[..],
+        "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b",
+    );
+}
+
+@test
+fn sha384Message896Bits() -> Result<void, TestFailure> {
+    let text: StringView =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    let d = Sha384.of(text.bytes());
+    return expectHex(
+        d[..],
+        "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039",
+    );
+}
+
+@test
+fn sha384MillionA() -> Result<void, TestFailure> {
+    // Fed 1 000 bytes at a time: whole blocks from the input and partial ones from the buffer.
+    let chunk = repeated(0x61, 1000);
+    var h = Sha384.create();
+    for (k in 0..1000) {
+        h.update(chunk.view());
+    }
+    let d = h.finish();
+    return expectHex(
+        d[..],
+        "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985",
+    );
+}
+
+/// The digest of `pattern(length)`, in one call and fed in pieces of 1, 7 and 128 bytes, is `hex`.
+fn sha384Lengths(length: usize, hex: StringView) -> Result<void, TestFailure> {
+    let data = pattern(length);
+    let whole = Sha384.of(data.view());
+    expectHex(whole[..], hex)?;
+    let steps = [1usize, 7, 128];
+    for (s in 0..3usize) {
+        var h = Sha384.create();
+        var at: usize = 0;
+        while (at < length) {
+            let n: usize = if (length - at < steps[s]) length - at else steps[s];
+            h.update(data.view()[at..at + n]);
+            at += n;
+        }
+        let d = h.finish();
+        expectHex(d[..], hex)?;
+    }
+    return Ok();
+}
+
+@test
+fn sha384PaddingEdges() -> Result<void, TestFailure> {
+    // 111 bytes leave room for 0x80 and the 16-byte length; 112 do not; 128 and 240 end on and around blocks.
+    sha384Lengths(
+        111,
+        "f5f9fe110d809d34029de262a01b208356caec6e054c7f926b2591f6c9780579d4b59f5578c6f531a84f158a33660cef",
+    )?;
+    sha384Lengths(
+        112,
+        "33ba080ec0ccb378e4e95fed3b26c23aa1a280476e007519ee47f60cd9c5c8a65d627259a9aa2fd33ca06d3c14ee5548",
+    )?;
+    sha384Lengths(
+        113,
+        "f14fc73c4192759b70993dc35fbee193a60a98dbd1f8b2421afa253dec63015a0d6b75fb50f9f9a5f7fb8e7241540699",
+    )?;
+    sha384Lengths(
+        127,
+        "d5fcfe2fcf6b3ef375ede37c8123d9b78065fecc1d55197e2f7721e6e9a93d0ba4d7fd15f9b96dea2744df24141ba2ef",
+    )?;
+    sha384Lengths(
+        128,
+        "ca2385773319124534111a36d0581fc3f00815e907034b90cff9c3a861e126a741d5dfcff65a417b6d7296863ac0ec17",
+    )?;
+    sha384Lengths(
+        129,
+        "ef49ae5b9ad51433d00323528d81ea8d2e4d2b507dbd9f1cb84f952b66249a788b1c89fcdb77a0db9f1feb901d47fc73",
+    )?;
+    sha384Lengths(
+        239,
+        "2556cf077a788c49bb6d600f4a3cee635c4443832d169f761537afee2980742b9f34afbc87f598dd0aedc4a826ed6a73",
+    )?;
+    sha384Lengths(
+        240,
+        "d64769ad58f5a338669b935f3431e5bef31667d0a2437bff78f1e5275075f434fff675f9833ea04ac4e5c2e2c2c99b8c",
+    )?;
+    sha384Lengths(
+        255,
+        "0ba9892ce126be582d86f75cd5e682092525cc6a232c5d8b83ce4b8b0eefd644a14cb58c7989108d90a16a99325e99b5",
+    )?;
+    sha384Lengths(
+        256,
+        "2786ae11483c719dcb61b32652daf932d7c304f0d5d1e3904f6be6b44826d94de4fc922065558ad6aa10ae8b9eba005d",
+    )?;
+    return sha384Lengths(
+        1000,
+        "7a2f8c7f12344964a13cb9260492b845e56615d6152b9eb9e54b580fc88405e64f31813bfda10de2a642fdf1676c61b4",
+    );
+}
+
+@test
+fn sha384FinishLeavesState() -> Result<void, TestFailure> {
+    let text: StringView = "abc";
+    var h = Sha384.create();
+    h.update(text.bytes()[..1]);
+    let _ = h.finish();
+    h.update(text.bytes()[1..]);
+    let d = h.finish();
+    return expectHex(
+        d[..],
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+    );
+}
+
+/// RFC 4231's case: HMAC-SHA-384 of `data` under `key`, its first `tagLength` bytes, is `hex`.
+fn hmac4231(key: Slice<u8>, data: Slice<u8>, tagLength: usize, hex: StringView) -> Result<void, TestFailure> {
+    let tag = HmacSha384.of(key, data);
+    expectHex(tag[..tagLength], hex)?;
+    // Fed a byte at a time, and from a clone taken half way.
+    var h = HmacSha384.create(key);
+    let half = data.length / 2;
+    for (k in 0..half) {
+        h.update(data[k..k + 1]);
+    }
+    var copy = h.clone();
+    h.update(data[half..]);
+    copy.update(data[half..]);
+    let a = h.finish();
+    let b = copy.finish();
+    expectHex(a[..tagLength], hex)?;
+    return expectHex(b[..tagLength], hex);
+}
+
+@test
+fn hmacSha384Rfc4231() -> Result<void, TestFailure> {
+    let key1 = repeated(0x0b, 20);
+    let data1: StringView = "Hi There";
+    hmac4231(
+        key1.view(),
+        data1.bytes(),
+        48,
+        "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+    )?;
+
+    let key2: StringView = "Jefe";
+    let data2: StringView = "what do ya want for nothing?";
+    hmac4231(
+        key2.bytes(),
+        data2.bytes(),
+        48,
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649",
+    )?;
+
+    let key3 = repeated(0xaa, 20);
+    let data3 = repeated(0xdd, 50);
+    hmac4231(
+        key3.view(),
+        data3.view(),
+        48,
+        "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27",
+    )?;
+
+    let key4 = unhex("0102030405060708090a0b0c0d0e0f10111213141516171819");
+    let data4 = repeated(0xcd, 50);
+    hmac4231(
+        key4.view(),
+        data4.view(),
+        48,
+        "3e8a69b7783c25851933ab6290af6ca77a9981480850009cc5577c6e1f573b4e6801dd23c4a7d679ccf8a386c674cffb",
+    )?;
+
+    // Case 5: the tag cut to 128 bits.
+    let key5 = repeated(0x0c, 20);
+    let data5: StringView = "Test With Truncation";
+    hmac4231(key5.view(), data5.bytes(), 16, "3abf34c3503b2a23a46efc619baef897")?;
+
+    // Cases 6 and 7: a key longer than the 128-byte block, hashed first.
+    let key6 = repeated(0xaa, 131);
+    let data6: StringView = "Test Using Larger Than Block-Size Key - Hash Key First";
+    hmac4231(
+        key6.view(),
+        data6.bytes(),
+        48,
+        "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952",
+    )?;
+
+    let data7: StringView =
+        "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
+    return hmac4231(
+        key6.view(),
+        data7.bytes(),
+        48,
+        "6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e",
+    );
+}

@@ -1,0 +1,169 @@
+// Poly1305 (RFC 8439 §2.5): a one-time authenticator, computed modulo 2^130 - 5 on 64-bit limbs.
+//
+// The accumulator h is h0 + h1·2^64 + h2·2^128, with h2 a few bits; r is r0 + r1·2^64, clamped. A 64 × 64-bit
+// product is `wrappingMul` (its low half) and `mulHigh` (its high half), and carries come from the full adder's
+// bit formula, not from comparisons: no branch and no index depends on the key or the message. The arithmetic is
+// that of OpenSSL's and BoringSSL's 64-bit Poly1305 (base 2^64, reduction by 5/4 of the bits past 2^130).
+
+/// The carry out of `a + b`, whose 64-bit sum is `sum`: 0 or 1.
+fn carryOut(a: u64, b: u64, sum: u64) -> u64 => ((a & b) | ((a | b) & ~sum)) >> 63;
+
+/// h = (h + m + padbit·2^128) · r, partly reduced modulo 2^130 - 5. `s1` is r1 + r1 / 4: since r1's low two
+/// bits are 0, r1·2^128 ≡ s1·2^64 (mod 2^130 - 5) after the shift.
+fn polyBlock(h: borrow mut [u64; 3], r0: u64, r1: u64, s1: u64, m0: u64, m1: u64, padbit: u64) {
+    // h += m
+    let a0 = h[0].wrappingAdd(m0);
+    let c0 = carryOut(h[0], m0, a0);
+    let b1 = h[1].wrappingAdd(m1);
+    let c1 = carryOut(h[1], m1, b1);
+    let a1 = b1.wrappingAdd(c0);
+    let c2 = carryOut(b1, c0, a1);
+    let a2 = h[2].wrappingAdd(c1).wrappingAdd(c2).wrappingAdd(padbit);
+
+    // d0 = a0·r0 + a1·s1 (each product below 2^125, their sum below 2^126)
+    let p0 = a0.wrappingMul(r0);
+    let q0 = a1.wrappingMul(s1);
+    let d0 = p0.wrappingAdd(q0);
+    let d0High = a0.mulHigh(r0).wrappingAdd(a1.mulHigh(s1)).wrappingAdd(carryOut(p0, q0, d0));
+
+    // d1 = a0·r1 + a1·r0 + a2·s1, plus d0's high half
+    let p1 = a0.wrappingMul(r1);
+    let q1 = a1.wrappingMul(r0);
+    let e1 = p1.wrappingAdd(q1);
+    var d1High = a0.mulHigh(r1).wrappingAdd(a1.mulHigh(r0)).wrappingAdd(carryOut(p1, q1, e1));
+    let t1 = a2.wrappingMul(s1); // a2 is a few bits and s1 below 2^61: no high half
+    let f1 = e1.wrappingAdd(t1);
+    d1High = d1High.wrappingAdd(carryOut(e1, t1, f1));
+    let d1 = f1.wrappingAdd(d0High);
+    d1High = d1High.wrappingAdd(carryOut(f1, d0High, d1));
+
+    // d2 = a2·r0 plus d1's high half
+    let d2 = a2.wrappingMul(r0).wrappingAdd(d1High);
+
+    // The bits from 2^130 on, times 5, folded back: c = (d2 / 4)·5 = d2 / 4 + (d2 & ~3).
+    let c = (d2 >> 2).wrappingAdd(d2 & 0xFFFFFFFFFFFFFFFC);
+    let h0 = d0.wrappingAdd(c);
+    let k0 = carryOut(d0, c, h0);
+    let h1 = d1.wrappingAdd(k0);
+    let k1 = carryOut(d1, k0, h1);
+    h[0] = h0;
+    h[1] = h1;
+    h[2] = (d2 & 3).wrappingAdd(k1);
+}
+
+/// Poly1305 (RFC 8439 §2.5): a 16-byte tag under a 32-byte one-time key. **A key must authenticate one message
+/// only**; `ChaCha20Poly1305` makes a fresh one for each nonce. Compare tags with `ConstantTime.equal`. The key and
+/// the accumulator are wiped when the value is dropped.
+public struct Poly1305 {
+    r0: u64;
+    r1: u64;
+    s1: u64;   // r1 + r1 / 4
+    pad0: u64; // s, the key's second half
+    pad1: u64;
+    h: [u64; 3];
+    block: [u8; 16]; // a partial block of `used` bytes
+    used: usize;
+
+    /// The authenticator for a 32-byte `key`; the caller has checked the length.
+    fn keyed(key: Slice<u8>) -> Poly1305 {
+        let r0 = key.readLE<u64>(0) & 0x0FFFFFFC0FFFFFFF;
+        let r1 = key.readLE<u64>(8) & 0x0FFFFFFC0FFFFFFC;
+        return Poly1305 {
+            r0: r0,
+            r1: r1,
+            s1: r1.wrappingAdd(r1 >> 2),
+            pad0: key.readLE<u64>(16),
+            pad1: key.readLE<u64>(24),
+            h: [0u64; 3],
+            block: [0u8; 16],
+            used: 0,
+        };
+    }
+
+    /// An authenticator under `key` of no bytes yet; null unless the key is 32 bytes.
+    public fn create(key: Slice<u8>) -> Poly1305? {
+        if (key.length != 32) {
+            return null;
+        }
+        return Poly1305.keyed(key);
+    }
+
+    /// Feeds `bytes`. Whole blocks are taken straight from `bytes`; only a partial block is copied.
+    public fn update(borrow mut this, bytes: Slice<u8>) {
+        let n = bytes.length;
+        var k: usize = 0;
+        if (this.used > 0) {
+            while (this.used < 16 && k < n) {
+                this.block[this.used] = bytes[k];
+                this.used += 1;
+                k += 1;
+            }
+            if (this.used < 16) {
+                return;
+            }
+            let m0 = this.block[..].readLE<u64>(0);
+            let m1 = this.block[..].readLE<u64>(8);
+            polyBlock(mut this.h, this.r0, this.r1, this.s1, m0, m1, 1);
+            this.used = 0;
+        }
+        while (n - k >= 16) {
+            polyBlock(mut this.h, this.r0, this.r1, this.s1, bytes.readLE<u64>(k), bytes.readLE<u64>(k + 8), 1);
+            k += 16;
+        }
+        while (k < n) {
+            this.block[this.used] = bytes[k];
+            this.used += 1;
+            k += 1;
+        }
+    }
+
+    /// The tag of the bytes fed so far. It does not change the state.
+    public fn finish(borrow this) -> [u8; 16] {
+        var h = this.h;
+        if (this.used > 0) {
+            // The last partial block, with its 1 byte after the message and no 2^128 bit.
+            var last = [0u8; 16];
+            last[..this.used].copyFrom(this.block[..this.used]);
+            last[this.used] = 1;
+            polyBlock(mut h, this.r0, this.r1, this.s1, last[..].readLE<u64>(0), last[..].readLE<u64>(8), 0);
+            Secret.wipe(mut last);
+        }
+        // h mod 2^130 - 5: g = h + 5; if g reaches 2^130, h ≥ p and g - 2^130 is the remainder. Chosen by a mask.
+        let g0 = h[0].wrappingAdd(5);
+        let k0 = carryOut(h[0], 5, g0);
+        let g1 = h[1].wrappingAdd(k0);
+        let k1 = carryOut(h[1], k0, g1);
+        let g2 = h[2].wrappingAdd(k1);
+        let mask = 0u64.wrappingSub(g2 >> 2);
+        let h0 = (h[0] & ~mask) | (g0 & mask);
+        let h1 = (h[1] & ~mask) | (g1 & mask);
+        // + s, modulo 2^128
+        let t0 = h0.wrappingAdd(this.pad0);
+        let t1 = h1.wrappingAdd(this.pad1).wrappingAdd(carryOut(h0, this.pad0, t0));
+        var tag = [0u8; 16];
+        tag[..].writeLE(0, t0);
+        tag[..].writeLE(8, t1);
+        Secret.wipe(mut h);
+        return tag;
+    }
+
+    /// The tag of `bytes` under a 32-byte `key`, in one call; null unless the key is 32 bytes.
+    public fn of(key: Slice<u8>, bytes: Slice<u8>) -> [u8; 16]? {
+        if (key.length != 32) {
+            return null;
+        }
+        var p = Poly1305.keyed(key);
+        p.update(bytes);
+        return p.finish();
+    }
+
+    drop {
+        Secret.wipe(mut this.r0);
+        Secret.wipe(mut this.r1);
+        Secret.wipe(mut this.s1);
+        Secret.wipe(mut this.pad0);
+        Secret.wipe(mut this.pad1);
+        Secret.wipe(mut this.h);
+        Secret.wipe(mut this.block);
+    }
+}

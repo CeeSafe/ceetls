@@ -1,0 +1,69 @@
+// HMAC-SHA-384 (RFC 2104, FIPS 198-1), as lib/std's HmacSha256: the key's state is wiped when the code is dropped.
+
+/// HMAC-SHA-384 (RFC 2104, FIPS 198-1): a 48-byte message authentication code under a key of any length. A key
+/// longer than SHA-384's 128-byte block is first replaced by its SHA-384. Compare two codes with
+/// `ConstantTime.equal`, not `==`.
+public struct HmacSha384 {
+    inner: Sha384;       // fed the inner padded key, then the message
+    outerKey: [u8; 128]; // the key, padded to a block, XOR 0x5C
+
+    /// A code under `key` of no bytes yet.
+    public fn create(key: Slice<u8>) -> HmacSha384 {
+        var padded = [0u8; 128];
+        if (key.length > 128) {
+            var digest = Sha384.of(key);
+            padded[..48].copyFrom(digest[..]);
+            Secret.wipe(mut digest);
+        } else {
+            padded[..key.length].copyFrom(key);
+        }
+        var innerKey = [0u8; 128];
+        var outerKey = [0u8; 128];
+        for (k in 0..128usize) {
+            innerKey[k] = padded[k] ^ 0x36;
+            outerKey[k] = padded[k] ^ 0x5C;
+        }
+        var inner = Sha384.create();
+        inner.update(innerKey[..]);
+        let mac = HmacSha384 { inner: inner, outerKey: outerKey };
+        Secret.wipe(mut padded);
+        Secret.wipe(mut innerKey);
+        Secret.wipe(mut outerKey);
+        inner.wipe();
+        return mac;
+    }
+
+    /// A second code with the same key and the bytes fed so far, to feed apart. A code is not copied by `=`, since
+    /// its drop wipes its key.
+    public fn clone(borrow this) -> HmacSha384 => HmacSha384 { inner: this.inner, outerKey: this.outerKey };
+
+    /// Feeds `bytes` of the message.
+    public fn update(borrow mut this, bytes: Slice<u8>) {
+        this.inner.update(bytes);
+    }
+
+    /// The code of the bytes fed so far. It does not change the state: more bytes may be fed after it.
+    public fn finish(borrow this) -> [u8; 48] {
+        var inner = this.inner.finish();
+        var outer = Sha384.create();
+        outer.update(this.outerKey[..]);
+        outer.update(inner[..]);
+        let code = outer.finish();
+        Secret.wipe(mut inner);
+        outer.wipe(); // it absorbed the padded key
+        return code;
+    }
+
+    /// The code of `bytes` under `key`, in one call.
+    public fn of(key: Slice<u8>, bytes: Slice<u8>) -> [u8; 48] {
+        var h = HmacSha384.create(key);
+        h.update(bytes);
+        return h.finish();
+    }
+
+    /// The padded key XOR 0x5C, and the inner digest that absorbed it XOR 0x36, wiped.
+    drop {
+        this.inner.wipe();
+        Secret.wipe(mut this.outerKey);
+    }
+}
