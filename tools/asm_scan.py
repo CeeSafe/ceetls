@@ -7,16 +7,19 @@ compiles to assembly with each compiler given, at the flags `ceesafec build` use
 A reader then checks that each conditional branch depends on a length, a counter, an index bound or a public
 constant, never on a secret. Selects (csel, cmov) are listed apart: they do not branch.
 
-    python3 tools/asm_scan.py [--cc clang] [--cc gcc-14] [function ...]
+    python3 tools/asm_scan.py [--cc clang] [--cc gcc-14] [--branch-free] [function ...]
 
 Functions are named by their C names (`ceeF_polyBlock`, `ceeM_8Poly1305_finish`); without any, the defaults below.
-The exit status is 0; the scan reports, it does not judge.
+The scan reports; a reader judges. With --branch-free it also judges the functions of BRANCH_FREE, the arithmetic on
+secrets that has no length, loop or check of its own: the exit status is 1 if any of them has a conditional branch
+on any compiler given, or was not found. CI runs it so.
 """
 
 import argparse
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -56,6 +59,24 @@ SELECT = re.compile(r"\s+(csel|csinc|csinv|csneg|csetm?|cinc|cinv|cneg|ccmp|ccmn
 CALL = re.compile(r"\s+(bl|call\w*)\b")
 
 
+# The functions that must have no conditional branch at all, on any compiler: their only inputs are secrets and
+# constants, so any branch would be on a secret. The others branch on lengths, loop counters and public checks,
+# which a reader tells apart.
+BRANCH_FREE = [
+    "ceeF_carryOut",
+    "ceeF_polyBlock",
+    "ceeF_feMul",
+    "ceeF_feSwap",
+    "ceeF_feToBytes",
+    "ceeF_mac",
+    "ceeF_adc",
+    "ceeF_sbb",
+    "ceeF_reduceOnce",
+    "ceeF_modAdd",
+    "ceeF_modSub",
+]
+
+
 def functions_of(asm, name):
     lines = asm.split("\n")
     label = re.compile(r"^_?%s:" % re.escape(name))
@@ -74,10 +95,15 @@ def functions_of(asm, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cc", action="append", help="a C compiler (repeatable); default: clang")
+    parser.add_argument("--branch-free", action="store_true",
+                        help="fail if a function of BRANCH_FREE has a conditional branch")
     parser.add_argument("functions", nargs="*")
     args = parser.parse_args()
+    failures = []
     compilers = args.cc or ["clang"]
     names = args.functions or DEFAULT
+    if args.branch_free:
+        names = names + [n for n in BRANCH_FREE if n not in names]
 
     with tempfile.TemporaryDirectory() as tmp:
         out = pathlib.Path(tmp)
@@ -97,19 +123,31 @@ def main():
                 body = functions_of(asm, name)
                 if body is None:
                     print("%s: not found (inlined everywhere, or renamed)" % name)
+                    if args.branch_free and name in BRANCH_FREE:
+                        failures.append("%s on %s: not found" % (name, cc))
                     continue
                 branches = [l.strip() for l in body if BRANCH.match(l)]
                 selects = [l.strip() for l in body if SELECT.match(l)]
                 calls = sorted(set(l.strip() for l in body if CALL.match(l)))
                 print("%s: %d lines, %d conditional branches, %d selects, %d callees" % (
                     name, len(body), len(branches), len(selects), len(calls)))
+                if args.branch_free and name in BRANCH_FREE and branches:
+                    failures.append("%s on %s: %d conditional branches" % (name, cc, len(branches)))
                 for h in branches:
                     print("    branch  " + h)
                 for h in selects:
                     print("    select  " + h)
                 for h in calls:
                     print("    call    " + h)
+    if args.branch_free:
+        if failures:
+            print("\nBRANCH-FREE FUNCTIONS THAT BRANCH:")
+            for f in failures:
+                print("    " + f)
+            return 1
+        print("\nbranch-free: %d functions, no conditional branch on %s" % (len(BRANCH_FREE), ", ".join(compilers)))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

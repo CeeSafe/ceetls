@@ -246,3 +246,10 @@ into a conditional jump. Measures:
   rebuilding selects from the masks shows how little stands between the code and a branch, though: one heuristic
   in a later compiler. *Recommended: propose the CeeSafe ADR for `ConstantTime.select` and a value barrier anyway,
   before stage 2, rather than wait for a compiler to do it.*
+- 2026-12-06: CI (`.github/workflows/ci.yml`), in the private repository `CeeSafe/ceetls`: the tests compiled on
+  Linux x86-64 and macOS arm64, interpreted, and under the allocation sweep; the differential test (1 000
+  rounds); the timing test, reported but not failing the run (a shared runner is noisy); and §4's scan on x86-64
+  with GCC 13, GCC 14 and clang. `asm_scan.py --branch-free` fails the run if a function of its `BRANCH_FREE`
+  list (the field and limb arithmetic, whose only inputs are secrets and constants) has a conditional branch on
+  any compiler given; checked by a mutant `feSwap` that returns early when its bit is 0, which it catches on
+  clang and GCC. The functions with lengths and loops are still read by a person.

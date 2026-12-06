@@ -1,0 +1,142 @@
+# ceetls CI (ADR 0001 §3 and §4): the tests compiled on Linux x86-64 and macOS arm64, interpreted, and under the
+# allocation sweep; the assembly scan with GCC and clang on x86-64, failing if a branch-free function branches; the
+# differential test against OpenSSL; and the timing test, which reports but does not fail the run (a shared
+# runner's noise is not this package's leak).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The release stage 1 was verified with.
+  CEESAFE_VERSION: v0.95.64
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: Check and format
+        run: |
+          set -e
+          ceesafec --version
+          ceesafec check --deny-warnings
+          ceesafec fmt --check
+          ceesafec fmt --check tests
+          for p in tools/differential tools/timing; do
+            (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
+          done
+      - name: Tests, compiled
+        run: ceesafec test --deny-warnings
+      - name: Allocation sweep
+        run: ceesafec test --sweep alloc
+
+  interpreted:
+    name: tests, interpreted
+    runs-on: ubuntu-24.04
+    # X25519's and P-256's tests are slow in the interpreter: some 27 minutes on 8 jobs on an M-series Mac.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: Tests, interpreted
+        run: ceesafec test --interp --timeout 1800 --jobs "$(nproc)"
+
+  constant-time:
+    name: assembly scan (x86-64, GCC and clang)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: Compilers
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-14 clang
+          gcc --version | head -1; gcc-14 --version | head -1; clang --version | head -1
+      # Every function's branches, selects and calls, for a reader; the run fails if a function of BRANCH_FREE
+      # has a conditional branch on any of the three compilers.
+      - name: Scan
+        run: |
+          set -o pipefail
+          python3 -I tools/asm_scan.py --cc gcc --cc gcc-14 --cc clang --branch-free | tee scan.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### Assembly scan, x86-64'
+            echo '```'
+            grep -v '^    call' scan.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  differential:
+    name: against OpenSSL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: OpenSSL, through Python's cryptography
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q cryptography
+      - name: Build the driver
+        working-directory: tools/differential
+        run: ceesafec build
+      - name: Compare
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/venv/bin/python" -I tools/differential.py --cases 1000 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  timing:
+    name: timing (reports only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: Build
+        working-directory: tools/timing
+        run: ceesafec build
+      - name: Measure
+        run: |
+          set -o pipefail
+          { echo '### Timing (dudect), x86-64 shared runner'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          python3 -I tools/timing.py --samples 100000 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $status
