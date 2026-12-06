@@ -56,6 +56,8 @@ BRANCH = re.compile(r"\s+(b\.\w+|cbn?z|tbn?z|j(?!mp\b)\w+)\b")
 # Conditional selects and sets: constant-time on both (Arm lists CSEL among its data-independent-timing
 # instructions; x86's CMOV does not branch), so reported apart, for the record.
 SELECT = re.compile(r"\s+(csel|csinc|csinv|csneg|csetm?|cinc|cinv|cneg|ccmp|ccmn|cmov\w+|set\w+)\b")
+# A stack protector's canary: x86-64 Linux's %fs:40, and the guard symbol elsewhere.
+STACK_GUARD = re.compile(r"%fs:(40|0x28)\b|stack_chk_guard")
 CALL = re.compile(r"\s+(bl|call\w*)\b")
 
 
@@ -126,15 +128,22 @@ def main():
                     if args.branch_free and name in BRANCH_FREE:
                         failures.append("%s on %s: not found" % (name, cc))
                     continue
-                branches = [l.strip() for l in body if BRANCH.match(l)]
+                # Each branch with the instructions before it, so a reader sees what it tests. A stack
+                # protector's check (the canary compared before the return) is public, and kept apart.
+                branches, guards = [], []
+                for k, l in enumerate(body):
+                    if BRANCH.match(l):
+                        before = [b.strip() for b in body[max(0, k - 4):k] if b.strip() and not b.strip().startswith(".")]
+                        entry = (l.strip(), before[-3:])
+                        (guards if any(STACK_GUARD.search(b) for b in before) else branches).append(entry)
                 selects = [l.strip() for l in body if SELECT.match(l)]
                 calls = sorted(set(l.strip() for l in body if CALL.match(l)))
-                print("%s: %d lines, %d conditional branches, %d selects, %d callees" % (
-                    name, len(body), len(branches), len(selects), len(calls)))
+                print("%s: %d lines, %d conditional branches, %d stack-guard checks, %d selects, %d callees" % (
+                    name, len(body), len(branches), len(guards), len(selects), len(calls)))
                 if args.branch_free and name in BRANCH_FREE and branches:
                     failures.append("%s on %s: %d conditional branches" % (name, cc, len(branches)))
-                for h in branches:
-                    print("    branch  " + h)
+                for h, before in branches:
+                    print("    branch  %-24s after: %s" % (h, " | ".join(before)))
                 for h in selects:
                     print("    select  " + h)
                 for h in calls:
