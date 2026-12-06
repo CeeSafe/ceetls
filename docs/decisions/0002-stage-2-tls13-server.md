@@ -315,3 +315,22 @@ The risk is in interop: what real clients send that the RFC allows and the trace
   - data both ways.
   157 tests pass; the allocation sweep is clean (10 501 runs). Next: resumption (stateless tickets, psk_dhe_ke,
   RFC 8448 §4 up to early data).
+- 2026-12-07: resumption (`src/tls/ticket.cee`). After a full handshake the server sends `ticketCount` tickets
+  (one by default; none after a resumption), each with its own nonce, age_add and PSK. A ticket is the state of
+  §2.2 sealed with ChaCha20-Poly1305 under the current ticket key. `rotateTicketKeys()` keeps the previous key, and
+  the keys are wiped with the configuration.
+  - The server tries up to four offered identities, with psk_dhe_ke only. A ticket must open, match the suite and
+    SNI name, and not have expired; its binder is compared in constant time, after the HelloRetryRequest's
+    message_hash when there was one. Any failure falls back to a full handshake.
+  - Early data is turned down as §4.2.10 allows: records that do not open under the handshake keys are skipped,
+    up to 64 KiB.
+  - The test client takes a ticket from a full handshake and resumes with it, over every suite and group: no
+    Certificate, no new ticket, data both ways. A changed ticket, a wrong binder, psk_ke alone, another suite, two
+    key rotations and an expired ticket each give a full handshake, and one rotation still resumes.
+  - RFC 8448 §4: offered §3's ticket (whose state is replayed, since §3's server sealed it), the server checks the
+    trace's binder, skips the early data record, and sends the trace's ServerHello byte for byte. Its
+    EncryptedExtensions are the trace's without early_data, and its Finished is right under the trace's handshake
+    secret.
+  - `setAlpn` now reports running out of memory.
+  159 tests pass; the allocation sweep is clean (11 063 runs). Next: the SNI table and the remaining
+  configuration (PEM loading), then `ceetls_web`.

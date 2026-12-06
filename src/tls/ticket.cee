@@ -1,0 +1,171 @@
+// Stateless session tickets (ADR 0002 §2.2): what a resumption needs, sealed with ChaCha20-Poly1305 under the
+// server's ticket key, so that the server stores nothing.
+//
+// A ticket is a 12-byte nonce, the sealed state and its 16-byte tag. The state is a version byte (1), the suite,
+// the issue time in Unix milliseconds, the lifetime in seconds, age_add, then the PSK, the ALPN protocol and the
+// SNI name, each with its length.
+
+const TICKET_VERSION: u8 = 1;
+const TICKET_OVERHEAD: usize = 12 + 16;
+/// Ties a sealed ticket to this use of the key.
+const TICKET_CONTEXT: StringView = "ceetls ticket";
+/// RFC 8446 §4.6.1: a ticket lives seven days at most.
+const TICKET_LIFETIME_MAX: u32 = 604800;
+/// psk_dhe_ke (RFC 8446 §4.2.9): the only PSK mode the server takes.
+const PSK_DHE_KE: u8 = 1;
+/// How far the clock may have gone back since a ticket was issued, in milliseconds.
+const TICKET_CLOCK_SKEW: u64 = 60000;
+
+/// What a ticket carries: the PSK it resumes with, and what the resumption must match.
+struct TicketState {
+    suite: CipherSuite;
+    psk: HashValue;
+    ageAdd: u32;
+    issuedMillis: u64;
+    lifetime: u32;
+    alpn: Vector<u8>;
+    serverName: Vector<u8>;
+
+    fn copy(borrow this) -> Result<TicketState, AllocError> {
+        var alpn = Vector<u8>.create();
+        alpn.extend(this.alpn.view())?;
+        var name = Vector<u8>.create();
+        name.extend(this.serverName.view())?;
+        return Ok(TicketState {
+            suite: this.suite,
+            psk: this.psk.clone(),
+            ageAdd: this.ageAdd,
+            issuedMillis: this.issuedMillis,
+            lifetime: this.lifetime,
+            alpn: alpn,
+            serverName: name,
+        });
+    }
+
+    fn encode(borrow this) -> Result<Vector<u8>, AllocError> {
+        var w = Writer.create();
+        w.u8(TICKET_VERSION)?;
+        w.u16(suiteCode(this.suite))?;
+        w.u32(truncate<u32>(this.issuedMillis >> 32))?;
+        w.u32(truncate<u32>(this.issuedMillis))?;
+        w.u32(this.lifetime)?;
+        w.u32(this.ageAdd)?;
+        let psk = w.open(1)?;
+        w.put(this.psk.view())?;
+        w.close(psk, 1);
+        let alpn = w.open(1)?;
+        w.put(this.alpn.view())?;
+        w.close(alpn, 1);
+        let name = w.open(2)?;
+        w.put(this.serverName.view())?;
+        w.close(name, 2);
+        return Ok(w.bytes);
+    }
+
+    /// The state in `data`, or null when it is not one this version wrote.
+    fn decode(data: Slice<u8>) -> Result<TicketState?, AllocError> {
+        var c = Cursor.over(data);
+        if (c.u8(data) != Some(TICKET_VERSION)) {
+            return Ok(null);
+        }
+        let suite = suiteOf(c.u16(data) ?? 0) ?? { return Ok(null); };
+        let high = c.u32(data) ?? { return Ok(null); };
+        let low = c.u32(data) ?? { return Ok(null); };
+        let lifetime = c.u32(data) ?? { return Ok(null); };
+        let ageAdd = c.u32(data) ?? { return Ok(null); };
+        let psk = c.vector(data, 1, 32, 48) ?? { return Ok(null); };
+        let alpn = c.vector(data, 1, 0, 255) ?? { return Ok(null); };
+        let name = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
+        if (!c.finished() || psk.remaining() != (if (suiteUsesSha384(suite)) 48 else 32)) {
+            return Ok(null);
+        }
+        var alpnBytes = Vector<u8>.create();
+        alpnBytes.extend(data[alpn.at..alpn.end])?;
+        var nameBytes = Vector<u8>.create();
+        nameBytes.extend(data[name.at..name.end])?;
+        return Ok(TicketState {
+            suite: suite,
+            psk: HashValue.of(data[psk.at..psk.end]),
+            ageAdd: ageAdd,
+            issuedMillis: ((high as u64) << 32) | (low as u64),
+            lifetime: lifetime,
+            alpn: alpnBytes,
+            serverName: nameBytes,
+        });
+    }
+}
+
+/// `state`, sealed under `key` with `nonce`, which must not repeat under one key.
+fn sealTicket(key: Slice<u8>, nonce: [u8; 12], state: borrow TicketState) -> Result<Vector<u8>, AllocError> {
+    var plain = state.encode()?;
+    let aead = ChaCha20Poly1305.create(key) ?? { panic("a ticket key is 32 bytes"); };
+    let tag = aead.seal(nonce, TICKET_CONTEXT.bytes(), plain.viewMut());
+    // `plain` now holds the ciphertext: nothing secret is left in it.
+    var out = Vector<u8>.withCapacity(TICKET_OVERHEAD + plain.length)?;
+    out.extend(nonce[..])?;
+    out.extend(plain.view())?;
+    out.extend(tag[..])?;
+    return Ok(out);
+}
+
+/// The state sealed in `ticket` under `key`, or null when it does not open.
+fn openTicket(key: Slice<u8>, ticket: Slice<u8>) -> Result<TicketState?, AllocError> {
+    if (ticket.length < TICKET_OVERHEAD) {
+        return Ok(null);
+    }
+    let aead = ChaCha20Poly1305.create(key) ?? { panic("a ticket key is 32 bytes"); };
+    var nonce = [0u8; 12];
+    nonce[..].copyFrom(ticket[..12]);
+    var tag = [0u8; 16];
+    tag[..].copyFrom(ticket[ticket.length - 16..]);
+    var plain = Vector<u8>.withCapacity(ticket.length - TICKET_OVERHEAD)?;
+    plain.extend(ticket[12..ticket.length - 16])?;
+    if (!aead.open(nonce, TICKET_CONTEXT.bytes(), plain.viewMut(), tag)) {
+        return Ok(null);
+    }
+    let state = TicketState.decode(plain.view());
+    let bytes = plain.viewMut();
+    Secret.wipe(mut bytes);
+    return state;
+}
+
+/// The state of an offered ticket: the trace tests' replayed one, or one that opens under either ticket key.
+fn ticketOf(c: borrow ServerConfig, identity: Slice<u8>) -> Result<TicketState?, AllocError> {
+    match (borrow c.replayTicketState) {
+        Some(t) => {
+            if (identity == c.replayTicket.view()) {
+                return Ok(t.copy()?);
+            }
+        }
+        null => {}
+    }
+    let current = openTicket(c.ticketKey[..], identity)?;
+    if (current.isSome() || !c.hasPreviousTicketKey) {
+        return Ok(current);
+    }
+    return openTicket(c.previousTicketKey[..], identity);
+}
+
+/// Whether a ticket may resume this handshake: the same suite and SNI name, and not expired.
+fn ticketUsable(t: borrow TicketState, suite: CipherSuite, serverName: Slice<u8>, now: u64) -> bool {
+    if (suiteCode(t.suite) != suiteCode(suite) || t.serverName.view() != serverName) {
+        return false;
+    }
+    if (now < t.issuedMillis) {
+        return t.issuedMillis - now <= TICKET_CLOCK_SKEW;
+    }
+    return now - t.issuedMillis <= (t.lifetime as u64) * 1000;
+}
+
+/// Whether `binder` is the PSK binder of the ClientHello up to its binders (§4.2.11.2), after `prefix` (the
+/// message_hash and HelloRetryRequest, after one). Compared in constant time.
+fn binderMatches(psk: Slice<u8>, prefix: Slice<u8>, partialHello: Slice<u8>, binder: Slice<u8>) -> bool {
+    let sha384 = psk.length == 48;
+    let early = KeySchedule.create(sha384, psk);
+    let binderKey = early.derive("res binder", hashOf(sha384, []).view());
+    var transcript = Transcript.create(sha384);
+    transcript.update(prefix);
+    transcript.update(partialHello);
+    let expected = finishedData(sha384, binderKey.view(), transcript.current().view());
+    return binder.length == expected.length && ConstantTime.equal(binder, expected.view());
+}

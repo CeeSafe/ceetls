@@ -37,6 +37,7 @@ fn replayingConfig(trace: StringView, helloIndex: usize, ticket: bool) -> Server
     config.replayEntropy.extend(key.view())!;
     if (!ticket) {
         // §5 and §7 send none.
+        config.ticketCount = 0;
         return config;
     }
     let nst = trace1(trace, "server construct a NewSessionTicket", "NewSessionTicket");
@@ -280,4 +281,66 @@ fn serverRefusals() -> Result<void, TestFailure> {
     Check.isTrue(suites.feed(ch.view()).isErr(), "no common suite")?;
     Check.isTrue(failedWith(suites, AlertDescription.HandshakeFailure), "handshake_failure")?;
     return Ok();
+}
+
+@test
+fn serverReplaysResumption() -> Result<void, TestFailure> {
+    // §4: the client offers §3's ticket, with early data. The server checks the binder and resumes; its
+    // ServerHello is the trace's byte for byte. It turns the early data down, as stage 2 does, so its
+    // EncryptedExtensions lack early_data, and its Finished covers that. The early data record is skipped.
+    let S = RFC8448_SIMPLE;
+    let T = RFC8448_RESUMED;
+    var config = replayingConfig(S, 0, false);
+    config.replayEntropy.clear();
+    let sh = trace1(T, "server construct a ServerHello", "ServerHello");
+    config.replayEntropy.extend(sh.view()[6..38])!;
+    config.replayEntropy.extend(trace1(T, "server create an ephemeral", "private key").view())!;
+    config.clockMillis = 1800000000000;
+
+    // What §3's ticket stands for: the PSK from §3's resumption secret and the ticket's nonce.
+    let nst = trace1(S, "server construct a NewSessionTicket", "NewSessionTicket");
+    let nonceLength = nst[12] as usize;
+    let ticketAt = 13 + nonceLength;
+    let ticketLength = nst.view().readBE<u16>(ticketAt) as usize;
+    config.replayTicket.extend(nst.view()[ticketAt + 2..ticketAt + 2 + ticketLength])!;
+    let resumptionSecret = trace1(S, "client derive secret \"tls13 res master\"", "expanded");
+    var name = Vector<u8>.create();
+    name.extend("server".bytes())!;
+    config.replayTicketState = TicketState {
+        suite: CipherSuite.Aes128GcmSha256,
+        psk: expandLabel(false, resumptionSecret.view(), "resumption", nst.view()[13..13 + nonceLength]),
+        ageAdd: nst.view().readBE<u32>(8),
+        issuedMillis: 1800000000000,
+        lifetime: nst.view().readBE<u32>(4),
+        alpn: Vector<u8>.create(),
+        serverName: name,
+    };
+    var server = ServerConnection.create(Arc.create(config)!);
+
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 0).view())?;
+    fed(mut server, traceValue(T, "client send application_data record", "complete record", 0).view())?;
+    Check.isTrue(server.resumed(), "the server takes §3's ticket")?;
+    let sent = recordsOf(drained(mut server).view());
+    Check.equalU64(sent.length as u64, 2)?;
+    let shRecord = traceValue(T, "server send handshake record", "complete record", 0);
+    Check.equalBytes(sent[0].view(), shRecord.view())?;
+
+    // The flight opens under the trace's server handshake secret: EncryptedExtensions without early_data
+    // (its last 4 bytes in the trace), then a Finished over that.
+    let sHs = trace1(T, "server derive secret \"tls13 s hs traffic\"", "expanded");
+    var keys = RecordProtection.create(CipherSuite.Aes128GcmSha256, sHs.view());
+    let (inner, messages) = opened(mut keys, sent[1].view());
+    Check.equalU64(inner as u64, 22)?;
+    let traceEe = trace1(T, "server construct an EncryptedExtensions", "EncryptedExtensions");
+    var ee = joined(traceEe.view()[..traceEe.length - 4], []);
+    ee[3] -= 4;
+    ee[5] -= 4;
+    Check.equalBytes(messages.view()[..ee.length], ee.view())?;
+    let ch = trace1(T, "client send handshake record", "payload");
+    var transcript = Transcript.create(false);
+    transcript.update(ch.view());
+    transcript.update(trace1(T, "server construct a ServerHello", "ServerHello").view());
+    transcript.update(ee.view());
+    let verify = finishedData(false, sHs.view(), transcript.current().view());
+    return Check.equalBytes(messages.view()[ee.length..], joined([20u8, 0, 0, 32][..], verify.view()).view());
 }

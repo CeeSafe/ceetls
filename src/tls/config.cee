@@ -41,11 +41,21 @@ public struct ServerConfig {
     /// The groups listed in EncryptedExtensions' supported_groups (RFC 8446 §4.2.7); empty sends none.
     advertisedGroups: Vector<u16>;
     ticketLifetime: u32;
+    /// How many NewSessionTickets follow a full handshake; 0 turns resumption off.
+    ticketCount: u16;
+    /// The ticket keys: tickets are sealed under the current one and open under either.
+    ticketKey: [u8; 32];
+    previousTicketKey: [u8; 32];
+    hasPreviousTicketKey: bool;
+    /// The time in Unix milliseconds, fixed by the trace tests; 0 reads the clock.
+    clockMillis: u64;
     // The trace tests' replays: the bytes the randomness gives out, and the ticket to send.
     replayEntropy: Vector<u8>;
     replayTicket: Vector<u8>;
     /// RFC 8448 §5's HelloRetryRequest cookie (§4.2.2); this server keeps its state and sends none of its own.
     replayCookie: Vector<u8>;
+    /// What the replayed ticket stands for, when a client offers it back (RFC 8448 §4 offers §3's).
+    replayTicketState: TicketState?;
 
     /// A server with a P-256 key and its certificate chain (DER, the leaf first).
     public fn withP256(chain: Slice<Vector<u8>>, key: P256PrivateKey) -> Result<ServerConfig, AllocError> {
@@ -82,25 +92,70 @@ public struct ServerConfig {
             groups: preference,
             advertisedGroups: groups,
             ticketLifetime: 86400,
+            ticketCount: 1,
+            ticketKey: freshTicketKey(),
+            previousTicketKey: [0u8; 32],
+            hasPreviousTicketKey: false,
+            clockMillis: 0,
             replayEntropy: Vector<u8>.create(),
             replayTicket: Vector<u8>.create(),
             replayCookie: Vector<u8>.create(),
+            replayTicketState: null,
         });
     }
 
+    /// A new ticket key; tickets sealed under the one before still open until the next rotation.
+    public fn rotateTicketKeys(borrow mut this) {
+        this.previousTicketKey = this.ticketKey;
+        this.hasPreviousTicketKey = true;
+        this.ticketKey = freshTicketKey();
+    }
+
+    /// How long tickets may be used, in seconds: at most seven days (RFC 8446 §4.6.1), one by default.
+    public fn setTicketLifetime(borrow mut this, seconds: u32) {
+        this.ticketLifetime = if (seconds < TICKET_LIFETIME_MAX) seconds else TICKET_LIFETIME_MAX;
+    }
+
+    /// How many tickets follow a full handshake (one by default); 0 turns resumption off.
+    public fn setTicketCount(borrow mut this, count: u16) {
+        this.ticketCount = count;
+    }
+
+    drop {
+        Secret.wipe(mut this.ticketKey);
+        Secret.wipe(mut this.previousTicketKey);
+    }
+
+    fn now(borrow this) -> u64 {
+        if (this.clockMillis != 0) {
+            return this.clockMillis;
+        }
+        return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+
     /// The application protocols the server speaks, its preference first ("h2", "http/1.1"): it chooses the first
-    /// the client also offers. False when out of memory or a name is empty or longer than 255 bytes.
-    public fn setAlpn(borrow mut this, protocols: Slice<StringView>) -> bool {
+    /// the client also offers. False, and none set, when a name is empty or longer than 255 bytes.
+    public fn setAlpn(borrow mut this, protocols: Slice<StringView>) -> Result<bool, AllocError> {
         this.alpn.clear();
         for (p in protocols) {
             if (p.length == 0 || p.length > 255) {
-                return false;
-            }
-            var v = Vector<u8>.create();
-            if (v.extend(p.bytes()).isErr() || this.alpn.push(v).isErr()) {
-                return false;
+                this.alpn.clear();
+                return Ok(false);
             }
         }
-        return true;
+        for (p in protocols) {
+            var v = Vector<u8>.create();
+            v.extend(p.bytes())?;
+            this.alpn.push(v)?;
+        }
+        return Ok(true);
     }
+}
+
+fn freshTicketKey() -> [u8; 32] {
+    var key = [0u8; 32];
+    if (Random.fill(mut key[..]).isErr()) {
+        panic("no system randomness for the ticket key");
+    }
+    return key;
 }
