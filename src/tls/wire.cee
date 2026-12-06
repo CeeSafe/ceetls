@@ -156,3 +156,14 @@ struct Writer {
         }
     }
 }
+
+/// Removes the first `count` bytes of `v`, moving the rest to the front.
+fn removePrefix(v: borrow mut Vector<u8>, count: usize) {
+    let length = v.length;
+    if (count >= length) {
+        v.clear();
+        return;
+    }
+    v.viewMut().copyWithin(count, 0, length - count);
+    v.truncate(length - count);
+}

@@ -291,3 +291,16 @@ The risk is in interop: what real clients send that the RFC allows and the trace
   ClientHello is refused without a panic. The trace generator now keeps values printed as "(empty)". Departure
   from §2.2: `record_size_limit` (RFC 8449) is in stage 2 after all. Firefox sends it, §3's server acknowledges
   it, and it is a few lines.
+- 2026-12-06: the server's handshake (`src/tls/server.cee`, `config.cee`). The sans-I/O `ServerConnection` covers
+  feed, takeOutput, next, read, write and close. It does the full handshake with x25519 or secp256r1, sends a
+  HelloRetryRequest when no share it takes is offered, and supports compatibility mode, ALPN, SNI,
+  record_size_limit and KeyUpdate both ways. A close_notify is a half-close. The randomness, the signature, the
+  HelloRetryRequest cookie and the ticket can be replayed through the configuration (§2.3). With them, the server
+  reproduces RFC 8448 byte for byte:
+  - §3: every record it sends, the ticket included once its early_data extension is removed;
+  - §5: the HelloRetryRequest with its cookie, then the handshake on secp256r1;
+  - §7: the echoed session id and the ChangeCipherSpec.
+  The same flight comes out when the ClientHello is fed one byte at a time. Refusals send their alerts, in the
+  clear or sealed as the keys require: an early ChangeCipherSpec, an overlong record, a changed Finished
+  (bad_record_mac), early application data, no common suite. 153 tests pass; the allocation sweep is clean
+  (10 053 runs). Next: signing with a P-256 certificate, tested against a client, then resumption.
