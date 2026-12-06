@@ -304,3 +304,14 @@ The risk is in interop: what real clients send that the RFC allows and the trace
   clear or sealed as the keys require: an early ChangeCipherSpec, an overlong record, a changed Finished
   (bad_record_mac), early application data, no common suite. 153 tests pass; the allocation sweep is clean
   (10 053 runs). Next: signing with a P-256 certificate, tested against a client, then resumption.
+- 2026-12-07: the server signs with a real P-256 key. A small TLS 1.3 client in the tests
+  (`tests/tls_server_client_tests.cee`), written from RFC 8446, drives it with AES-128-GCM, AES-256-GCM and
+  ChaCha20-Poly1305 on x25519 or secp256r1. For each, it checks:
+  - the CertificateVerify, against the key's public half;
+  - both Finished messages;
+  - ALPN's choice (the server's preference among the client's offers), and the SNI and record_size_limit
+    acknowledgements;
+  - that a 257-byte limit keeps every record at 256 bytes of plaintext or fewer;
+  - data both ways.
+  157 tests pass; the allocation sweep is clean (10 501 runs). Next: resumption (stateless tickets, psk_dhe_ke,
+  RFC 8448 §4 up to early data).
