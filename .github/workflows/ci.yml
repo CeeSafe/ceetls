@@ -1,4 +1,5 @@
-# ceetls CI (ADR 0001 §3 and §4): the tests compiled on Linux x86-64 and macOS arm64, interpreted, and under the
+# ceetls CI (ADR 0001 §3 and §4): the tests compiled on Linux x86-64 and macOS arm64, interpreted (on main and by
+# hand), and under the
 # allocation sweep; the assembly scan with GCC and clang on x86-64, failing if a branch-free function branches; the
 # differential test against OpenSSL; and the timing test, which reports but does not fail the run (a shared
 # runner's noise is not this package's leak).
@@ -52,8 +53,11 @@ jobs:
       - name: Allocation sweep
         run: ceesafec test --sweep alloc
 
+  # Slow (half an hour or more), so not on every push to a pull request, where each push would cancel it: on main,
+  # and by hand (Actions, "Run workflow") before a merge.
   interpreted:
     name: tests, interpreted
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     # X25519's and P-256's tests are slow in the interpreter: some 27 minutes on 8 jobs on an M-series Mac.
     timeout-minutes: 150
