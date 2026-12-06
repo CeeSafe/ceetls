@@ -214,3 +214,19 @@ into a conditional jump. Measures:
   signatures, and refusing them over another digest; then the edges: P-256's keys 1, 2, n - 2 and n - 1 and the
   refused 0 and n. 1 000 rounds: 14 007 cases, none different. Only the test links OpenSSL; the package does not.
   Next: the timing test, GCC's scan, and speed on an idle machine.
+- 2026-12-06: §3's timing test. `tools/timing` (CeeSafe) times each target with `Clock.monotonicNanos`, on a
+  fixed secret (all zero but a last byte of 1: for P-256 the key d = 1, whose windows are all zero but one) and on
+  random ones, the classes in random order; `tools/timing.py` computes Welch's t on all the times and under each
+  of dudect's 100 percentile crops, and takes the largest. Targets: X25519 and P-256 ECDH (the private key),
+  P-256's public key and ECDSA signing, ChaCha20-Poly1305 sealing (the key) and opening against a wrong tag that
+  differs in its last byte only or everywhere, Poly1305, HMAC-SHA-384, SHA-384 (the message's content), HKDF.
+  On this machine (Apple silicon, load average 4): every |t| below 2.7, with 200 000 samples of each fast target,
+  50 000 of X25519 and 20 000 of each P-256 one; the threshold is 4.5. Two lessons, kept in the tools: the first
+  run gave Poly1305 |t| = 25, from the harness, which drew class 1's random secret just before measuring it
+  (every input is now made before any measuring, as dudect does); and a test that finds nothing must show it can
+  find something, so a positive control leaks on purpose (64 dependent multiplications, some 80 ns, when a
+  secret bit is set, against Poly1305's 900 ns) and must be caught: it is, at |t| = 262. A first control of 16
+  linear steps was not caught: clang folded them into one. The timer ticks every 42 ns here; the test sees a
+  leak of a few tens of nanoseconds, not of a few cycles. X25519 takes 68 µs and a P-256 scalar multiplication
+  320 µs on this less loaded machine (§6's earlier figures were taken at load 76).
+  Next: GCC's assembly scan (on Linux), then stage 1's review.

@@ -1,0 +1,180 @@
+// The measuring half of the timing test (ADR 0001 §3; dudect: Reparaz, Balasch and Verbauwhede, 2017).
+//
+//     timing <target> <samples>
+//
+// For each sample, chooses a class at random: 0 takes a fixed secret, 1 a fresh random one; then times the target
+// on it, its public inputs fixed. Writes `class nanoseconds` a line, after all the measuring; tools/timing.py
+// computes Welch's t between the classes. A constant-time target shows no difference whatever the secret is.
+
+import ceetls;
+
+/// Fills `secret` for the class: all zero but its last byte, 1 (a valid scalar for every target), or random.
+fn prepare(secret: SliceMut<u8>, class: u64) {
+    if (class == 0) {
+        secret.fill(0);
+        secret[secret.length - 1] = 1;
+    } else {
+        if (Random.fill(secret).isErr()) {
+            panic("no random source");
+        }
+    }
+}
+
+/// Folds bytes into the sink, so that the compiler keeps the work measured.
+fn fold(sink: u64, bytes: Slice<u8>) -> u64 {
+    var s = sink;
+    for (b in bytes) {
+        s = s.rotateLeft(5) ^ (b as u64);
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let target = Process.argument(1) ?? "";
+    let samples = (Process.argument(2) ?? "10000").parseInt<u64>() ?? 10000;
+    var classes = Vector<u8>.withCapacity(samples as usize)!;
+    var times = Vector<u64>.withCapacity(samples as usize)!;
+    var secret = [0u8; 32];
+    var sink: u64 = 0;
+
+    // The public inputs.
+    var message = [0u8; 1024];
+    for (i in 0..1024usize) {
+        message[i] = truncate<u8>(i * 7);
+    }
+    let x25519Peer = X25519PrivateKey.fromBytes(message[..32]) ?? { panic("x25519 peer"); };
+    let x25519PeerPublic = x25519Peer.publicKey();
+    let p256Peer = P256PrivateKey.fromBytes(message[32..64]) ?? { panic("p256 peer"); };
+    let p256PeerPublic = p256Peer.publicKey();
+    let digest = Sha256.of(message[..]);
+    let aeadKey = ChaCha20Poly1305.create(message[64..96]) ?? { panic("aead key"); };
+    var nonce = [0u8; 12];
+    let associated = [7u8; 16];
+    var ciphertext = message;
+    let goodTag = aeadKey.seal(nonce, associated[..], mut ciphertext[..]);
+
+    // Every class and secret is chosen before any measuring (as dudect does): a random draw just before a
+    // measurement would disturb the caches for one class only.
+    let count = samples as usize;
+    var secrets = Vector<u8>.withCapacity(count * 32)!;
+    for (n in 0..count) {
+        let class = Random.below(2).ok() ?? { panic("no random source"); };
+        classes.push(truncate<u8>(class))!;
+        prepare(mut secret[..], class);
+        secrets.extend(secret[..])!;
+    }
+
+    for (n in 0..count) {
+        let class = classes[n] as u64;
+        secret[..].copyFrom(secrets.view()[n * 32..n * 32 + 32]);
+        var data = [0u8; 1024];
+        data[..].copyFrom(message[..]);
+        var start: u64 = 0;
+        var end: u64 = 0;
+        if (target == "x25519") {
+            let key = X25519PrivateKey.fromBytes(secret[..]) ?? { panic("x25519 key"); };
+            start = Clock.monotonicNanos();
+            let s = key.sharedSecret(x25519PeerPublic[..]) ?? { panic("x25519"); };
+            end = Clock.monotonicNanos();
+            sink = fold(sink, s[..]);
+        } else if (target == "p256-ecdh" || target == "p256-sign" || target == "p256-public") {
+            // A random scalar is not below n once in 2^32 draws: then draw again (here, rarely enough).
+            var key = P256PrivateKey.fromBytes(secret[..]);
+            while (key.isNull()) {
+                prepare(mut secret[..], class);
+                key = P256PrivateKey.fromBytes(secret[..]);
+            }
+            let k = key ?? { panic("p256 key"); };
+            if (target == "p256-ecdh") {
+                start = Clock.monotonicNanos();
+                let s = k.sharedSecret(p256PeerPublic);
+                end = Clock.monotonicNanos();
+                sink = fold(sink, s[..]);
+            } else if (target == "p256-sign") {
+                start = Clock.monotonicNanos();
+                let s = k.signSha256(digest);
+                end = Clock.monotonicNanos();
+                sink = fold(sink, s[..]);
+            } else {
+                start = Clock.monotonicNanos();
+                let p = k.publicKey();
+                end = Clock.monotonicNanos();
+                let b = p.toBytes();
+                sink = fold(sink, b[..]);
+            }
+        } else if (target == "aead-seal") {
+            let aead = ChaCha20Poly1305.create(secret[..]) ?? { panic("aead"); };
+            start = Clock.monotonicNanos();
+            let tag = aead.seal(nonce, associated[..], mut data[..]);
+            end = Clock.monotonicNanos();
+            sink = fold(sink, tag[..]);
+        } else if (target == "aead-open-tag") {
+            // Two wrong tags: one differing from the right one in its last byte only, one random. A comparison
+            // that stops at the first difference would take longer on the first.
+            var tag = goodTag;
+            if (class == 0) {
+                tag[15] = tag[15] ^ 1;
+            } else {
+                tag[..].copyFrom(secret[..16]);
+            }
+            var sealed = [0u8; 1024];
+            sealed[..].copyFrom(ciphertext[..]);
+            start = Clock.monotonicNanos();
+            let ok = aeadKey.open(nonce, associated[..], mut sealed[..], tag);
+            end = Clock.monotonicNanos();
+            sink = sink ^ (if (ok) 1 else 0);
+        } else if (target == "poly1305") {
+            start = Clock.monotonicNanos();
+            let tag = Poly1305.of(secret[..], message[..]) ?? { panic("poly1305"); };
+            end = Clock.monotonicNanos();
+            sink = fold(sink, tag[..]);
+        } else if (target == "control") {
+            // The positive control: Poly1305 and, when the secret's last bit is 1, 64 dependent multiplications
+            // (some 80 nanoseconds, under a tenth of Poly1305's time). Its |t| must be large, or the test sees nothing.
+            start = Clock.monotonicNanos();
+            let tag = Poly1305.of(secret[..], message[..]) ?? { panic("poly1305"); };
+            var extra = tag[0] as u64;
+            if ((secret[31] & 1) == 1) {
+                // Squarings: not a linear recurrence, so the compiler cannot fold them into one step.
+                for (i in 0..64u64) {
+                    extra = extra.wrappingMul(extra | 1).wrappingAdd(i);
+                }
+            }
+            end = Clock.monotonicNanos();
+            sink = fold(sink, tag[..]) ^ extra;
+        } else if (target == "hmac384") {
+            start = Clock.monotonicNanos();
+            let tag = HmacSha384.of(secret[..], message[..256]);
+            end = Clock.monotonicNanos();
+            sink = fold(sink, tag[..]);
+        } else if (target == "sha384") {
+            // The secret is the message's content; its length is public.
+            data[..32].copyFrom(secret[..]);
+            start = Clock.monotonicNanos();
+            let d = Sha384.of(data[..256]);
+            end = Clock.monotonicNanos();
+            sink = fold(sink, d[..]);
+        } else if (target == "hkdf384") {
+            var out = [0u8; 96];
+            start = Clock.monotonicNanos();
+            let prk = HkdfSha384.extract(message[..48], secret[..]);
+            let r = HkdfSha384.expandLabel(prk[..], "c hs traffic".bytes(), digest[..], mut out[..]);
+            end = Clock.monotonicNanos();
+            sink = fold(sink, out[..]);
+        } else {
+            Console.writeErrorLine(
+                "targets: x25519 p256-ecdh p256-sign p256-public aead-seal aead-open-tag poly1305 hmac384 sha384 hkdf384 control",
+            );
+            return 2;
+        }
+        times.push(end - start)!;
+    }
+    for (i in 0..classes.length) {
+        Console.write(classes[i] as u64);
+        Console.write(" ");
+        Console.write(times[i]);
+        Console.write("\n");
+    }
+    Console.writeErrorLine(if (sink == 0) "sink 0" else "sink");
+    return 0;
+}
