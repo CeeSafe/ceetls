@@ -1,7 +1,7 @@
 # ADR 0002 — Stage 2: a TLS 1.3 server
 
-**Status:** proposed 2026-12-06. Not yet accepted: no stage 2 code until it is (ADR 0001 §2.2, "each stage after
-this one gets an ADR of its own before its code"). **Builds on:** ADR 0001 (the plan, and stage 1's cryptography,
+**Status:** accepted 2026-12-06 (the owner: "I accept ADRs"): §4's five answers as recommended. Proposed the same
+day. **Builds on:** ADR 0001 (the plan, and stage 1's cryptography,
 on branch `stage-1`, PR #1). **Scope:** this repository: the protocol in `ceetls`, and a second package that
 connects it to CeeSafe.Web's transports.
 
