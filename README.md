@@ -6,7 +6,7 @@ CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
 
 **Status: stage 1 (the cryptography) under way.** Done: SHA-384, HMAC-SHA-384, HKDF (SHA-256 and SHA-384), TLS 1.3's
 HKDF-Expand-Label, ChaCha20, Poly1305, ChaCha20-Poly1305, X25519, and P-256 ECDH and ECDSA: every primitive of
-stage 1. Next: stage 1's remaining checks (the OpenSSL differential test, the timing test, GCC's assembly scan). The plan, accepted 2026-12-06, is in
+stage 1. They agree with OpenSSL on random inputs. Next: stage 1's remaining checks (the timing test, GCC's assembly scan). The plan, accepted 2026-12-06, is in
 [docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md). Until it has had outside review,
 do not use it to protect anything.
 
@@ -25,6 +25,14 @@ ceesafec check
 ceesafec test              # compiled
 ceesafec test --interp --timeout 900   # interpreted: X25519's tests are slow there
 ceesafec test --sweep alloc
+```
+
+Against OpenSSL (ADR 0001 §3; only this test links it, through Python's `cryptography`):
+
+```
+python3 -m venv venv && venv/bin/pip install cryptography
+(cd tools/differential && ceesafec build)
+venv/bin/python -I tools/differential.py --cases 1000
 ```
 
 `ceesafec` 0.95.59 or later.

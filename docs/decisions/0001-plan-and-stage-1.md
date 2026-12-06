@@ -204,3 +204,13 @@ into a conditional jump. Measures:
   branch anywhere. GCC's scan is still to do.
   **Stage 1 is not done yet:** §3's differential test against OpenSSL and the dudect-style timing test, GCC's
   scan, and speed measured on an idle machine remain. Next: those.
+- 2026-12-06: §3's differential test against OpenSSL. `tools/differential` is a small CeeSafe program that reads
+  operations on standard input and answers in hex; `tools/differential.py` makes random inputs, asks OpenSSL for
+  the same operations through Python's `cryptography` (51.0.1, OpenSSL 4.1.1), and compares. Each round covers
+  SHA-384, HMAC-SHA-384, HKDF-SHA-256 and -SHA-384 (lengths up to 255 blocks), ChaCha20-Poly1305 sealing, opening
+  OpenSSL's ciphertext and refusing it with one bit changed, X25519 on random u (the all-zero result refused by
+  both), P-256 public keys, ECDH with OpenSSL's keys, ECDSA signing with SHA-256 and SHA-384 digests (RFC 6979
+  nonces on both sides, so the DER signatures must be the same bytes), and verifying OpenSSL's random-nonce
+  signatures, and refusing them over another digest; then the edges: P-256's keys 1, 2, n - 2 and n - 1 and the
+  refused 0 and n. 1 000 rounds: 14 007 cases, none different. Only the test links OpenSSL; the package does not.
+  Next: the timing test, GCC's scan, and speed on an idle machine.

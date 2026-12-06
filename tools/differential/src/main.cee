@@ -1,0 +1,160 @@
+// The ceetls half of the differential test against OpenSSL (ADR 0001 §3): reads one operation a line on standard
+// input, `name hex hex ...`, and writes its result in hex on a line of its own. tools/differential.py makes the
+// random inputs, asks OpenSSL for the same operations, and compares. An argument this side refuses is written as
+// `refused`.
+
+import ceetls;
+
+fn nibble(c: u8) -> u8 {
+    if (c >= 48 && c <= 57) {
+        return c - 48;
+    }
+    if (c >= 97 && c <= 102) {
+        return c - 87;
+    }
+    panic("not a hex digit");
+}
+
+fn unhex(text: StringView) -> Vector<u8> {
+    let b = text.bytes();
+    var out = Vector<u8>.withCapacity(b.length / 2)!;
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        out.push((nibble(b[i]) << 4) | nibble(b[i + 1]))!;
+        i += 2;
+    }
+    return out;
+}
+
+fn writeHex(bytes: Slice<u8>) {
+    let digits = "0123456789abcdef".bytes();
+    var text = Vector<u8>.withCapacity(bytes.length * 2)!;
+    for (b in bytes) {
+        text.push(digits[(b >> 4) as usize])!;
+        text.push(digits[(b & 15) as usize])!;
+    }
+    Console.writeLine(StringView.fromUtf8(text.view()) ?? "");
+}
+
+fn privateKey(hex: StringView) -> P256PrivateKey? {
+    let d = unhex(hex);
+    return P256PrivateKey.fromBytes(d.view());
+}
+
+fn perform(fields: Slice<StringView>) {
+    let op = fields[0];
+    if (op == "sha384") {
+        let m = unhex(fields[1]);
+        let d = Sha384.of(m.view());
+        writeHex(d[..]);
+    } else if (op == "hmac384") {
+        let k = unhex(fields[1]);
+        let m = unhex(fields[2]);
+        let t = HmacSha384.of(k.view(), m.view());
+        writeHex(t[..]);
+    } else if (op == "hkdf256" || op == "hkdf384") {
+        let salt = unhex(fields[1]);
+        let ikm = unhex(fields[2]);
+        let info = unhex(fields[3]);
+        let length = unhex(fields[4]);
+        var out = Vector<u8>.withCapacity(8160)!;
+        for (i in 0..(length[0] as usize) * 256 + (length[1] as usize)) {
+            out.push(0)!;
+        }
+        let ok = if (op == "hkdf256") {
+            let prk = HkdfSha256.extract(salt.view(), ikm.view());
+            HkdfSha256.expand(prk[..], info.view(), out.viewMut()).isOk()
+        } else {
+            let prk = HkdfSha384.extract(salt.view(), ikm.view());
+            HkdfSha384.expand(prk[..], info.view(), out.viewMut()).isOk()
+        };
+        if (ok) {
+            writeHex(out.view());
+        } else {
+            Console.writeLine("refused");
+        }
+    } else if (op == "seal") {
+        let k = unhex(fields[1]);
+        let n = unhex(fields[2]);
+        let a = unhex(fields[3]);
+        var data = unhex(fields[4]);
+        let aead = ChaCha20Poly1305.create(k.view()) ?? { panic("key"); };
+        var nonce = [0u8; 12];
+        nonce[..].copyFrom(n.view());
+        let tag = aead.seal(nonce, a.view(), data.viewMut());
+        data.extend(tag[..])!;
+        writeHex(data.view());
+    } else if (op == "open") {
+        let k = unhex(fields[1]);
+        let n = unhex(fields[2]);
+        let a = unhex(fields[3]);
+        let sealed = unhex(fields[4]);
+        let aead = ChaCha20Poly1305.create(k.view()) ?? { panic("key"); };
+        var nonce = [0u8; 12];
+        nonce[..].copyFrom(n.view());
+        let split = sealed.length - 16;
+        var tag = [0u8; 16];
+        tag[..].copyFrom(sealed.view()[split..]);
+        var data = Vector<u8>.withCapacity(split)!;
+        data.extend(sealed.view()[..split])!;
+        if (aead.open(nonce, a.view(), data.viewMut(), tag)) {
+            writeHex(data.view());
+        } else {
+            Console.writeLine("refused");
+        }
+    } else if (op == "x25519") {
+        let k = unhex(fields[1]);
+        let u = unhex(fields[2]);
+        // The key exchange, which refuses the all-zero result as OpenSSL's does.
+        let key = X25519PrivateKey.fromBytes(k.view()) ?? { panic("key"); };
+        match (key.sharedSecret(u.view())) {
+            Some(s) => { writeHex(s[..]); }
+            null => { Console.writeLine("refused"); }
+        }
+    } else if (op == "p256pub") {
+        let key = privateKey(fields[1]) ?? { Console.writeLine("refused"); return; };
+        let p = key.publicKey().toBytes();
+        writeHex(p[..]);
+    } else if (op == "p256ecdh") {
+        let key = privateKey(fields[1]) ?? { Console.writeLine("refused"); return; };
+        let q = unhex(fields[2]);
+        let peer = P256PublicKey.fromBytes(q.view()) ?? { Console.writeLine("refused"); return; };
+        let s = key.sharedSecret(peer);
+        writeHex(s[..]);
+    } else if (op == "p256sign256" || op == "p256sign384") {
+        let key = privateKey(fields[1]) ?? { Console.writeLine("refused"); return; };
+        let h = unhex(fields[2]);
+        var der = [0u8; 72];
+        let raw = if (op == "p256sign256") {
+            var d = [0u8; 32];
+            d[..].copyFrom(h.view());
+            key.signSha256(d)
+        } else {
+            var d = [0u8; 48];
+            d[..].copyFrom(h.view());
+            key.signSha384(d)
+        };
+        let n = P256.signatureToDer(raw[..], mut der[..]) ?? { panic("der"); };
+        writeHex(der[..n]);
+    } else if (op == "p256verify") {
+        let q = unhex(fields[1]);
+        let h = unhex(fields[2]);
+        let sig = unhex(fields[3]);
+        let key = P256PublicKey.fromBytes(q.view()) ?? { Console.writeLine("refused"); return; };
+        Console.writeLine(if (key.verifyDer(h.view(), sig.view())) "1" else "0");
+    } else {
+        panic("unknown operation");
+    }
+}
+
+fn main() -> i32 {
+    var line = String.create();
+    while (Console.readLine(mut line) is Ok(true)) {
+        var fields = Vector<StringView>.withCapacity(5)!;
+        for (part in line.view().split(" ")) {
+            fields.push(part)!;
+        }
+        perform(fields.view());
+    }
+    return 0;
+}
