@@ -1,0 +1,59 @@
+#!/bin/sh
+# ADR 0002 §3: ceetls against real clients, through ceetls_web and httpserver (web/examples/https).
+# Needs OpenSSL 3 (s_client), curl built on it, and nghttp2's h2load; on macOS, Homebrew's openssl@3, curl and
+# nghttp2. Run from the repository: tools/interop.sh
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OPENSSL=${OPENSSL:-/opt/homebrew/opt/openssl@3/bin/openssl}
+CURL=${CURL:-$(ls /opt/homebrew/opt/curl/bin/curl 2>/dev/null || echo curl)}
+H2LOAD=${H2LOAD:-h2load}
+CA="$ROOT/tests/vectors/pem/default.crt"
+PORT=${PORT:-8443}
+WORK=$(mktemp -d)
+trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
+
+(cd "$ROOT/web/examples/https" && ceesafec build >/dev/null)
+"$ROOT/web/examples/https/out/https" "$CA" "$ROOT/tests/vectors/pem/a.pkcs8.key" "$PORT" >/dev/null &
+SERVER=$!
+sleep 2
+URL="https://localhost:$PORT"
+fail() { echo "FAIL: $1"; exit 1; }
+
+[ "$("$CURL" -s --http2 --cacert "$CA" "$URL/" -w '%{http_version}')" = "hello over ceetls
+2" ] || fail "curl over HTTP/2"
+[ "$("$CURL" -s --http1.1 --cacert "$CA" "$URL/" -w '%{http_version}')" = "hello over ceetls
+1.1" ] || fail "curl over HTTP/1.1"
+got=$("$CURL" -s --http2 --cacert "$CA" "$URL/bytes/5000000" | shasum | cut -c1-40)
+want=$(python3 -I -c "import hashlib;print(hashlib.sha1(bytes(97+i%26 for i in range(5000000))).hexdigest())")
+[ "$got" = "$want" ] || fail "a 5 MB body"
+echo "curl: HTTP/2, HTTP/1.1 and a 5 MB body"
+
+for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
+    for group in X25519 P-256; do
+        echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername localhost -CAfile "$CA" \
+            -ciphersuites "$suite" -groups "$group" 2>&1 | grep -q "Cipher is $suite" || fail "$suite on $group"
+    done
+done
+echo "s_client: every suite on either group"
+
+retry=$(echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername localhost -groups X448:X25519 -msg 2>&1 \
+    | grep -c "ServerHello")
+[ "$retry" = 2 ] || fail "a HelloRetryRequest"
+echo "s_client: a HelloRetryRequest (a share for X448 only)"
+
+(sleep 1; echo) | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername localhost -sess_out "$WORK/s" \
+    >/dev/null 2>&1
+(sleep 1; echo) | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername localhost -sess_in "$WORK/s" 2>&1 \
+    | grep -q "^Reused, TLSv1.3" || fail "resumption"
+echo "s_client: resumption with a ticket"
+
+out=$(printf '\026\003\001\000\005\001\000\000\001\000' | nc -w 2 127.0.0.1 "$PORT" | od -An -tx1 | tr -d ' \n')
+[ "$out" = "15030300020232" ] || fail "a truncated ClientHello gets decode_error"
+echo "a truncated ClientHello: decode_error"
+
+if command -v "$H2LOAD" >/dev/null; then
+    "$H2LOAD" -n 10000 -c 1 -m 100 "$URL/" 2>&1 | grep -q "10000 succeeded, 0 failed, 0 errored" || fail "h2load"
+    "$H2LOAD" -n 2000 -c 20 -m 100 "$URL/bytes/65536" 2>&1 | grep -q "2000 succeeded, 0 failed" || fail "h2load bodies"
+    echo "h2load: 10 000 requests on 100 streams; 2 000 64 KiB bodies on 20 connections"
+fi
+echo "interop: all passed"

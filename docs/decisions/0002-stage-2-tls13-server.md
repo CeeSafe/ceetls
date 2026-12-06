@@ -351,3 +351,24 @@ The risk is in interop: what real clients send that the RFC allows and the trace
   - The fixtures are OpenSSL-made test keys and certificates (`tests/vectors/pem`).
   163 tests pass; the allocation sweep is clean (11 593 runs). Next: `ceetls_web`, the web_transport
   `Acceptor` over the sans-I/O connection.
+- 2026-12-07: `ceetls_web` (`web/`), and the first interop run.
+  - `CeeTlsConfig` has web_tls's server-side names: `server`, `setAlpn(Slice<Alpn>)`, `addName`, `removeName`,
+    `reload`, `rotateTicketKeys` and `setCipherSuites13`, with OpenSSL's names.
+  - `CeeTlsAcceptor` implements `Acceptor` and is `Send + Share`, as httpserver's `App.run` needs. It keeps the
+    configuration as `AsyncMutex<Arc<ServerConfig>>`, so it may change while serving. Each change is made on a
+    copy (`ServerConfig.copy`), which replaces the whole, and a connection keeps the one it started with.
+  - `CeeTlsTransport` moves bytes between a `PlainStream` and the `ServerConnection`:
+    - reads and writes go through `PlainStream` directly, as web_tls's do, and the handshake runs under the
+      deadline;
+    - a failure's alert is sent before the failure is reported;
+    - `sendFile` copies through `Transports.copyFile`;
+    - `shutdownWrite` sends close_notify, then FIN.
+  - `web/examples/https` is httpserver on HTTPS with ceetls.
+  - `tools/interop.sh`, run on macOS with OpenSSL 3.6.4, curl 8.19.0 and h2load (nghttp2 1.71.0), passes:
+    - curl over HTTP/2 and HTTP/1.1, with a 5 MB body intact;
+    - s_client on every suite with X25519 and P-256, a HelloRetryRequest (a share for X448 only), and resumption
+      with a ticket (`Reused`);
+    - a truncated ClientHello gets decode_error, and the server goes on serving;
+    - h2load: 10 000 requests on 100 streams, and 2 000 64 KiB bodies on 20 connections, all succeeded.
+  - CI runs the same script on Ubuntu in a new `interop` job (OpenSSL 3.0, curl and nghttp2 from apt). Chrome and
+    Firefox by hand, the fuzzing and the timing additions of §3 remain.

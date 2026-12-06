@@ -419,6 +419,9 @@ public struct P256PublicKey {
 public struct P256PrivateKey {
     d: [u64; 4]; // plain, not Montgomery form
 
+    /// Another owner of the same key, for a configuration copied to be changed; each copy is wiped when dropped.
+    public fn duplicate(borrow this) -> P256PrivateKey => P256PrivateKey { d: this.d };
+
     /// A new key from the system's random source (32 random bytes, drawn again while they are 0 or not below n);
     /// null where there is no source.
     public fn generate() -> P256PrivateKey? {

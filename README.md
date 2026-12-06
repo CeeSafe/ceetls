@@ -4,13 +4,14 @@ TLS written in CeeSafe, with no C library: the protocol, the certificates and th
 library does not already have. It is meant to stand beside OpenSSL, which CeeSafe.Web's `web_tls`, `web_quic` and
 CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
 
-**Status: stage 1 (the cryptography) under way.** Done: SHA-384, HMAC-SHA-384, HKDF (SHA-256 and SHA-384), TLS 1.3's
-HKDF-Expand-Label, ChaCha20, Poly1305, ChaCha20-Poly1305, X25519, and P-256 ECDH and ECDSA: every primitive of
-stage 1. They agree with OpenSSL on random inputs. The timing test finds no dependence on secrets, and the assembly scan finds no branch on one with GCC or clang.
-Next: stage 2, a TLS 1.3 server, proposed in
-[docs/decisions/0002-stage-2-tls13-server.md](docs/decisions/0002-stage-2-tls13-server.md). The plan, accepted 2026-12-06, is in
-[docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md). Until it has had outside review,
-do not use it to protect anything.
+**Status: stage 2 (a TLS 1.3 server) under way**, after stage 1 (the cryptography: SHA-384, HMAC, HKDF,
+ChaCha20-Poly1305, X25519, P-256 ECDH and ECDSA, checked against OpenSSL and for timing and branches). The server
+reproduces RFC 8448's traces byte for byte. It supports HelloRetryRequest, resumption with stateless tickets, SNI,
+ALPN and certificates from PEM. Through `ceetls_web` (in `web/`) it serves HTTPS for httpserver, and curl, OpenSSL's
+s_client and h2load talk to it. The plans are in
+[docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md) and
+[docs/decisions/0002-stage-2-tls13-server.md](docs/decisions/0002-stage-2-tls13-server.md). Until it has had outside
+review, do not use it to protect anything.
 
 ## Why
 
@@ -43,5 +44,15 @@ The timing test (dudect's fixed-against-random t-test, with a positive control t
 (cd tools/timing && ceesafec build)
 python3 -I tools/timing.py
 ```
+
+HTTPS with httpserver, without OpenSSL (`web/examples/https`; ADR 0002 §2.4):
+
+```
+(cd web/examples/https && ceesafec build)
+web/examples/https/out/https cert.pem key.pem 8443     # a P-256 key, PKCS#8 or SEC 1
+```
+
+In a server of your own, pass `CeeTlsAcceptor.create(CeeTlsConfig.server(chainPem, keyPem)?)` to `app.run` in place
+of `PlainAcceptor {}`. The interop run of ADR 0002 §3 is `tools/interop.sh` (OpenSSL 3, curl and h2load).
 
 `ceesafec` 0.95.59 or later.

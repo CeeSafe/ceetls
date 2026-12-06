@@ -8,6 +8,19 @@ struct CertifiedKey {
     key: P256PrivateKey?;
     replayScheme: u16;
     replaySignature: Vector<u8>;
+
+    fn copy(borrow this) -> Result<CertifiedKey, AllocError> {
+        let key = match (borrow this.key) {
+            Some(k) => Some(k.duplicate()),
+            null => null,
+        };
+        return Ok(CertifiedKey {
+            chain: copyAll(this.chain.view())?,
+            key: key,
+            replayScheme: this.replayScheme,
+            replaySignature: copyBytes(this.replaySignature.view())?,
+        });
+    }
 }
 
 /// Why a certificate or key was not taken.
@@ -67,6 +80,9 @@ struct NamedKey {
     name: Vector<u8>;
     wildcard: bool;
     certified: CertifiedKey;
+
+    fn copy(borrow this) -> Result<NamedKey, AllocError> =>
+        Ok(NamedKey { name: copyBytes(this.name.view())?, wildcard: this.wildcard, certified: this.certified.copy()? });
 }
 
 /// `name` in ASCII lower case.
@@ -261,6 +277,64 @@ public struct ServerConfig {
         this.ticketCount = count;
     }
 
+    /// A copy, to change while the original goes on serving: the same certificates, settings and ticket keys.
+    public fn copy(borrow this) -> Result<ServerConfig, AllocError> {
+        var names = Vector<NamedKey>.create();
+        for (n in this.names.view()) {
+            names.push(n.copy()?)?;
+        }
+        var suites = Vector<CipherSuite>.create();
+        for (suite in this.suites.view()) {
+            suites.push(suite)?;
+        }
+        let ticketState = match (borrow this.replayTicketState) {
+            Some(t) => Some(t.copy()?),
+            null => null,
+        };
+        return Ok(ServerConfig {
+            certificate: this.certificate.copy()?,
+            names: names,
+            alpn: copyAll(this.alpn.view())?,
+            suites: suites,
+            groups: copyU16(this.groups.view())?,
+            advertisedGroups: copyU16(this.advertisedGroups.view())?,
+            ticketLifetime: this.ticketLifetime,
+            ticketCount: this.ticketCount,
+            ticketKey: this.ticketKey,
+            previousTicketKey: this.previousTicketKey,
+            hasPreviousTicketKey: this.hasPreviousTicketKey,
+            clockMillis: this.clockMillis,
+            replayEntropy: copyBytes(this.replayEntropy.view())?,
+            replayTicket: copyBytes(this.replayTicket.view())?,
+            replayCookie: copyBytes(this.replayCookie.view())?,
+            replayTicketState: ticketState,
+        });
+    }
+
+    /// The TLS 1.3 suites, in the server's order of preference, by OpenSSL's names separated by colons
+    /// ("TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"). False, and nothing changed, for a name it does not
+    /// have, a repeated one, or none.
+    public fn setCipherSuites13(borrow mut this, names: StringView) -> Result<bool, AllocError> {
+        var chosen = Vector<CipherSuite>.create();
+        for (name in names.split(":")) {
+            let suite = if (name == "TLS_AES_128_GCM_SHA256") CipherSuite.Aes128GcmSha256
+                else if (name == "TLS_AES_256_GCM_SHA384") CipherSuite.Aes256GcmSha384
+                else if (name == "TLS_CHACHA20_POLY1305_SHA256") CipherSuite.ChaCha20Poly1305Sha256
+                else { return Ok(false); };
+            for (c in chosen.view()) {
+                if (suiteCode(c) == suiteCode(suite)) {
+                    return Ok(false);
+                }
+            }
+            chosen.push(suite)?;
+        }
+        if (chosen.length == 0) {
+            return Ok(false);
+        }
+        this.suites = chosen;
+        return Ok(true);
+    }
+
     drop {
         Secret.wipe(mut this.ticketKey);
         Secret.wipe(mut this.previousTicketKey);
@@ -313,4 +387,24 @@ fn sameName(lowered: Slice<u8>, name: Slice<u8>) -> bool {
         }
     }
     return true;
+}
+
+fn copyBytes(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.withCapacity(bytes.length)?;
+    v.extend(bytes)?;
+    return Ok(v);
+}
+
+fn copyU16(values: Slice<u16>) -> Result<Vector<u16>, AllocError> {
+    var v = Vector<u16>.withCapacity(values.length)?;
+    v.extend(values)?;
+    return Ok(v);
+}
+
+fn copyAll(items: Slice<Vector<u8>>) -> Result<Vector<Vector<u8>>, AllocError> {
+    var v = Vector<Vector<u8>>.withCapacity(items.length)?;
+    for (item in items) {
+        v.push(copyBytes(item.view())?)?;
+    }
+    return Ok(v);
 }
