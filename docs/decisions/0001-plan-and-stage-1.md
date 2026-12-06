@@ -229,4 +229,20 @@ into a conditional jump. Measures:
   linear steps was not caught: clang folded them into one. The timer ticks every 42 ns here; the test sees a
   leak of a few tens of nanoseconds, not of a few cycles. X25519 takes 68 µs and a P-256 scalar multiplication
   320 µs on this less loaded machine (§6's earlier figures were taken at load 76).
-  Next: GCC's assembly scan (on Linux), then stage 1's review.
+  Next: GCC's assembly scan, then stage 1's review.
+- 2026-12-06: §4's scan with GCC: GCC 16.2 (Homebrew, arm64), `python3 tools/asm_scan.py --cc gcc-16 --cc clang`.
+  The scanner had found each function's end by clang's `.cfi_endproc`, which GCC does not write on Mach-O; it now
+  stops at GCC's `LFE` label too, or at the next function's symbol. **No conditional branch on a secret on GCC:**
+  its branches are the lengths (`Poly1305.update` and `finish`, `chachaXor`, `ConstantTime.equal`), the loop of
+  `scalarMul`, and in `ecdsaSign` the r = 0 and s = 0 checks and the nonce candidate's rejection, all as on clang.
+  But **GCC sees through the masks more than clang does:** it turns `feSwap`'s masked swap, inlined into the
+  ladder, and `scalarMul`'s masked table read into `csel` (8 and 12 of them), where clang keeps the masks (`bic`,
+  `orr`, NEON `bit`). `csel` does not branch and is among Arm's data-independent-timing instructions, so this is
+  constant time on arm64; the timing test agrees on the clang build. A clang build for x86-64
+  (`-target x86_64-apple-macos13`) has no jump on a secret either: the ladder's 13 and `scalarMul`'s 3 are
+  lengths, index bounds, loop counters and the stack guard; `modAdd`'s mask became 4 `cmov`. GCC for x86-64,
+  which can make a jump of a select it judges predictable, is not checked: it needs Linux, and is left to CI.
+  On §4 item 2: no compiler has yet turned a mask into a branch, so the rule does not call for the barrier. GCC
+  rebuilding selects from the masks shows how little stands between the code and a branch, though: one heuristic
+  in a later compiler. *Recommended: propose the CeeSafe ADR for `ConstantTime.select` and a value barrier anyway,
+  before stage 2, rather than wait for a compiler to do it.*

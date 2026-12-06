@@ -63,7 +63,10 @@ def functions_of(asm, name):
     if start is None:
         return None
     end = start + 1
-    while end < len(lines) and ".cfi_endproc" not in lines[end] and not re.match(r"^\s*\.size\s", lines[end]):
+    # The end: clang's .cfi_endproc, ELF's .size, GCC's LFE label on Mach-O (it writes its own unwind tables), or
+    # failing those, the next function's label (Mach-O's symbols start with '_'; ELF has .size).
+    while end < len(lines) and ".cfi_endproc" not in lines[end] and not re.match(r"^\s*\.size\s", lines[end]) \
+            and not re.match(r"^L?LFE\d+:", lines[end]) and not re.match(r"^_[A-Za-z]\w*:", lines[end]):
         end += 1
     return lines[start:end]
 
