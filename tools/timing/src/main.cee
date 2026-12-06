@@ -61,6 +61,11 @@ fn main() -> i32 {
         let class = Random.below(2).ok() ?? { panic("no random source"); };
         classes.push(truncate<u8>(class))!;
         prepare(mut secret[..], class);
+        if (target == "aead-open-tag" && class == 0) {
+            // This target's secret is a wrong tag: for class 0 the right one with its last byte changed.
+            secret[..16].copyFrom(goodTag[..]);
+            secret[15] = secret[15] ^ 1;
+        }
         secrets.extend(secret[..])!;
     }
 
@@ -111,12 +116,9 @@ fn main() -> i32 {
         } else if (target == "aead-open-tag") {
             // Two wrong tags: one differing from the right one in its last byte only, one random. A comparison
             // that stops at the first difference would take longer on the first.
-            var tag = goodTag;
-            if (class == 0) {
-                tag[15] = tag[15] ^ 1;
-            } else {
-                tag[..].copyFrom(secret[..16]);
-            }
+            // Both tags were made before any measuring: the same code runs before the clock for either class.
+            var tag = [0u8; 16];
+            tag[..].copyFrom(secret[..16]);
             var sealed = [0u8; 1024];
             sealed[..].copyFrom(ciphertext[..]);
             start = Clock.monotonicNanos();
