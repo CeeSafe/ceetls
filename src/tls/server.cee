@@ -36,6 +36,8 @@ public enum TlsError {
     /// The peer sent this alert (its code).
     PeerAlert(u8),
     OutOfMemory,
+    /// The peer's certificate chain was refused, for this reason; the alert for it was sent.
+    PeerCertificate(ChainError),
     /// The connection is closed: by an error before, or by `close`.
     Closed,
 }

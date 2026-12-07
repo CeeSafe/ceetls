@@ -75,7 +75,8 @@ Made for these tests with OpenSSL (LibreSSL 3.3.6); `tools/pem_to_cee.py` turns 
 
 `x509/*.pem`, embedded in `tests/x509_certs.cee` by `tools/x509_certs_to_cee.py`, and read by `tests/x509_tests.cee`:
 
-- `web-*.pem`: web_tls's test certificates, unchanged, from CeeSafe.Web at `ceb684c`, `packages/web_tls/tests/certs/`.
+- `web-*.pem`: web_tls's test certificates, unchanged, from CeeSafe.Web at `ceb684c`, `packages/web_tls/tests/certs/`;
+  `web-*.key` are the keys of four of them (`server`, `wronghost`, `expired`, `stranger`), from the same place.
   They are P-256, except `web-isrg-root-x2.pem`, Let's Encrypt's ISRG Root X2 (P-384, ecdsa-with-SHA384).
 - `rsa-ca.pem`: a 2048-bit RSA CA, self-signed with sha256WithRSAEncryption; `rsa-pss-leaf.pem`: a 3072-bit leaf for
   `rsa.test` that it signed with RSASSA-PSS over SHA-384 (MGF1 with SHA-384, a 48-byte salt). Both were made with

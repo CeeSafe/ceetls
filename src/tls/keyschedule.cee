@@ -73,6 +73,9 @@ struct Transcript {
     fn create(sha384: bool) -> Transcript =>
         Transcript { sha384: sha384, h256: Sha256.create(), h384: Sha384.create() };
 
+    /// A copy, to go on from the same point (a PSK binder after a HelloRetryRequest).
+    fn copy(borrow this) -> Transcript => Transcript { sha384: this.sha384, h256: this.h256, h384: this.h384 };
+
     fn update(borrow mut this, bytes: Slice<u8>) {
         if (this.sha384) {
             this.h384.update(bytes);

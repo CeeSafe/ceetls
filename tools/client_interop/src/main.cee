@@ -1,0 +1,162 @@
+// ceetls's client against a real server (ADR 0003 §3), driven by tools/client_interop.py, which owns the sockets.
+// Arguments: the root's PEM, the host, the suites (OpenSSL's names), the key-share groups ("x25519", "secp256r1",
+// "secp384r1", comma-separated), the ALPN protocols (comma-separated, may be empty), and how many connections
+// (each after the first offers the session of the one before).
+//
+// Frames to the harness: a kind byte (1 connect, 2 bytes to send, 3 close), a u32 length, the bytes. Frames from
+// it: a u32 length and the bytes the server sent; a length of 0 is the end of the stream. Each connection sends
+// "GET / HTTP/1.0" (s_server -www answers it) and reads to close_notify or the end, then reports on standard
+// error: "connected <suite> resumed=<0|1> alpn=<name> received=<yes|no>".
+
+import ceetls;
+
+fn frame(kind: u8, bytes: Slice<u8>) {
+    let header = [
+        kind, truncate<u8>(bytes.length >> 24), truncate<u8>(bytes.length >> 16),
+        truncate<u8>(bytes.length >> 8), truncate<u8>(bytes.length),
+    ];
+    Console.writeBytes(header[..]);
+    Console.writeBytes(bytes);
+    Console.flush();
+}
+
+/// Reads exactly `into.length` bytes from standard input; false at its end.
+fn readExactly(into: SliceMut<u8>) -> bool {
+    var at: usize = 0;
+    while (at < into.length) {
+        let n = Console.read(mut into[at..]).ok() ?? 0;
+        if (n == 0) {
+            return false;
+        }
+        at += n;
+    }
+    return true;
+}
+
+fn die(message: StringView) -> never {
+    Console.writeErrorLine(message);
+    Process.exit(1);
+}
+
+fn suiteName(c: CipherSuite) -> StringView => match (c) {
+    CipherSuite.Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
+    CipherSuite.Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+    CipherSuite.ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+};
+
+fn main() {
+    let ca = Process.argument(1) ?? { die("no root"); };
+    let host = Process.argument(2) ?? "localhost";
+    let suites = Process.argument(3) ?? "";
+    let groups = Process.argument(4) ?? "";
+    let alpn = Process.argument(5) ?? "";
+    let connections = (Process.argument(6) ?? "1").parseInt<u32>() ?? 1;
+    var config = ClientConfig.create()!;
+    match (config.trustPem(ca.bytes())) {
+        Ok(_) => {}
+        Err(_) => { die("the root"); }
+    }
+    if (suites.length > 0 && !config.setCipherSuites13(suites)!) {
+        die("the suites");
+    }
+    if (groups.length > 0) {
+        var shares = Vector<u16>.create();
+        for (g in groups.split(",")) {
+            shares.push(if (g == "x25519") 0x001d else if (g == "secp256r1") 0x0017 else 0x0018)!;
+        }
+        if (!config.setKeyShares(shares.view())) {
+            die("the groups");
+        }
+    }
+    if (alpn.length > 0) {
+        var names = Vector<StringView>.create();
+        for (p in alpn.split(",")) {
+            names.push(p)!;
+        }
+        if (!config.setAlpn(names.view())!) {
+            die("the ALPN protocols");
+        }
+    }
+    let shared = Arc.create(config)!;
+    var session: TlsSession? = null;
+    var buffer = [0u8; 16384];
+    for (k in 0..connections) {
+        frame(1, []);
+        var client = match (ClientConnection.create(shared.clone(), host, session)) {
+            Ok(c) => c,
+            Err(_) => { die("no client"); }
+        };
+        session = null;
+        var requested = false;
+        var received: usize = 0;
+        var ended = false;
+        while (!ended) {
+            while (client.pendingOutput() > 0) {
+                let n = client.takeOutput(mut buffer[..]);
+                frame(2, buffer[..n]);
+            }
+            if (client.isHandshakeDone() && !requested) {
+                requested = true;
+                if (client.write("GET / HTTP/1.0\r\n\r\n".bytes()).isErr()) {
+                    die("write");
+                }
+                continue;
+            }
+            var lengthBytes = [0u8; 4];
+            if (!readExactly(mut lengthBytes[..])) {
+                die("the harness ended");
+            }
+            let length = lengthBytes[..].readBE<u32>(0) as usize;
+            if (length == 0) {
+                ended = true;
+            } else {
+                var data = Vector<u8>.create();
+                for (i in 0..length) {
+                    data.push(0)!;
+                }
+                if (!readExactly(data.viewMut())) {
+                    die("the harness ended");
+                }
+                if (client.feed(data.view()).isErr()) {
+                    while (client.pendingOutput() > 0) {
+                        let n = client.takeOutput(mut buffer[..]);
+                        frame(2, buffer[..n]);
+                    }
+                    frame(3, []);
+                    die("the client refused the server");
+                }
+            }
+            while (true) {
+                let n = client.read(mut buffer[..]);
+                if (n == 0) {
+                    break;
+                }
+                received += n;
+            }
+            while (true) {
+                let e = client.next() ?? { break; };
+                match (e) {
+                    TlsEvent.PeerClosed => { ended = true; }
+                    _ => {}
+                }
+            }
+        }
+        if (!client.isHandshakeDone()) {
+            die("no handshake");
+        }
+        client.close();
+        while (client.pendingOutput() > 0) {
+            let n = client.takeOutput(mut buffer[..]);
+            frame(2, buffer[..n]);
+        }
+        frame(3, []);
+        Console.writeError("connected ");
+        Console.writeError(suiteName(client.cipherSuite()));
+        Console.writeError(if (client.resumed()) " resumed=1" else " resumed=0");
+        Console.writeError(" alpn=");
+        Console.writeError(StringView.fromUtf8(client.alpn()) ?? "?");
+        Console.writeError(if (received > 0) " received=yes" else " received=no");
+        Console.writeErrorLine("");
+        session = client.takeSession();
+    }
+}

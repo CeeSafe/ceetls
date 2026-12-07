@@ -124,10 +124,14 @@ public struct RsaPublicKey {
 
     /// The key of a modulus and an exponent, big-endian with or without leading zeros. Null unless the modulus is
     /// odd and of 2048 to 8192 bits, and the exponent odd, at least 3 and at most 64 bits.
-    public fn fromComponents(modulus: Slice<u8>, exponent: Slice<u8>) -> RsaPublicKey? {
+    public fn fromComponents(modulus: Slice<u8>, exponent: Slice<u8>) -> RsaPublicKey? =>
+        RsaPublicKey.fromComponentsAtLeast(modulus, exponent, RSA_MIN_BYTES);
+
+    /// As `fromComponents`, with a modulus of at least `minBytes`: for RFC 8448's 1024-bit key, in the trace tests.
+    fn fromComponentsAtLeast(modulus: Slice<u8>, exponent: Slice<u8>, minBytes: usize) -> RsaPublicKey? {
         let m = withoutLeadingZeros(modulus);
         let x = withoutLeadingZeros(exponent);
-        if (m.length < RSA_MIN_BYTES || m.length > RSA_MAX_BYTES || (m[m.length - 1] & 1) == 0) {
+        if (m.length < minBytes || m.length > RSA_MAX_BYTES || (m[m.length - 1] & 1) == 0) {
             return null;
         }
         if (x.length == 0 || x.length > 8 || (x[x.length - 1] & 1) == 0) {

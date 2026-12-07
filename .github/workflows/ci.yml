@@ -47,7 +47,7 @@ jobs:
           # The TLS timing targets, checked with the package's sources as one package.
           ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee src/x509/*.cee tools/timing_tls.cee
           ceesafec fmt --check tools/timing_tls.cee
-          for p in tools/differential tools/timing tools/limbo web web/examples/https; do
+          for p in tools/differential tools/timing tools/limbo tools/client_interop web web/examples/https; do
             (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
           done
       - name: Tests, compiled
@@ -89,7 +89,8 @@ jobs:
         run: python3 tools/limbo.py
 
   # ADR 0002 §3: real clients against httpserver over ceetls_web (tools/interop.sh): curl over HTTP/2 and HTTP/1.1,
-  # OpenSSL's s_client on every suite and group, a HelloRetryRequest and resumption, and h2load.
+  # OpenSSL's s_client on every suite and group, a HelloRetryRequest and resumption, and h2load. ADR 0003 §3: the
+  # client against OpenSSL's s_server (tools/client_interop.py), with RSA, P-256 and P-384 certificates.
   interop:
     name: interop (OpenSSL, curl, h2load)
     runs-on: ubuntu-24.04
@@ -103,6 +104,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y nghttp2-client netcat-openbsd
       - name: Interop
         run: OPENSSL=openssl CURL=curl tools/interop.sh
+      - name: The client against s_server
+        run: OPENSSL=openssl python3 tools/client_interop.py
 
   # Slow (half an hour or more), so not on every push to a pull request, where each push would cancel it: on main,
   # and by hand (Actions, "Run workflow") before a merge.

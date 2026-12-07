@@ -9,6 +9,10 @@ public enum AlertDescription {
     RecordOverflow,
     HandshakeFailure,
     BadCertificate,
+    UnsupportedCertificate,
+    CertificateExpired,
+    CertificateUnknown,
+    UnknownCa,
     IllegalParameter,
     DecodeError,
     DecryptError,
@@ -18,6 +22,7 @@ public enum AlertDescription {
     MissingExtension,
     UnsupportedExtension,
     UnrecognizedName,
+    CertificateRequired,
     NoApplicationProtocol,
 }
 
@@ -29,6 +34,10 @@ fn alertCode(a: AlertDescription) -> u8 => match (a) {
     AlertDescription.RecordOverflow => 22,
     AlertDescription.HandshakeFailure => 40,
     AlertDescription.BadCertificate => 42,
+    AlertDescription.UnsupportedCertificate => 43,
+    AlertDescription.CertificateExpired => 45,
+    AlertDescription.CertificateUnknown => 46,
+    AlertDescription.UnknownCa => 48,
     AlertDescription.IllegalParameter => 47,
     AlertDescription.DecodeError => 50,
     AlertDescription.DecryptError => 51,
@@ -38,6 +47,7 @@ fn alertCode(a: AlertDescription) -> u8 => match (a) {
     AlertDescription.MissingExtension => 109,
     AlertDescription.UnsupportedExtension => 110,
     AlertDescription.UnrecognizedName => 112,
+    AlertDescription.CertificateRequired => 116,
     AlertDescription.NoApplicationProtocol => 120,
 };
 

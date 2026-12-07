@@ -348,3 +348,23 @@ signing carry the risk.
     - 16 peer certificates were too few for BetterTLS's path building (now 64);
     - keyCertSign on a non-CA, name constraints in a leaf, a CA with an empty subject, empty subtrees, and
       critical key identifiers.
+- 2026-12-07: the TLS 1.3 client (§2.5): `src/tls/client.cee`, with `ClientConfig`, `ClientConnection` and
+  `TlsSession`.
+  - What it does:
+    - it offers x25519 and secp256r1 shares and lists secp384r1;
+    - it takes a HelloRetryRequest and compatibility mode;
+    - it checks the chain with `TrustStore.verify` and the CertificateVerify (ECDSA P-256 and P-384, RSA-PSS);
+    - it takes ALPN, record_size_limit and KeyUpdate;
+    - it keeps up to four tickets as sessions, each consumed by the connection that offers it.
+  - A CertificateRequest gets an empty Certificate until client certificates come.
+  - RFC 8448 from the client's side:
+    - §3, §5 and §7 byte for byte, from its ClientHello on;
+    - §4 up to the server's Finished, since §4's client also sends 0-RTT data. Its PSK binder, computed from the
+      ticket of the §3 replay, is the trace's.
+    - The trace tests give it the trace's ClientHellos, whose extensions (NSS's) it does not build itself.
+    - They also give it the trace's 1024-bit RSA key in place of a chain.
+  - Against ceetls's server, and against OpenSSL's `s_server` (`tools/client_interop.py`, in CI): 40 cases, all
+    passing:
+    - every suite on every group, with RSA-2048, P-256 and P-384 certificates;
+    - a HelloRetryRequest, ALPN, an IP address, and resumption;
+    - wrong names, an unknown issuer and an expired certificate, all refused.

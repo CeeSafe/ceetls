@@ -283,6 +283,7 @@ fn netError(e: TlsError) -> NetError => match (e) {
     TlsError.OutOfMemory => NetError.OutOfMemory,
     TlsError.Closed => NetError.Closed,
     TlsError.PeerAlert(_) => NetError.Tls(TlsReason.Alert),
+    TlsError.PeerCertificate(_) => NetError.Tls(TlsReason.Certificate),
     TlsError.Alert(a) => match (a) {
         AlertDescription.HandshakeFailure => NetError.Tls(TlsReason.Handshake),
         AlertDescription.ProtocolVersion => NetError.Tls(TlsReason.Handshake),

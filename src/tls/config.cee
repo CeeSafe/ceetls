@@ -315,22 +315,7 @@ public struct ServerConfig {
     /// ("TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"). False, and nothing changed, for a name it does not
     /// have, a repeated one, or none.
     public fn setCipherSuites13(borrow mut this, names: StringView) -> Result<bool, AllocError> {
-        var chosen = Vector<CipherSuite>.create();
-        for (name in names.split(":")) {
-            let suite = if (name == "TLS_AES_128_GCM_SHA256") CipherSuite.Aes128GcmSha256
-                else if (name == "TLS_AES_256_GCM_SHA384") CipherSuite.Aes256GcmSha384
-                else if (name == "TLS_CHACHA20_POLY1305_SHA256") CipherSuite.ChaCha20Poly1305Sha256
-                else { return Ok(false); };
-            for (c in chosen.view()) {
-                if (suiteCode(c) == suiteCode(suite)) {
-                    return Ok(false);
-                }
-            }
-            chosen.push(suite)?;
-        }
-        if (chosen.length == 0) {
-            return Ok(false);
-        }
+        let chosen = suitesNamed(names)? ?? { return Ok(false); };
         this.suites = chosen;
         return Ok(true);
     }
@@ -364,6 +349,28 @@ public struct ServerConfig {
         }
         return Ok(true);
     }
+}
+
+/// The TLS 1.3 suites named in `names`, OpenSSL's names separated by colons; null for a name it does not have, a
+/// repeated one, or none.
+fn suitesNamed(names: StringView) -> Result<Vector<CipherSuite>?, AllocError> {
+    var chosen = Vector<CipherSuite>.create();
+    for (name in names.split(":")) {
+        let suite = if (name == "TLS_AES_128_GCM_SHA256") CipherSuite.Aes128GcmSha256
+            else if (name == "TLS_AES_256_GCM_SHA384") CipherSuite.Aes256GcmSha384
+            else if (name == "TLS_CHACHA20_POLY1305_SHA256") CipherSuite.ChaCha20Poly1305Sha256
+            else { return Ok(null); };
+        for (c in chosen.view()) {
+            if (suiteCode(c) == suiteCode(suite)) {
+                return Ok(null);
+            }
+        }
+        chosen.push(suite)?;
+    }
+    if (chosen.length == 0) {
+        return Ok(null);
+    }
+    return Ok(chosen);
 }
 
 fn freshTicketKey() -> [u8; 32] {

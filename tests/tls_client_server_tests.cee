@@ -1,0 +1,233 @@
+// The client against ceetls's own server, with web_tls's test certificates (P-256, signed by its test CA): every
+// suite and group, a HelloRetryRequest, ALPN, resumption with the server's ticket, data both ways, and the chains a
+// client must refuse.
+
+/// A pair to run against each other.
+struct Pair {
+    client: ClientConnection;
+    server: ServerConnection;
+}
+
+/// Moves each side's output to the other until neither has any; false if a side refused its input.
+fn pumped(p: borrow mut Pair) -> bool {
+    var buffer = [0u8; 4096];
+    var moved = true;
+    while (moved) {
+        moved = false;
+        while (p.client.pendingOutput() > 0) {
+            let n = p.client.takeOutput(mut buffer[..]);
+            moved = true;
+            if (p.server.feed(buffer[..n]).isErr()) {
+                // The client's alert for it may still be in its output: the caller reads the errors.
+                return false;
+            }
+        }
+        while (p.server.pendingOutput() > 0) {
+            let n = p.server.takeOutput(mut buffer[..]);
+            moved = true;
+            if (p.client.feed(buffer[..n]).isErr()) {
+                // Deliver the client's alert, so that the server sees it.
+                while (p.client.pendingOutput() > 0) {
+                    let m = p.client.takeOutput(mut buffer[..]);
+                    let _ = p.server.feed(buffer[..m]);
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// A server with web_tls's certificate `pem` and key `key`.
+/// (Out of memory is an AllocError, so that the allocation sweep sees the failure as the test's own.)
+fn webServer(pem: StringView, key: StringView) -> Result<Arc<ServerConfig>, AllocError> {
+    let config = match (ServerConfig.create(pem.bytes(), key.bytes())) {
+        Ok(c) => c,
+        Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the server's certificate"); }
+    };
+    return Arc.create(config);
+}
+
+/// A client that trusts web_tls's test CA.
+fn webClientConfig() -> Result<ClientConfig, AllocError> {
+    var config = ClientConfig.create()?;
+    // A fixed time inside the certificates' validity: the interpreter's clock says 2000-01-01.
+    config.clockMillis = 1800000000000;
+    match (config.trustPem(webCaPem().bytes())) {
+        Ok(n) => {
+            if (n != 1) {
+                panic("one root");
+            }
+        }
+        Err(CertificateError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the root"); }
+    }
+    return Ok(config);
+}
+
+fn pairOf(
+    client: Arc<ClientConfig>,
+    host: StringView,
+    session: TlsSession?,
+    server: Arc<ServerConfig>,
+) -> Result<Pair, AllocError> {
+    let c = match (ClientConnection.create(client, host, session)) {
+        Ok(c) => c,
+        Err(TlsError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("no client"); }
+    };
+    return Ok(Pair { client: c, server: ServerConnection.create(server) });
+}
+
+/// Data both ways, then the client's close_notify.
+fn exchange(p: borrow mut Pair) -> Result<void, TestFailure> {
+    match (p.client.write("ping".bytes())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the client could not write"); }
+    }
+    Check.isTrue(pumped(mut p), "the server took the data")?;
+    var buffer = [0u8; 16];
+    var n = p.server.read(mut buffer[..]);
+    Check.equalBytes(buffer[..n], "ping".bytes())?;
+    match (p.server.write("pong".bytes())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the server could not write"); }
+    }
+    Check.isTrue(pumped(mut p), "the client took the data")?;
+    n = p.client.read(mut buffer[..]);
+    Check.equalBytes(buffer[..n], "pong".bytes())?;
+    // The client's close_notify reaches the server; a closed client takes nothing more.
+    p.client.close();
+    Check.isTrue(pumped(mut p), "the server took close_notify")?;
+    var closed = false;
+    while (true) {
+        let event = p.server.next() ?? { break; };
+        closed = closed || match (event) { TlsEvent.PeerClosed => true, _ => false };
+    }
+    return Check.isTrue(closed, "the server saw close_notify");
+}
+
+/// A handshake with `suite` and the client's one key share `group`, then an exchange.
+fn clientHandshakeWith(suite: StringView, group: u16) -> Result<void, TestFailure> {
+    var c = webClientConfig()!;
+    Check.isTrue(c.setCipherSuites13(suite)!, "the suite")?;
+    c.shareGroups.clear();
+    c.shareGroups.push(group)!;
+    var p = pairOf(Arc.create(c)!, "localhost", null, webServer(webServerPem(), webServerKey())!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    Check.isTrue(p.client.isHandshakeDone() && p.server.isHandshakeDone(), "both done")?;
+    Check.isTrue(!p.client.resumed(), "a full handshake")?;
+    Check.equalU64(p.client.peerCertificates().length as u64, 1)?;
+    Check.equalBytes(p.server.requestedName(), "localhost".bytes())?;
+    return exchange(mut p);
+}
+
+@test
+fn clientAes128WithX25519() -> Result<void, TestFailure> => clientHandshakeWith("TLS_AES_128_GCM_SHA256", GROUP_X25519);
+
+@test
+fn clientAes256WithSecp256r1() -> Result<void, TestFailure> =>
+    clientHandshakeWith("TLS_AES_256_GCM_SHA384", GROUP_SECP256R1);
+
+@test
+fn clientChaChaWithX25519() -> Result<void, TestFailure> =>
+    clientHandshakeWith("TLS_CHACHA20_POLY1305_SHA256", GROUP_X25519);
+
+@test
+fn clientHelloRetryForSecp384r1Share() -> Result<void, TestFailure> {
+    // A share the server does not take: it asks for x25519, which the client lists.
+    return clientHandshakeWith("TLS_AES_256_GCM_SHA384", GROUP_SECP384R1);
+}
+
+@test
+fn clientDefaultsWithAlpnAndIp() -> Result<void, TestFailure> {
+    var c = webClientConfig()!;
+    Check.isTrue(c.setAlpn(["h2", "http/1.1"][..])!, "ALPN")?;
+    var s = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(s) => s,
+        Err(_) => { return Check.fail("the server"); }
+    };
+    Check.isTrue(s.setAlpn(["http/1.1"][..])!, "the server's ALPN")?;
+    // An IP address: no SNI, and the certificate's iPAddress names it.
+    var p = pairOf(Arc.create(c)!, "127.0.0.1", null, Arc.create(s)!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    Check.equalBytes(p.client.alpn(), "http/1.1".bytes())?;
+    Check.equalBytes(p.server.alpn(), "http/1.1".bytes())?;
+    Check.equalU64(p.server.requestedName().length as u64, 0)?;
+    return exchange(mut p);
+}
+
+@test
+fn clientResumesWithTicket() -> Result<void, TestFailure> {
+    let client = Arc.create(webClientConfig()!)!;
+    let server = webServer(webServerPem(), webServerKey())!;
+    var first = pairOf(client.clone(), "localhost", null, server.clone())!;
+    Check.isTrue(pumped(mut first), "the first handshake")?;
+    let session = first.client.takeSession() ?? { return Check.fail("no ticket"); };
+    // The session is for localhost: another host does not get it (and it is used up).
+    var other = pairOf(client.clone(), "127.0.0.1", session, server.clone())!;
+    Check.isTrue(pumped(mut other), "the other host's handshake")?;
+    Check.isTrue(!other.client.resumed(), "not for another host")?;
+
+    var again = pairOf(client.clone(), "localhost", null, server.clone())!;
+    Check.isTrue(pumped(mut again), "a second full handshake")?;
+    let fresh = again.client.takeSession() ?? { return Check.fail("no second ticket"); };
+    var resumed = pairOf(client.clone(), "localhost", fresh, server.clone())!;
+    Check.isTrue(pumped(mut resumed), "the resumption")?;
+    Check.isTrue(resumed.client.resumed() && resumed.server.resumed(), "resumed")?;
+    Check.equalU64(resumed.client.peerCertificates().length as u64, 0)?;
+    // A resumption brings a ticket of its own (the server's one after a resumption).
+    Check.isTrue(resumed.client.takeSession().isSome(), "a ticket after resuming")?;
+    return exchange(mut resumed);
+}
+
+/// The client refuses the server's chain for `expected`, sending `alert`, which the server reports.
+fn refusedChain(
+    pem: StringView,
+    key: StringView,
+    host: StringView,
+    expected: ChainError,
+    alert: u8,
+) -> Result<void, TestFailure> {
+    var p = pairOf(Arc.create(webClientConfig()!)!, host, null, webServer(pem, key)!)!;
+    Check.isTrue(!pumped(mut p), "refused")?;
+    let refused = match (p.client.error()) {
+        Some(TlsError.PeerCertificate(e)) => e == expected,
+        _ => false,
+    };
+    Check.isTrue(refused, "the chain's error")?;
+    let reported = match (p.server.error()) {
+        Some(TlsError.PeerAlert(a)) => a == alert,
+        _ => false,
+    };
+    return Check.isTrue(reported, "the server got the alert");
+}
+
+@test
+fn clientRefusesWrongHost() -> Result<void, TestFailure> =>
+    refusedChain(webWronghostPem(), webWronghostKey(), "localhost", ChainError.NameMismatch, 42);
+
+@test
+fn clientRefusesOtherName() -> Result<void, TestFailure> =>
+    refusedChain(webServerPem(), webServerKey(), "example.com", ChainError.NameMismatch, 42);
+
+@test
+fn clientRefusesExpired() -> Result<void, TestFailure> =>
+    refusedChain(webExpiredPem(), webExpiredKey(), "localhost", ChainError.Expired, 45);
+
+@test
+fn clientRefusesUnknownIssuer() -> Result<void, TestFailure> =>
+    refusedChain(webStrangerPem(), webStrangerKey(), "localhost", ChainError.UnknownIssuer, 48);
+
+@test
+fn clientRefusesWithoutRoots() -> Result<void, TestFailure> {
+    var c = ClientConfig.create()!;
+    c.clockMillis = 1800000000000;
+    var p = pairOf(Arc.create(c)!, "localhost", null, webServer(webServerPem(), webServerKey())!)!;
+    Check.isTrue(!pumped(mut p), "refused")?;
+    return Check.isTrue(match (p.client.error()) {
+        Some(TlsError.PeerCertificate(ChainError.UnknownIssuer)) => true,
+        _ => false,
+    }, "no root");
+}
