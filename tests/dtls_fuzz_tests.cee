@@ -1,0 +1,194 @@
+// DTLS 1.2 fuzzed (ADR 0004 §3): a whole handshake between a client and a server that both replay recorded
+// randomness, so that a fresh replaying side fed the other's datagrams goes through every state; then those
+// datagrams mutated (bytes changed, cut, removed, repeated, reordered, and records' lengths fitted again) and fed to a
+// fresh side, which must never panic, never send a datagram over DTLS_MTU, and, once it says it is connected, give
+// keying material. Settings as in tls_fuzz_tests.cee: CEETLS_FUZZ_INPUTS (40 by default) and CEETLS_FUZZ_SEED.
+
+/// Recorded randomness for one side: 1024 bytes of `i * 13 ^ tag`.
+fn dtlsReplayEntropy(tag: u8) -> Vector<u8> {
+    var bytes = Vector<u8>.withCapacity(1024)!;
+    for (i in 0..1024) {
+        bytes.push(truncate<u8>(i * 13) ^ tag)!;
+    }
+    return bytes;
+}
+
+/// A side of the recorded conversation: the client or the server, replaying its randomness.
+fn dtlsReplayed(client: bool) -> Result<DtlsConnection, AllocError> {
+    let peer = dtlsPeer(if (client) 0x11 else 0x22)?;
+    var c = DtlsConnection.create(borrow peer.key, peer.certificate.view(), client)?;
+    let entropy = dtlsReplayEntropy(if (client) 0x5a else 0xa5);
+    c.replayEntropy(entropy.view())?;
+    return Ok(c);
+}
+
+/// The datagrams of a whole handshake and close, (the client's, the server's), each in the order sent.
+fn dtlsConversation() -> (Vector<Vector<u8>>, Vector<Vector<u8>>) {
+    var client = dtlsReplayed(true)!;
+    var server = dtlsReplayed(false)!;
+    var fromClient = Vector<Vector<u8>>.create();
+    var fromServer = Vector<Vector<u8>>.create();
+    let _ = client.start(0);
+    for (round in 0..6) {
+        loop {
+            let d = client.takeDatagram() ?? { break; };
+            let _ = server.feed(d.view(), 0);
+            fromClient.push(d)!;
+        }
+        if (client.connected && server.connected && !client.closed) {
+            client.close();
+            continue;
+        }
+        loop {
+            let d = server.takeDatagram() ?? { break; };
+            let _ = client.feed(d.view(), 0);
+            fromServer.push(d)!;
+        }
+    }
+    return (fromClient, fromServer);
+}
+
+/// Sets the first record's length to what follows its header, so that a changed datagram still frames.
+fn fitDtls(datagram: borrow mut Vector<u8>) {
+    if (datagram.length >= 13) {
+        let length = datagram.length - 13;
+        datagram[11] = truncate<u8>(length >> 8);
+        datagram[12] = truncate<u8>(length);
+    }
+}
+
+/// One mutation of a list of datagrams.
+fn mutateDatagrams(r: borrow mut FuzzRandom, datagrams: borrow mut Vector<Vector<u8>>) {
+    if (datagrams.length == 0) {
+        return;
+    }
+    let i = r.below(datagrams.length);
+    let n = datagrams[i].length;
+    let kind = r.below(11);
+    if (kind <= 3 && n > 0) {
+        // A byte, most often past the record header, where the handshake is.
+        let at = if (n > 13 && r.chance(80)) 13 + r.below(n - 13) else r.below(n);
+        let b = datagrams[i][at];
+        datagrams[i][at] = if (kind == 0) b ^ truncate<u8>(1u32 << truncate<u32>(r.below(8)))
+            else if (kind == 1) truncate<u8>(r.next())
+            else if (kind == 2) INTERESTING[r.below(8)]
+            else b.wrappingAdd(truncate<u8>(r.below(5))).wrappingSub(2);
+    } else if (kind == 4 && n > 0) {
+        datagrams[i].truncate(r.below(n));
+        if (r.chance(50)) {
+            fitDtls(mut datagrams[i]);
+        }
+    } else if (kind == 5 && n > 1) {
+        let at = r.below(n);
+        let count = 1 + r.below(if (n - at < 32) n - at else 32);
+        var cut = joined(datagrams[i].view()[..at], datagrams[i].view()[at + count..]);
+        if (r.chance(50)) {
+            fitDtls(mut cut);
+        }
+        datagrams[i] = cut;
+    } else if (kind == 6) {
+        let at = if (n == 0) 0 else r.below(n + 1);
+        var grown = joined(datagrams[i].view()[..at], []);
+        for (k in 0..1 + r.below(16)) {
+            grown.push(truncate<u8>(r.next()))!;
+        }
+        grown.extend(datagrams[i].view()[at..])!;
+        if (r.chance(50)) {
+            fitDtls(mut grown);
+        }
+        datagrams[i] = grown;
+    } else if (kind == 7) {
+        let copy = joined(datagrams[i].view(), []);
+        datagrams.insert(r.below(datagrams.length + 1), copy)!;
+    } else if (kind == 8) {
+        let _ = datagrams.remove(i);
+    } else if (kind == 9 && datagrams.length > 1) {
+        let j = r.below(datagrams.length);
+        datagrams.viewMut().swap(i, j);
+    } else {
+        datagrams.truncate(i);
+    }
+}
+
+/// Feeds mutated `seed` datagrams to fresh replaying sides (`client` says which); counts the handshakes completed.
+fn fuzzDtlsSide(
+    client: bool,
+    seed: borrow Vector<Vector<u8>>,
+    inputs: u64,
+    r: borrow mut FuzzRandom,
+) -> Result<u64, TestFailure> {
+    var handshakes: u64 = 0;
+    for (n in 0..inputs) {
+        var datagrams = Vector<Vector<u8>>.create();
+        for (d in seed.view()) {
+            datagrams.push(joined(d.view(), []))!;
+        }
+        if (!r.chance(20)) {
+            for (k in 0..1 + r.below(4)) {
+                mutateDatagrams(mut r, mut datagrams);
+            }
+        }
+        var side = dtlsReplayed(client)!;
+        let _ = side.start(0);
+        var now: u64 = 0;
+        for (d in datagrams.view()) {
+            let fed = side.feed(d.view(), now);
+            now += 300;
+            let _ = side.tick(now);
+            loop {
+                let out = side.takeDatagram() ?? { break; };
+                Check.isTrue(out.length <= DTLS_MTU, "a datagram over the MTU")?;
+            }
+            if (fed.isErr()) {
+                Check.isTrue(side.closed, "a failed session is closed")?;
+                match (side.feed(d.view(), now)) {
+                    Err(DtlsFailure.Closed) => {},
+                    _ => {
+                        Check.fail("a closed session took a datagram")?;
+                        return Ok(0);
+                    },
+                }
+                break;
+            }
+        }
+        if (side.connected) {
+            handshakes += 1;
+            var material = [0u8; 60];
+            Check.isTrue(side.exportKeyingMaterial("EXTRACTOR-dtls_srtp", mut material[..]), "keying material")?;
+        }
+    }
+    return Ok(handshakes);
+}
+
+@test
+fn dtlsConversationReplays() -> Result<void, TestFailure> {
+    let (fromClient, fromServer) = dtlsConversation();
+    // The seeds reach the end: a fresh server fed the client's datagrams connects, and a fresh client the server's.
+    var r = FuzzRandom.seeded(1);
+    Check.equalU64(fuzzDtlsSide(false, fromClient, 0, mut r)?, 0)?;
+    var server = dtlsReplayed(false)!;
+    for (d in fromClient.view()) {
+        let _ = server.feed(d.view(), 0);
+    }
+    Check.isTrue(server.connected && server.closed, "the replayed server connected, then saw the close")?;
+    var client = dtlsReplayed(true)!;
+    let _ = client.start(0);
+    for (d in fromServer.view()) {
+        let _ = client.feed(d.view(), 0);
+    }
+    return Check.isTrue(client.connected, "the replayed client connected");
+}
+
+@test
+fn fuzzDtlsInput() -> Result<void, TestFailure> {
+    let inputs = settingOf("CEETLS_FUZZ_INPUTS", 40);
+    let seed = settingOf("CEETLS_FUZZ_SEED", 1);
+    var r = FuzzRandom.seeded(seed);
+    let (fromClient, fromServer) = dtlsConversation();
+    let servers = fuzzDtlsSide(false, fromClient, inputs, mut r)?;
+    let clients = fuzzDtlsSide(true, fromServer, inputs, mut r)?;
+    printCount("dtls fuzz: inputs per side ", inputs);
+    printCount("dtls fuzz: servers connected ", servers);
+    printCount("dtls fuzz: clients connected ", clients);
+    return Ok();
+}

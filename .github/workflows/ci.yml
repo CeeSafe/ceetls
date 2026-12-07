@@ -48,7 +48,7 @@ jobs:
           # The TLS timing targets, checked with the package's sources as one package.
           ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee src/x509/*.cee tools/timing_tls.cee
           ceesafec fmt --check tools/timing_tls.cee
-          for p in tools/differential tools/timing tools/limbo tools/client_interop web web/examples/https; do
+          for p in tools/differential tools/timing tools/limbo tools/client_interop tools/dtls_interop web web/examples/https dtls; do
             (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
           done
       - name: Tests, compiled
@@ -57,6 +57,8 @@ jobs:
         run: ceesafec test --sweep alloc
       - name: ceetls_web, web_tls's tests (ADR 0003 §2.1)
         run: cd web && ceesafec test --deny-warnings
+      - name: ceetls_dtls, dtls's tests (ADR 0004 §2.1)
+        run: cd dtls && ceesafec test --deny-warnings
 
   # ADR 0002 §3.3: a million mutated client flights fed to the server, from a new seed each run (the run number), so
   # that the runs together cover more. A failure prints its seed and input; CEETLS_FUZZ_SEED repeats it.
@@ -102,7 +104,8 @@ jobs:
 
   # ADR 0002 §3: real clients against httpserver over ceetls_web (tools/interop.sh): curl over HTTP/2 and HTTP/1.1,
   # OpenSSL's s_client on every suite and group, a HelloRetryRequest and resumption, and h2load. ADR 0003 §3: the
-  # client against OpenSSL's s_server (tools/client_interop.py), with RSA, P-256 and P-384 certificates.
+  # client against OpenSSL's s_server (tools/client_interop.py), with RSA, P-256 and P-384 certificates. ADR 0004 §3:
+  # DTLS 1.2 against OpenSSL's, both ways, with loss (tools/dtls_interop.py).
   interop:
     name: interop (OpenSSL, curl, h2load)
     runs-on: ubuntu-24.04
@@ -118,6 +121,8 @@ jobs:
         run: OPENSSL=openssl CURL=curl tools/interop.sh
       - name: The client against s_server
         run: OPENSSL=openssl python3 tools/client_interop.py
+      - name: DTLS 1.2 against OpenSSL, with loss (ADR 0004 §3)
+        run: python3 tools/dtls_interop.py --openssl openssl
 
   # Slow (half an hour or more), so not on every push to a pull request, where each push would cancel it: on main,
   # and by hand (Actions, "Run workflow") before a merge.
@@ -125,8 +130,9 @@ jobs:
     name: tests, interpreted
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    # X25519's and P-256's tests are slow in the interpreter: some 27 minutes on 8 jobs on an M-series Mac.
-    timeout-minutes: 150
+    # X25519's and P-256's tests are slow in the interpreter: some 27 minutes on 8 jobs on an M-series Mac. DTLS's lossy
+    # network and its fuzzer take some 30 minutes each on their own, so a test may take an hour.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Install ceesafec
@@ -134,7 +140,7 @@ jobs:
           curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
           echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
       - name: Tests, interpreted
-        run: ceesafec test --interp --timeout 1800 --jobs "$(nproc)"
+        run: ceesafec test --interp --timeout 3600 --jobs "$(nproc)"
 
   constant-time:
     name: assembly scan (x86-64, GCC and clang)

@@ -225,3 +225,32 @@ On TLS 1.2's handshake, which PR #4 adds:
 ## 6. Progress
 
 - 2026-12-07: proposed, on branch stage-4 (from stage-3b, which is PR #4), and accepted. 4a (DTLS) begins.
+- 2026-12-07: 4a's code (branch stage-4):
+  - `selfSignedP256` (`src/x509/write.cee`): version 3, one common name, a validity, ECDSA with SHA-256. ceetls's
+    reader and OpenSSL take it.
+  - `DtlsConnection` (`src/tls/dtls.cee`): DTLS 1.2 as §2.6 has it, without I/O, the time given by the caller.
+    - Records: the epoch and sequence number, a replay window of 64; records that do not open, or come in another
+      epoch, are dropped.
+    - Handshake messages: fragmented to fit 1 200 bytes, reassembled in any order up to 8 messages ahead.
+    - Flights: sent again on a timer from 1 s doubling to 60 s, or when the peer sends its last flight again.
+    - The cookie: an HMAC of the client's random under a key of the server's.
+    - Both sides present a certificate; the server asks for the client's and requires it.
+    - `exportKeyingMaterial` is RFC 5705's exporter on the TLS 1.2 PRF.
+  - `ceetls_dtls` (`dtls/`): `dtls`'s API over it.
+    - `dtls`'s 2 tests pass as they are.
+    - `webrtc`'s 4 pass on it, by hand, with its dependency and its one `import dtls` changed to `ceetls_dtls`. A
+      dependency cannot be renamed (N0322), so switching `webrtc` changes those two lines, not one.
+  - Tests:
+    - a handshake in memory; a lost flight sent again at 1, 3 and 7 s; 12 seeds of a network that loses one
+      datagram in four, doubles one in eight, and reorders the rest;
+    - the fuzzer (`tests/dtls_fuzz_tests.cee`): a replayed handshake's datagrams mutated and fed to a fresh client
+      and server. 30 000 inputs a side, clean, and a third of them still connect;
+    - `tools/dtls_interop.py`: OpenSSL 3.6's `s_server` (with and without `-listen`) and `s_client`, both ways, with
+      ceetls losing none, or 1 in 2, 3 or 4 of its datagrams: 12 of 12, with the same SRTP keying material on both
+      sides and each side's certificate seen by the other.
+  - The browsers, by hand: a call between `cee-peer` (Marivil's CeeUI tools, built on `webrtc` over `ceetls_dtls`) and
+    a page in Chrome and in Firefox, each both as DTLS client and as DTLS server. Each reported DTLS 1.2 (FEFD),
+    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 and SRTP_AES128_CM_HMAC_SHA1_80, and audio crossed both ways:
+    `cee-peer` heard Chrome's 440 Hz tone, and each browser received `cee-peer`'s. Firefox's own tone stayed silent
+    without a click, but its packets came and opened.
+  - Left: `cee-peer` on ceetls still links OpenSSL's libcrypto, for CeeSafeLibs' `srtp`, which is not stage 4's.

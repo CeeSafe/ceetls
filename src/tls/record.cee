@@ -226,6 +226,79 @@ struct RecordProtection {
         return (explicit, length);
     }
 
+    /// DTLS 1.2's additional data (RFC 6347 §4.1.2.1): the epoch and sequence number, the content type, the
+    /// version and the plaintext's length.
+    fn additionalDtls(epochSequence: u64, contentType: u8, length: usize) -> [u8; 13] {
+        var a = [0u8; 13];
+        a[..].writeBE(0, epochSequence);
+        a[8] = contentType;
+        a[9] = 0xfe;
+        a[10] = 0xfd;
+        a[11] = truncate<u8>(length >> 8);
+        a[12] = truncate<u8>(length);
+        return a;
+    }
+
+    /// Appends one DTLS 1.2 record of `contentType` with `data` under AES-GCM (RFC 6347 §4.1, RFC 5288 §3): the
+    /// 13-byte header, the epoch and sequence number as the explicit nonce, the ciphertext and the tag. The caller
+    /// numbers the records; `sequence` is not used.
+    fn sealDtls(
+        borrow mut this,
+        contentType: u8,
+        epochSequence: u64,
+        data: Slice<u8>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<void, AllocError> {
+        var es = [0u8; 8];
+        es[..].writeBE(0, epochSequence);
+        let length = 8 + data.length + TAG_LENGTH;
+        out.push(contentType)?;
+        out.push(0xfe)?;
+        out.push(0xfd)?;
+        out.extend(es[..])?;
+        out.push(truncate<u8>(length >> 8))?;
+        out.push(truncate<u8>(length))?;
+        out.extend(es[..])?;
+        let from = out.length;
+        out.extend(data)?;
+        let additional = RecordProtection.additionalDtls(epochSequence, contentType, data.length);
+        var nonce = this.iv;
+        nonce[4..].copyFrom(es[..]);
+        let whole = out.viewMut();
+        let tag = match (borrow this.aead) {
+            RecordAead.Aes128(a) => a.seal(nonce, additional[..], mut whole[from..from + data.length]),
+            RecordAead.Aes256(a) => a.seal(nonce, additional[..], mut whole[from..from + data.length]),
+            RecordAead.ChaCha(a) => a.seal(nonce, additional[..], mut whole[from..from + data.length]),
+        };
+        out.extend(tag[..])?;
+        return Ok();
+    }
+
+    /// Opens a DTLS 1.2 AES-GCM record in place: `header` is its 13 bytes, `body` what follows. Where the
+    /// plaintext starts in `body` and its length; null when the record is too short or its tag is wrong.
+    fn openDtls(borrow this, header: Slice<u8>, body: SliceMut<u8>) -> (usize, usize)? {
+        if (header.length != 13 || body.length < 8 + TAG_LENGTH) {
+            return null;
+        }
+        let epochSequence = header.readBE<u64>(3);
+        let length = body.length - 8 - TAG_LENGTH;
+        var tag = [0u8; 16];
+        tag[..].copyFrom(body[8 + length..]);
+        var nonce = this.iv;
+        nonce[4..].copyFrom(body[..8]);
+        let additional = RecordProtection.additionalDtls(epochSequence, header[0], length);
+        let ok = match (borrow this.aead) {
+            RecordAead.Aes128(a) => a.open(nonce, additional[..], mut body[8..8 + length], tag),
+            RecordAead.Aes256(a) => a.open(nonce, additional[..], mut body[8..8 + length], tag),
+            RecordAead.ChaCha(a) => a.open(nonce, additional[..], mut body[8..8 + length], tag),
+        };
+        if (!ok) {
+            return null;
+        }
+        let explicit: usize = 8;
+        return (explicit, length);
+    }
+
     drop {
         Secret.wipe(mut this.iv);
     }

@@ -1,0 +1,8 @@
+[package]
+name = "dtls_interop"
+version = "0.1.0"
+kind = "executable"
+out-of-memory = "panic"
+
+[dependencies]
+ceetls = { path = "../.." }
