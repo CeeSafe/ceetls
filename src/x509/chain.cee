@@ -77,14 +77,26 @@ public struct TrustStore {
         return Ok(out);
     }
 
-    /// Adds the certificate in `der` as an anchor.
+    /// Adds the certificate in `der` as an anchor; one already there is not added twice.
     public fn addDer(borrow mut this, der: Slice<u8>) -> Result<void, CertificateError> {
+        for (r in this.roots.view()) {
+            if (r.der() == der) {
+                return Ok();
+            }
+        }
         let c = Certificate.parseAnchor(der)?;
         if (this.roots.push(c).isErr()) {
             return Err(CertificateError.OutOfMemory);
         }
         return Ok();
     }
+
+    /// Adds the roots of the platform's bundle (ADR 0003 §2.7), leaving out those ceetls cannot read: how many were
+    /// added, 0 where there is none (Windows, iOS).
+    public fn addSystem(borrow mut this) -> Result<usize, CertificateError> => addSystemRoots(mut this);
+
+    /// Adds Mozilla's roots, built in (curl's extract, dated MOZILLA_ROOTS_DATE): how many.
+    public fn addMozilla(borrow mut this) -> Result<usize, CertificateError> => addMozillaRoots(mut this);
 
     /// Adds every CERTIFICATE block of `pem` as an anchor, and returns how many were added. One with a key ceetls
     /// does not use, or a version it does not take, is left out when `skipUnsupported` (a system's bundle holds a

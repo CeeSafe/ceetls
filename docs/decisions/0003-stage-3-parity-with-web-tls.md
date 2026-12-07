@@ -388,3 +388,14 @@ signing carry the risk.
     - OpenSSL's `s_server -Verify` takes the client's certificate, also with resumption, and refuses a client
       without one.
     - The server against OpenSSL's `s_client -cert` comes with `ceetls_web`'s API, which configures it.
+- 2026-12-07: the system's roots and Mozilla's list (§2.7).
+  - `TrustStore.addSystem` reads the first bundle of §2.7's list that exists, else Android's root directories.
+    `TrustStore.addMozilla` adds the list built in, and `ClientConfig.trustSystem` adds both.
+  - A root already held is not added twice.
+  - The list is web_tls's own, curl's extract of Mozilla's data as of 2026-11-05 (118 roots), generated into
+    `src/x509/mozilla_roots.cee` by `tools/mozilla_roots_to_cee.py`, which records its date and SHA-256.
+  - 117 of the 118 load: e-Szigno TLS Root CA 2023 has a P-521 key, which ceetls does not have. ISRG Root X2 is
+    among them.
+  - Reading a certificate now checks an RSA key's modulus and exponent without making the key (its Montgomery
+    constants), which waits until a signature is verified. Loading the list interpreted went from minutes to 16
+    seconds.

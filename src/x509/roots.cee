@@ -1,0 +1,106 @@
+// The system's roots and Mozilla's list built in (ADR 0003 §2.7). `TrustStore.addSystem` reads the platform's
+// bundle: the first file of SYSTEM_BUNDLES that exists, else the PEM files of Android's directories. Windows and iOS
+// have neither, and get Mozilla's list only (ADR 0003 §4.2), which `addMozilla` adds everywhere.
+
+/// The bundles, in the order tried: Debian, Ubuntu and Alpine; Fedora and RHEL; openSUSE; macOS, FreeBSD and the
+/// rest.
+const SYSTEM_BUNDLES: [StringView; 4] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// Android's root directories (one PEM file a root), in the order tried.
+const ANDROID_ROOTS: [StringView; 2] = ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"];
+
+/// The most bytes read from one bundle or root file.
+const BUNDLE_MAX: usize = 8388608;
+
+/// The bytes of the file at `path`, or null when it cannot be read or is larger than BUNDLE_MAX.
+fn readSmallFile(path: StringView) -> Result<Vector<u8>?, CertificateError> {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return Ok(null); }
+    };
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 16384];
+    while (true) {
+        let n = file.read(mut buffer[..]).ok() ?? { return Ok(null); };
+        if (n == 0) {
+            break;
+        }
+        if (out.length + n > BUNDLE_MAX) {
+            return Ok(null);
+        }
+        if (out.extend(buffer[..n]).isErr()) {
+            return Err(CertificateError.OutOfMemory);
+        }
+    }
+    return Ok(out);
+}
+
+/// Adds the roots of the platform's bundle (ADR 0003 §2.7), leaving out those ceetls cannot read: how many were
+/// added, 0 where there is none (Windows, iOS).
+fn addSystemRoots(store: borrow mut TrustStore) -> Result<usize, CertificateError> {
+    for (path in SYSTEM_BUNDLES) {
+        match (readSmallFile(path)?) {
+            Some(pem) => {
+                return addEveryRoot(store, pem.view());
+            }
+            null => {}
+        }
+    }
+    for (directory in ANDROID_ROOTS) {
+        let entries = match (Directory.entries(directory)) {
+            Ok(e) => e,
+            Err(_) => { continue; }
+        };
+        var added: usize = 0;
+        for (e in entries.view()) {
+            var path = Vector<u8>.create();
+            if (path.extend(directory.bytes()).isErr() || path.push(0x2f).isErr() ||
+                path.extend(e.name.view().bytes()).isErr()) {
+                return Err(CertificateError.OutOfMemory);
+            }
+            let text = StringView.fromUtf8(path.view()) ?? { continue; };
+            match (readSmallFile(text)?) {
+                Some(pem) => {
+                    added += addEveryRoot(store, pem.view())?;
+                }
+                null => {}
+            }
+        }
+        if (added > 0) {
+            return Ok(added);
+        }
+    }
+    return Ok(0);
+}
+
+/// Adds Mozilla's roots, built in (curl's extract, dated MOZILLA_ROOTS_DATE): how many.
+fn addMozillaRoots(store: borrow mut TrustStore) -> Result<usize, CertificateError> =>
+    addEveryRoot(store, MOZILLA_ROOTS.bytes());
+
+/// Adds every certificate of `pem` that ceetls can read as an anchor, leaving out the rest (a bundle's is not
+/// the caller's to fix): how many were added.
+fn addEveryRoot(store: borrow mut TrustStore, pem: Slice<u8>) -> Result<usize, CertificateError> {
+    var blocks = Vector<Vector<u8>>.create();
+    let ok = pemBlocks(pem, "CERTIFICATE", mut blocks).ok() ?? { return Err(CertificateError.OutOfMemory); };
+    if (!ok) {
+        return Ok(0);
+    }
+    var added: usize = 0;
+    for (i in 0..blocks.length) {
+        match (store.addDer(blocks[i].view())) {
+            Ok(_) => {
+                added += 1;
+            }
+            Err(CertificateError.OutOfMemory) => {
+                return Err(CertificateError.OutOfMemory);
+            }
+            Err(_) => {}
+        }
+    }
+    return Ok(added);
+}

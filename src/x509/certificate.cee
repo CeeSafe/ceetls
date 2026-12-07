@@ -501,7 +501,7 @@ struct CertificateFields {
             der[n.start] >= 0x80 || der[e.start] >= 0x80) {
             return Err(bad);
         }
-        if (RsaPublicKey.fromComponents(der[n.start..n.end], der[e.start..e.end]).isNull()) {
+        if (!RsaPublicKey.componentsTaken(der[n.start..n.end], der[e.start..e.end])) {
             return Err(CertificateError.UnsupportedKey);
         }
         this.kind = CertificateKeyKind.Rsa;

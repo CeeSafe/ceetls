@@ -106,6 +106,15 @@ public struct ClientConfig {
     public fn trustPem(borrow mut this, pem: Slice<u8>) -> Result<usize, CertificateError> =>
         this.roots.addPem(pem, true);
 
+    /// Trusts the platform's roots and Mozilla's list built in (ADR 0003 §2.7), as web_tls's `trustSystem` does:
+    /// how many roots were added (a root in both counts once).
+    public fn trustSystem(borrow mut this) -> Result<usize, CertificateError> {
+        let before = this.roots.length();
+        let _ = this.roots.addSystem()?;
+        let _ = this.roots.addMozilla()?;
+        return Ok(this.roots.length() - before);
+    }
+
     /// Trusts one certificate (DER) as a root.
     public fn trustDer(borrow mut this, der: Slice<u8>) -> Result<void, CertificateError> => this.roots.addDer(der);
 

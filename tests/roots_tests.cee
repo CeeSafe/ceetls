@@ -1,0 +1,48 @@
+// The roots built in and the system's (ADR 0003 §2.7).
+
+/// Mozilla's roots added to `store`: how many. (Out of memory is an AllocError, for the allocation sweep.)
+fn addedMozilla(store: borrow mut TrustStore) -> Result<usize, AllocError> => match (store.addMozilla()) {
+    Ok(n) => Ok(n),
+    Err(CertificateError.OutOfMemory) => Err(AllocError.OutOfMemory),
+    Err(_) => { panic("Mozilla's roots"); },
+};
+
+/// `der` added to `store`.
+fn addedDer(store: borrow mut TrustStore, der: Slice<u8>) -> Result<void, AllocError> => match (store.addDer(der)) {
+    Ok(_) => Ok(),
+    Err(CertificateError.OutOfMemory) => Err(AllocError.OutOfMemory),
+    Err(_) => { panic("the certificate"); },
+};
+
+@test
+fn mozillaRootsLoad() -> Result<void, TestFailure> {
+    var store = TrustStore.create();
+    let added = addedMozilla(mut store)!;
+    // 117 of the 118: e-Szigno TLS Root CA 2023 has a P-521 key, which ceetls does not have (ADR 0003 §2.4).
+    Check.equalU64(added as u64, 117)?;
+    Check.equalU64(store.length() as u64, 117)?;
+    // ISRG Root X2 (P-384) is among them: adding it again adds nothing.
+    addedDer(mut store, certificateDerOf(webIsrgRootX2Pem()).view())!;
+    Check.equalU64(store.length() as u64, 117)?;
+    // Nor does the whole list again.
+    let _ = addedMozilla(mut store)!;
+    return Check.equalU64(store.length() as u64, 117);
+}
+
+@test
+fn systemRootsLoad() -> Result<void, TestFailure> {
+    // The machines the tests run on (macOS, Linux) have a bundle.
+    var store = TrustStore.create();
+    let added = match (store.addSystem()) {
+        Ok(n) => n,
+        Err(_) => { return Check.fail("the system's roots"); }
+    };
+    Check.isTrue(added > 50, "the system's bundle")?;
+    var config = ClientConfig.create()!;
+    let trusted = match (config.trustSystem()) {
+        Ok(n) => n,
+        Err(_) => { return Check.fail("trustSystem"); }
+    };
+    // The system's, and Mozilla's that the system does not have.
+    return Check.isTrue(trusted >= added && trusted >= 117, "the system's and Mozilla's");
+}
