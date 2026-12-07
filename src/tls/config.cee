@@ -1,0 +1,410 @@
+// A TLS 1.3 server's configuration: its certificate and key, ALPN protocols, cipher suites, and the seams through
+// which RFC 8448's traces are replayed (ADR 0002 §2.3): the randomness, the signature and the ticket.
+
+/// A certificate chain (DER, the leaf first) and what signs for its leaf: a P-256 key, or, in the trace tests,
+/// a recorded signature.
+struct CertifiedKey {
+    chain: Vector<Vector<u8>>;
+    key: P256PrivateKey?;
+    replayScheme: u16;
+    replaySignature: Vector<u8>;
+
+    fn copy(borrow this) -> Result<CertifiedKey, AllocError> {
+        let key = match (borrow this.key) {
+            Some(k) => Some(k.duplicate()),
+            null => null,
+        };
+        return Ok(CertifiedKey {
+            chain: copyAll(this.chain.view())?,
+            key: key,
+            replayScheme: this.replayScheme,
+            replaySignature: copyBytes(this.replaySignature.view())?,
+        });
+    }
+}
+
+/// Why a certificate or key was not taken.
+public enum TlsSetupError {
+    /// No CERTIFICATE block, or a PEM block that does not decode.
+    BadPem,
+    /// The key is not a P-256 key in PKCS#8 or SEC 1, or there is not exactly one.
+    UnsupportedKey,
+    /// The leaf is malformed, its key is not P-256, or it is not the key's public key.
+    BadCertificate,
+    /// The name is empty, too long, or a wildcard other than a leading "*.".
+    BadName,
+    OutOfMemory,
+}
+
+fn setupMemory<T>(r: Result<T, AllocError>) -> Result<T, TlsSetupError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(TlsSetupError.OutOfMemory),
+};
+
+/// A certificate chain and key from PEM: the chain's CERTIFICATE blocks, the leaf first, and one PRIVATE KEY or
+/// EC PRIVATE KEY block on P-256, whose public key the leaf must carry (ADR 0002 §2.3).
+fn certifiedFromPem(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<CertifiedKey, TlsSetupError> {
+    var chain = Vector<Vector<u8>>.create();
+    if (!setupMemory(pemBlocks(chainPem, "CERTIFICATE", mut chain))? || chain.length == 0) {
+        return Err(TlsSetupError.BadPem);
+    }
+    var pkcs8 = Vector<Vector<u8>>.create();
+    var sec1 = Vector<Vector<u8>>.create();
+    let pkcs8Good = setupMemory(pemBlocks(keyPem, "PRIVATE KEY", mut pkcs8))?;
+    let sec1Good = setupMemory(pemBlocks(keyPem, "EC PRIVATE KEY", mut sec1))?;
+    var key: P256PrivateKey? = null;
+    if (pkcs8Good && sec1Good && pkcs8.length + sec1.length == 1) {
+        key = if (pkcs8.length == 1) p256KeyFromDer(pkcs8[0].view()) else p256KeyFromDer(sec1[0].view());
+    }
+    for (i in 0..pkcs8.length) {
+        let bytes = pkcs8[i].viewMut();
+        Secret.wipe(mut bytes);
+    }
+    for (i in 0..sec1.length) {
+        let bytes = sec1[i].viewMut();
+        Secret.wipe(mut bytes);
+    }
+    if (!pkcs8Good || !sec1Good) {
+        return Err(TlsSetupError.BadPem);
+    }
+    let k = key ?? { return Err(TlsSetupError.UnsupportedKey); };
+    let point = leafPublicKey(chain[0].view()) ?? { return Err(TlsSetupError.BadCertificate); };
+    if (point[..] != k.publicKey().toBytes()[..]) {
+        return Err(TlsSetupError.BadCertificate);
+    }
+    return Ok(CertifiedKey { chain: chain, key: k, replayScheme: 0, replaySignature: Vector<u8>.create() });
+}
+
+/// A name of the SNI table, in lower case: exact, or `*.` and the suffix it covers.
+struct NamedKey {
+    name: Vector<u8>;
+    wildcard: bool;
+    certified: CertifiedKey;
+
+    fn copy(borrow this) -> Result<NamedKey, AllocError> =>
+        Ok(NamedKey { name: copyBytes(this.name.view())?, wildcard: this.wildcard, certified: this.certified.copy()? });
+}
+
+/// `name` in ASCII lower case.
+fn lowerName(name: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.withCapacity(name.length)?;
+    for (b in name) {
+        out.push(if (b >= 65 && b <= 90) b + 32 else b)?;
+    }
+    return Ok(out);
+}
+
+/// The randomness of a connection: the system's, or, in the trace tests, recorded bytes given out in order.
+struct Entropy {
+    replay: Vector<u8>;
+    at: usize;
+    replaying: bool;
+
+    fn system() -> Entropy => Entropy { replay: Vector<u8>.create(), at: 0, replaying: false };
+
+    fn fill(borrow mut this, out: SliceMut<u8>) -> bool {
+        if (!this.replaying) {
+            return Random.fill(out).isOk();
+        }
+        if (this.replay.length - this.at < out.length) {
+            return false;
+        }
+        out.copyFrom(this.replay.view()[this.at..this.at + out.length]);
+        this.at += out.length;
+        return true;
+    }
+}
+
+/// A TLS 1.3 server's settings, shared by its connections.
+public struct ServerConfig {
+    certificate: CertifiedKey;
+    /// The SNI table: exact names, then `*.` ones; an unknown name gets `certificate`.
+    names: Vector<NamedKey>;
+    alpn: Vector<Vector<u8>>;
+    suites: Vector<CipherSuite>;
+    /// The key exchange groups, the server's preference first: x25519, then secp256r1.
+    groups: Vector<u16>;
+    /// The groups listed in EncryptedExtensions' supported_groups (RFC 8446 §4.2.7); empty sends none.
+    advertisedGroups: Vector<u16>;
+    ticketLifetime: u32;
+    /// How many NewSessionTickets follow a full handshake; 0 turns resumption off.
+    ticketCount: u16;
+    /// The ticket keys: tickets are sealed under the current one and open under either.
+    ticketKey: [u8; 32];
+    previousTicketKey: [u8; 32];
+    hasPreviousTicketKey: bool;
+    /// The time in Unix milliseconds, fixed by the trace tests; 0 reads the clock.
+    clockMillis: u64;
+    // The trace tests' replays: the bytes the randomness gives out, and the ticket to send.
+    replayEntropy: Vector<u8>;
+    replayTicket: Vector<u8>;
+    /// RFC 8448 §5's HelloRetryRequest cookie (§4.2.2); this server keeps its state and sends none of its own.
+    replayCookie: Vector<u8>;
+    /// What the replayed ticket stands for, when a client offers it back (RFC 8448 §4 offers §3's).
+    replayTicketState: TicketState?;
+
+    /// A server with a P-256 key and its certificate chain (DER, the leaf first).
+    public fn withP256(chain: Slice<Vector<u8>>, key: P256PrivateKey) -> Result<ServerConfig, AllocError> {
+        var copies = Vector<Vector<u8>>.create();
+        for (c in chain) {
+            var v = Vector<u8>.create();
+            v.extend(c.view())?;
+            copies.push(v)?;
+        }
+        let certified = CertifiedKey {
+            chain: copies,
+            key: key,
+            replayScheme: 0,
+            replaySignature: Vector<u8>.create(),
+        };
+        return ServerConfig.of(certified);
+    }
+
+    /// A server with a certificate chain and its P-256 key, both PEM (ADR 0002 §2.3).
+    public fn create(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<ServerConfig, TlsSetupError> {
+        let certified = certifiedFromPem(chainPem, keyPem)?;
+        return setupMemory(ServerConfig.of(certified));
+    }
+
+    /// Replaces the default certificate, the one for names the table does not have.
+    public fn reload(borrow mut this, chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<void, TlsSetupError> {
+        this.certificate = certifiedFromPem(chainPem, keyPem)?;
+        return Ok();
+    }
+
+    /// Serves `name` ("example.com", or "*.example.com" for the names one label under it) with this certificate,
+    /// in place of any it had. An exact name wins over a wildcard.
+    public fn addName(
+        borrow mut this,
+        name: StringView,
+        chainPem: Slice<u8>,
+        keyPem: Slice<u8>,
+    ) -> Result<void, TlsSetupError> {
+        let bytes = name.bytes();
+        let wildcard = bytes.length > 2 && bytes[0] == 0x2a && bytes[1] == 0x2e;
+        let host = if (wildcard) bytes[2..] else bytes;
+        if (host.length == 0 || host.length > 253 || host.indexOf("*".bytes()).isSome()) {
+            return Err(TlsSetupError.BadName);
+        }
+        let certified = certifiedFromPem(chainPem, keyPem)?;
+        let lowered = setupMemory(lowerName(host))?;
+        let _ = this.removeName(name);
+        setupMemory(this.names.push(NamedKey { name: lowered, wildcard: wildcard, certified: certified }))?;
+        return Ok();
+    }
+
+    /// Takes `name` out of the table: whether it was there.
+    public fn removeName(borrow mut this, name: StringView) -> bool {
+        let bytes = name.bytes();
+        let wildcard = bytes.length > 2 && bytes[0] == 0x2a && bytes[1] == 0x2e;
+        let host = if (wildcard) bytes[2..] else bytes;
+        for (i in 0..this.names.length) {
+            if (this.names[i].wildcard == wildcard && sameName(this.names[i].name.view(), host)) {
+                let _ = this.names.remove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The certificate for the name a client asked for: an exact entry, else a wildcard one label up, else the
+    /// default.
+    fn certificateFor(borrow this, serverName: Slice<u8>) -> borrow CertifiedKey {
+        for (i in 0..this.names.length) {
+            if (!this.names[i].wildcard && sameName(this.names[i].name.view(), serverName)) {
+                return borrow this.names[i].certified;
+            }
+        }
+        let dot = serverName.indexOf(".".bytes());
+        match (dot) {
+            Some(d) => {
+                for (i in 0..this.names.length) {
+                    if (this.names[i].wildcard && d > 0 && sameName(this.names[i].name.view(), serverName[d + 1..])) {
+                        return borrow this.names[i].certified;
+                    }
+                }
+            }
+            null => {}
+        }
+        return borrow this.certificate;
+    }
+
+    fn of(certificate: CertifiedKey) -> Result<ServerConfig, AllocError> {
+        var suites = Vector<CipherSuite>.create();
+        suites.push(CipherSuite.Aes128GcmSha256)?;
+        suites.push(CipherSuite.ChaCha20Poly1305Sha256)?;
+        suites.push(CipherSuite.Aes256GcmSha384)?;
+        var preference = Vector<u16>.create();
+        preference.push(GROUP_X25519)?;
+        preference.push(GROUP_SECP256R1)?;
+        var groups = Vector<u16>.create();
+        groups.push(GROUP_X25519)?;
+        groups.push(GROUP_SECP256R1)?;
+        return Ok(ServerConfig {
+            certificate: certificate,
+            names: Vector<NamedKey>.create(),
+            alpn: Vector<Vector<u8>>.create(),
+            suites: suites,
+            groups: preference,
+            advertisedGroups: groups,
+            ticketLifetime: 86400,
+            ticketCount: 1,
+            ticketKey: freshTicketKey(),
+            previousTicketKey: [0u8; 32],
+            hasPreviousTicketKey: false,
+            clockMillis: 0,
+            replayEntropy: Vector<u8>.create(),
+            replayTicket: Vector<u8>.create(),
+            replayCookie: Vector<u8>.create(),
+            replayTicketState: null,
+        });
+    }
+
+    /// A new ticket key; tickets sealed under the one before still open until the next rotation.
+    public fn rotateTicketKeys(borrow mut this) {
+        this.previousTicketKey = this.ticketKey;
+        this.hasPreviousTicketKey = true;
+        this.ticketKey = freshTicketKey();
+    }
+
+    /// How long tickets may be used, in seconds: at most seven days (RFC 8446 §4.6.1), one by default.
+    public fn setTicketLifetime(borrow mut this, seconds: u32) {
+        this.ticketLifetime = if (seconds < TICKET_LIFETIME_MAX) seconds else TICKET_LIFETIME_MAX;
+    }
+
+    /// How many tickets follow a full handshake (one by default); 0 turns resumption off.
+    public fn setTicketCount(borrow mut this, count: u16) {
+        this.ticketCount = count;
+    }
+
+    /// A copy, to change while the original goes on serving: the same certificates, settings and ticket keys.
+    public fn copy(borrow this) -> Result<ServerConfig, AllocError> {
+        var names = Vector<NamedKey>.create();
+        for (n in this.names.view()) {
+            names.push(n.copy()?)?;
+        }
+        var suites = Vector<CipherSuite>.create();
+        for (suite in this.suites.view()) {
+            suites.push(suite)?;
+        }
+        let ticketState = match (borrow this.replayTicketState) {
+            Some(t) => Some(t.copy()?),
+            null => null,
+        };
+        return Ok(ServerConfig {
+            certificate: this.certificate.copy()?,
+            names: names,
+            alpn: copyAll(this.alpn.view())?,
+            suites: suites,
+            groups: copyU16(this.groups.view())?,
+            advertisedGroups: copyU16(this.advertisedGroups.view())?,
+            ticketLifetime: this.ticketLifetime,
+            ticketCount: this.ticketCount,
+            ticketKey: this.ticketKey,
+            previousTicketKey: this.previousTicketKey,
+            hasPreviousTicketKey: this.hasPreviousTicketKey,
+            clockMillis: this.clockMillis,
+            replayEntropy: copyBytes(this.replayEntropy.view())?,
+            replayTicket: copyBytes(this.replayTicket.view())?,
+            replayCookie: copyBytes(this.replayCookie.view())?,
+            replayTicketState: ticketState,
+        });
+    }
+
+    /// The TLS 1.3 suites, in the server's order of preference, by OpenSSL's names separated by colons
+    /// ("TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"). False, and nothing changed, for a name it does not
+    /// have, a repeated one, or none.
+    public fn setCipherSuites13(borrow mut this, names: StringView) -> Result<bool, AllocError> {
+        var chosen = Vector<CipherSuite>.create();
+        for (name in names.split(":")) {
+            let suite = if (name == "TLS_AES_128_GCM_SHA256") CipherSuite.Aes128GcmSha256
+                else if (name == "TLS_AES_256_GCM_SHA384") CipherSuite.Aes256GcmSha384
+                else if (name == "TLS_CHACHA20_POLY1305_SHA256") CipherSuite.ChaCha20Poly1305Sha256
+                else { return Ok(false); };
+            for (c in chosen.view()) {
+                if (suiteCode(c) == suiteCode(suite)) {
+                    return Ok(false);
+                }
+            }
+            chosen.push(suite)?;
+        }
+        if (chosen.length == 0) {
+            return Ok(false);
+        }
+        this.suites = chosen;
+        return Ok(true);
+    }
+
+    drop {
+        Secret.wipe(mut this.ticketKey);
+        Secret.wipe(mut this.previousTicketKey);
+    }
+
+    fn now(borrow this) -> u64 {
+        if (this.clockMillis != 0) {
+            return this.clockMillis;
+        }
+        return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+
+    /// The application protocols the server speaks, its preference first ("h2", "http/1.1"): it chooses the first
+    /// the client also offers. False, and none set, when a name is empty or longer than 255 bytes.
+    public fn setAlpn(borrow mut this, protocols: Slice<StringView>) -> Result<bool, AllocError> {
+        this.alpn.clear();
+        for (p in protocols) {
+            if (p.length == 0 || p.length > 255) {
+                this.alpn.clear();
+                return Ok(false);
+            }
+        }
+        for (p in protocols) {
+            var v = Vector<u8>.create();
+            v.extend(p.bytes())?;
+            this.alpn.push(v)?;
+        }
+        return Ok(true);
+    }
+}
+
+fn freshTicketKey() -> [u8; 32] {
+    var key = [0u8; 32];
+    if (Random.fill(mut key[..]).isErr()) {
+        panic("no system randomness for the ticket key");
+    }
+    return key;
+}
+
+/// Whether `lowered` (already in lower case) is `name`, ignoring ASCII case.
+fn sameName(lowered: Slice<u8>, name: Slice<u8>) -> bool {
+    if (lowered.length != name.length) {
+        return false;
+    }
+    for (i in 0..name.length) {
+        let b = name[i];
+        let l = if (b >= 65 && b <= 90) b + 32 else b;
+        if (l != lowered[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn copyBytes(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.withCapacity(bytes.length)?;
+    v.extend(bytes)?;
+    return Ok(v);
+}
+
+fn copyU16(values: Slice<u16>) -> Result<Vector<u16>, AllocError> {
+    var v = Vector<u16>.withCapacity(values.length)?;
+    v.extend(values)?;
+    return Ok(v);
+}
+
+fn copyAll(items: Slice<Vector<u8>>) -> Result<Vector<Vector<u8>>, AllocError> {
+    var v = Vector<Vector<u8>>.withCapacity(items.length)?;
+    for (item in items) {
+        v.push(copyBytes(item.view())?)?;
+    }
+    return Ok(v);
+}

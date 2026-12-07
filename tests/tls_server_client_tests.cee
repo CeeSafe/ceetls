@@ -1,0 +1,469 @@
+// The server with a real P-256 key, against a small TLS 1.3 client written here from RFC 8446: every suite with
+// either group. The client checks the server's CertificateVerify against the key's public half, both Finished
+// messages, ALPN, SNI and record_size_limit, and data both ways. It keeps the server's ticket and resumes with it.
+
+/// A copy of extension `kind`'s data in `exts` (the extensions' bytes, without their length), or null.
+fn extensionOf(exts: Slice<u8>, kind: u16) -> Vector<u8>? {
+    var c = Cursor.over(exts);
+    while (!c.finished()) {
+        let k = c.u16(exts) ?? { return null; };
+        let data = c.vector(exts, 2, 0, 65535) ?? { return null; };
+        if (k == kind) {
+            return joined(exts[data.at..data.end], []);
+        }
+    }
+    return null;
+}
+
+/// The records in `bytes`, each with its header.
+fn recordsOf(bytes: Slice<u8>) -> Vector<Vector<u8>> {
+    var out = Vector<Vector<u8>>.create();
+    var at: usize = 0;
+    while (at + 5 <= bytes.length) {
+        let length = bytes.readBE<u16>(at + 3) as usize;
+        out.push(joined(bytes[at..at + 5 + length], []))!;
+        at += 5 + length;
+    }
+    return out;
+}
+
+/// Opens a sealed record: its content type and plaintext.
+fn opened(keys: borrow mut RecordProtection, record: Slice<u8>) -> (u8, Vector<u8>) {
+    var copy = joined(record, []);
+    var header = [0u8; 5];
+    header[..].copyFrom(record[..5]);
+    let body = copy.viewMut();
+    let (inner, length) = keys.open(header[..], mut body[5..]) ?? { panic("the client could not open a record"); };
+    return (inner, joined(copy.view()[5..5 + length], []));
+}
+
+/// The length of the handshake message at the start of `bytes`, with its header.
+fn messageLength(bytes: Slice<u8>) -> usize =>
+    4 + (((bytes[1] as usize) << 16) | ((bytes[2] as usize) << 8) | (bytes[3] as usize));
+
+/// The server's key: a fixed scalar, so that failures repeat.
+fn serverKey() -> P256PrivateKey {
+    var d = [0u8; 32];
+    for (i in 0..32) {
+        d[i] = truncate<u8>(i * 7 + 1);
+    }
+    return P256PrivateKey.fromBytes(d[..]) ?? { panic("key"); };
+}
+
+/// What the client offers of a ticket it has: the ticket, its PSK, and what to spoil.
+struct Offer {
+    ticket: Vector<u8>;
+    psk: HashValue;
+    modes: Vector<u8>;
+    spoilBinder: bool;
+}
+
+/// What a connection ended with: whether it resumed, and the ticket it was given.
+struct Outcome {
+    resumed: bool;
+    ticket: Vector<u8>;
+    psk: HashValue;
+}
+
+fn clientHelloFor(
+    suite: CipherSuite,
+    group: u16,
+    share: Slice<u8>,
+    recordLimit: u16,
+    offer: borrow Offer?,
+) -> Vector<u8> {
+    let sha384 = suiteUsesSha384(suite);
+    var w = Writer.create();
+    w.u8(1)!;
+    let body = w.open(3)!;
+    w.u16(0x0303)!;
+    for (i in 0..32) {
+        w.u8(truncate<u8>(i))!;
+    }
+    w.u8(0)!;
+    let suites = w.open(2)!;
+    w.u16(suiteCode(suite))!;
+    w.close(suites, 2);
+    w.u8(1)!;
+    w.u8(0)!;
+    let exts = w.open(2)!;
+    w.u16(EXT_SERVER_NAME)!;
+    let sni = w.open(2)!;
+    let names = w.open(2)!;
+    w.u8(0)!;
+    let name = w.open(2)!;
+    w.put("example.com".bytes())!;
+    w.close(name, 2);
+    w.close(names, 2);
+    w.close(sni, 2);
+    w.u16(EXT_SUPPORTED_GROUPS)!;
+    w.u16(4)!;
+    w.u16(2)!;
+    w.u16(group)!;
+    w.u16(EXT_SIGNATURE_ALGORITHMS)!;
+    w.u16(4)!;
+    w.u16(2)!;
+    w.u16(SCHEME_ECDSA_SECP256R1_SHA256)!;
+    w.u16(EXT_ALPN)!;
+    let alpn = w.open(2)!;
+    let list = w.open(2)!;
+    for (p in ["spdy/1", "http/1.1"]) {
+        let one = w.open(1)!;
+        w.put(p.bytes())!;
+        w.close(one, 1);
+    }
+    w.close(list, 2);
+    w.close(alpn, 2);
+    w.u16(EXT_RECORD_SIZE_LIMIT)!;
+    w.u16(2)!;
+    w.u16(recordLimit)!;
+    w.u16(EXT_SUPPORTED_VERSIONS)!;
+    w.u16(3)!;
+    w.u8(2)!;
+    w.u16(TLS13)!;
+    w.u16(EXT_KEY_SHARE)!;
+    let ks = w.open(2)!;
+    let shares = w.open(2)!;
+    w.u16(group)!;
+    let key = w.open(2)!;
+    w.put(share)!;
+    w.close(key, 2);
+    w.close(shares, 2);
+    w.close(ks, 2);
+    let hashLength: usize = if (sha384) 48 else 32;
+    match (offer) {
+        Some(o) => {
+            w.u16(EXT_PSK_KEY_EXCHANGE_MODES)!;
+            let m = w.open(2)!;
+            let modes = w.open(1)!;
+            w.put(o.modes.view())!;
+            w.close(modes, 1);
+            w.close(m, 2);
+            // pre_shared_key, last: the ticket with an age of 0, then a binder filled in below.
+            w.u16(EXT_PRE_SHARED_KEY)!;
+            let psk = w.open(2)!;
+            let ids = w.open(2)!;
+            let id = w.open(2)!;
+            w.put(o.ticket.view())!;
+            w.close(id, 2);
+            w.u32(0)!;
+            w.close(ids, 2);
+            let binders = w.open(2)!;
+            let binder = w.open(1)!;
+            for (i in 0..hashLength) {
+                w.u8(0)!;
+            }
+            w.close(binder, 1);
+            w.close(binders, 2);
+            w.close(psk, 2);
+        }
+        null => {}
+    }
+    w.close(exts, 2);
+    w.close(body, 3);
+    var message = w.bytes;
+    match (offer) {
+        Some(o) => {
+            // The binder covers the message up to its binders' list: 2 + 1 + hashLength bytes from the end.
+            let partial = message.length - (3 + hashLength);
+            let early = KeySchedule.create(sha384, o.psk.view());
+            let binderKey = early.derive("res binder", hashOf(sha384, []).view());
+            let binder = finishedData(sha384, binderKey.view(), hashOf(sha384, message.view()[..partial]).view());
+            let end = message.length;
+            message.viewMut()[end - hashLength..].copyFrom(binder.view());
+            if (o.spoilBinder) {
+                message[end - 1] ^= 1;
+            }
+        }
+        null => {}
+    }
+    return message;
+}
+
+/// A server configuration with the test key, h2 and http/1.1, and a fixed clock.
+fn testConfig() -> ServerConfig {
+    var chain = Vector<Vector<u8>>.create();
+    chain.push(joined("not parsed by the client".bytes(), []))!;
+    var config = ServerConfig.withP256(chain.view(), serverKey())!;
+    if (!config.setAlpn(["h2", "http/1.1"][..])!) {
+        panic("setAlpn refused valid names");
+    }
+    config.clockMillis = 1800000000000;
+    return config;
+}
+
+/// One connection from the test client to a server on `config`, offering `offer` when there is one.
+fn connect(
+    config: borrow Arc<ServerConfig>,
+    suite: CipherSuite,
+    group: u16,
+    offer: Offer?,
+) -> Result<Outcome, TestFailure> {
+    let sha384 = suiteUsesSha384(suite);
+    // The certificate the configuration serves for the client's name, and the key that signs for it.
+    let served = config.get().certificateFor("example.com".bytes());
+    let verifier = match (borrow served.key) {
+        Some(k) => k.publicKey(),
+        null => { Check.fail("a replayed key")?; panic("unreachable"); }
+    };
+    let leaf = joined(served.chain[0].view(), []);
+    var server = ServerConnection.create(config.clone());
+
+    // The client's key share.
+    var secret = [0u8; 32];
+    for (i in 0..32) {
+        secret[i] = truncate<u8>(200 - i);
+    }
+    let x = X25519PrivateKey.fromBytes(secret[..]) ?? { Check.fail("x25519 key")?; panic("unreachable"); };
+    let p = P256PrivateKey.fromBytes(secret[..]) ?? { Check.fail("p256 key")?; panic("unreachable"); };
+    var share = Vector<u8>.create();
+    if (group == GROUP_X25519) {
+        share.extend(x.publicKey()[..])!;
+    } else {
+        share.extend(p.publicKey().toBytes()[..])!;
+    }
+
+    // ClientHello, with a record limit of 257: the server's records carry at most 256 bytes of plaintext.
+    let ch = clientHelloFor(suite, group, share.view(), 257, offer);
+    var transcript = Transcript.create(sha384);
+    transcript.update(ch.view());
+    let chRecord = joined([22u8, 3, 1, truncate<u8>(ch.length >> 8), truncate<u8>(ch.length)][..], ch.view());
+    fed(mut server, chRecord.view())?;
+    let flight = recordsOf(drained(mut server).view());
+    Check.isTrue(flight.length >= 2, "a ServerHello and sealed records")?;
+
+    // ServerHello: the suite, the server's share, and the PSK it took, if it took one.
+    let sh = joined(flight[0].view()[5..], []);
+    Check.equalU64(sh[0] as u64, 2)?;
+    transcript.update(sh.view());
+    var c = Cursor.over(sh.view());
+    let _ = c.take(4 + 2 + 32);
+    let _ = c.vector(sh.view(), 1, 0, 32);
+    Check.equalU64((c.u16(sh.view()) ?? 0) as u64, suiteCode(suite) as u64)?;
+    let _ = c.u8(sh.view());
+    let exts = c.vector(sh.view(), 2, 0, 65535) ?? { Check.fail("ServerHello extensions")?; panic("unreachable"); };
+    let shExts = sh.view()[exts.at..exts.end];
+    let ks = extensionOf(shExts, EXT_KEY_SHARE) ?? { Check.fail("no key_share")?; panic("unreachable"); };
+    Check.equalU64(ks.view().readBE<u16>(0) as u64, group as u64)?;
+    let resumed = match (extensionOf(shExts, EXT_PRE_SHARED_KEY)) {
+        Some(selected) => {
+            Check.equalBytes(selected.view(), [0u8, 0][..])?;
+            true
+        }
+        null => false,
+    };
+    Check.equalU64(resumed as u64, server.resumed() as u64)?;
+    let theirs = ks.view()[4..];
+    var shared = [0u8; 32];
+    if (group == GROUP_X25519) {
+        shared = x.sharedSecret(theirs) ?? { Check.fail("x25519")?; panic("unreachable"); };
+    } else {
+        let peer = P256PublicKey.fromBytes(theirs) ?? { Check.fail("the server's share")?; panic("unreachable"); };
+        shared = p.sharedSecret(peer);
+    }
+    let noPsk = HashValue.empty(0);
+    let psk = match (borrow offer) {
+        Some(o) => if (resumed) o.psk.view() else noPsk.view(),
+        null => noPsk.view(),
+    };
+    var schedule = KeySchedule.create(sha384, psk);
+    schedule.advance(shared[..]);
+    let helloHash = transcript.current();
+    let cHs = schedule.derive("c hs traffic", helloHash.view());
+    let sHs = schedule.derive("s hs traffic", helloHash.view());
+    var reading = RecordProtection.create(suite, sHs.view());
+
+    // The encrypted flight, in records of at most 256 bytes of plaintext.
+    var messages = Vector<u8>.create();
+    for (i in 1..flight.length) {
+        Check.equalU64(flight[i][0] as u64, 23)?;
+        let (inner, plain) = opened(mut reading, flight[i].view());
+        Check.equalU64(inner as u64, 22)?;
+        Check.isTrue(plain.length <= 256, "the record limit")?;
+        messages.extend(plain.view())!;
+    }
+
+    // EncryptedExtensions: ALPN chose http/1.1; server_name and record_size_limit are acknowledged.
+    let eeEnd = messageLength(messages.view());
+    Check.equalU64(messages[0] as u64, 8)?;
+    let eeExts = messages.view()[6..eeEnd];
+    let alpn = extensionOf(eeExts, EXT_ALPN) ?? { Check.fail("no ALPN")?; panic("unreachable"); };
+    Check.equalBytes(alpn.view()[3..], "http/1.1".bytes())?;
+    Check.isTrue(extensionOf(eeExts, EXT_SERVER_NAME).isSome(), "server_name acknowledged")?;
+    Check.isTrue(extensionOf(eeExts, EXT_RECORD_SIZE_LIMIT).isSome(), "record_size_limit acknowledged")?;
+    transcript.update(messages.view()[..eeEnd]);
+    var at = eeEnd;
+
+    // A full handshake has the Certificate, then a CertificateVerify that verifies under the key's public half;
+    // a resumption has neither.
+    Check.equalU64(messages[at] as u64, if (resumed) 20 else 11)?;
+    if (!resumed) {
+        let certEnd = at + messageLength(messages.view()[at..]);
+        // type(1), length(3), context(1), list length(3), then the leaf's length(3) and DER.
+        Check.equalBytes(messages.view()[at + 11..at + 11 + leaf.length], leaf.view())?;
+        transcript.update(messages.view()[at..certEnd]);
+        at = certEnd;
+        var content = Vector<u8>.create();
+        for (i in 0..64) {
+            content.push(0x20)!;
+        }
+        content.extend("TLS 1.3, server CertificateVerify".bytes())!;
+        content.push(0)!;
+        content.extend(transcript.current().view())!;
+        Check.equalU64(messages[at] as u64, 15)?;
+        let cvEnd = at + messageLength(messages.view()[at..]);
+        Check.equalU64(messages.view().readBE<u16>(at + 4) as u64, SCHEME_ECDSA_SECP256R1_SHA256 as u64)?;
+        let digest = Sha256.of(content.view());
+        Check.isTrue(verifier.verifyDer(digest[..], messages.view()[at + 8..cvEnd]), "CertificateVerify verifies")?;
+        transcript.update(messages.view()[at..cvEnd]);
+        at = cvEnd;
+    }
+
+    // The server's Finished.
+    let expected = finishedData(sha384, sHs.view(), transcript.current().view());
+    Check.equalU64(messages[at] as u64, 20)?;
+    Check.equalBytes(messages.view()[at + 4..], expected.view())?;
+    transcript.update(messages.view()[at..]);
+    schedule.advance([]);
+    let finishedHash = transcript.current();
+    let cAp = schedule.derive("c ap traffic", finishedHash.view());
+    let sAp = schedule.derive("s ap traffic", finishedHash.view());
+
+    // The client's Finished; then the handshake is done.
+    let verify = finishedData(sha384, cHs.view(), transcript.current().view());
+    let fin = joined([20u8, 0, 0, truncate<u8>(verify.length)][..], verify.view());
+    transcript.update(fin.view());
+    let resumptionSecret = schedule.derive("res master", transcript.current().view());
+    var writing = RecordProtection.create(suite, cHs.view());
+    var record = Vector<u8>.create();
+    writing.seal(22, fin.view(), 0, mut record)!;
+    fed(mut server, record.view())?;
+    Check.isTrue(server.isHandshakeDone(), "the handshake is done")?;
+    Check.equalBytes(server.alpn(), "http/1.1".bytes())?;
+    Check.equalBytes(server.requestedName(), "example.com".bytes())?;
+
+    // A handshake brings one ticket, a resumption too.
+    reading = RecordProtection.create(suite, sAp.view());
+    var outcome = Outcome { resumed: resumed, ticket: Vector<u8>.create(), psk: HashValue.empty(0) };
+    let tickets = recordsOf(drained(mut server).view());
+    Check.equalU64(tickets.length as u64, 1)?;
+    for (r in tickets.view()) {
+        let (inner, nst) = opened(mut reading, r.view());
+        Check.equalU64(inner as u64, 22)?;
+        Check.equalU64(nst[0] as u64, 4)?;
+        Check.equalU64(nst.view().readBE<u32>(4) as u64, 86400)?;
+        var n = Cursor.over(nst.view());
+        let _ = n.take(12);
+        let nonce = n.vector(nst.view(), 1, 0, 255) ?? { Check.fail("nonce")?; panic("unreachable"); };
+        let ticket = n.vector(nst.view(), 2, 1, 65535) ?? { Check.fail("ticket")?; panic("unreachable"); };
+        let extensions = n.vector(nst.view(), 2, 0, 65535) ?? { Check.fail("extensions")?; panic("unreachable"); };
+        Check.isTrue(extensions.remaining() == 0 && n.finished(), "no extensions: no early data")?;
+        outcome.ticket.extend(nst.view()[ticket.at..ticket.end])!;
+        outcome.psk = expandLabel(sha384, resumptionSecret.view(), "resumption", nst.view()[nonce.at..nonce.end]);
+    }
+
+    // Data both ways: 600 bytes from the server come in three records.
+    writing = RecordProtection.create(suite, cAp.view());
+    record.clear();
+    writing.seal(23, "ping".bytes(), 0, mut record)!;
+    fed(mut server, record.view())?;
+    var buffer = [0u8; 16];
+    let got = server.read(mut buffer[..]);
+    Check.equalBytes(buffer[..got], "ping".bytes())?;
+    var data = Vector<u8>.create();
+    for (i in 0..600) {
+        data.push(truncate<u8>(i))!;
+    }
+    Check.isTrue(server.write(data.view()).isOk(), "write")?;
+    let sent = recordsOf(drained(mut server).view());
+    Check.equalU64(sent.length as u64, 3)?;
+    var received = Vector<u8>.create();
+    for (r in sent.view()) {
+        let (inner, plain) = opened(mut reading, r.view());
+        Check.equalU64(inner as u64, 23)?;
+        received.extend(plain.view())!;
+    }
+    Check.equalBytes(received.view(), data.view())?;
+    return Ok(outcome);
+}
+
+/// An offer of `outcome`'s ticket with psk_dhe_ke.
+fn offerOf(outcome: borrow Outcome) -> Offer? {
+    var modes = Vector<u8>.create();
+    modes.push(1)!;
+    return Offer {
+        ticket: joined(outcome.ticket.view(), []),
+        psk: outcome.psk.clone(),
+        modes: modes,
+        spoilBinder: false,
+    };
+}
+
+/// A full handshake, then a resumption with its ticket.
+fn handshakeWith(suite: CipherSuite, group: u16) -> Result<void, TestFailure> {
+    let config = Arc.create(testConfig())!;
+    let first = connect(config, suite, group, null)?;
+    Check.isFalse(first.resumed, "the first handshake is full")?;
+    let again = connect(config, suite, group, offerOf(first))?;
+    Check.isTrue(again.resumed, "the second resumes")?;
+    return Ok();
+}
+
+@test
+fn serverAes128WithX25519() -> Result<void, TestFailure> =>
+    handshakeWith(CipherSuite.Aes128GcmSha256, GROUP_X25519);
+
+@test
+fn serverAes256WithSecp256r1() -> Result<void, TestFailure> =>
+    handshakeWith(CipherSuite.Aes256GcmSha384, GROUP_SECP256R1);
+
+@test
+fn serverChaChaWithX25519() -> Result<void, TestFailure> =>
+    handshakeWith(CipherSuite.ChaCha20Poly1305Sha256, GROUP_X25519);
+
+@test
+fn serverAes128WithSecp256r1() -> Result<void, TestFailure> =>
+    handshakeWith(CipherSuite.Aes128GcmSha256, GROUP_SECP256R1);
+
+@test
+fn serverResumptionRefusals() -> Result<void, TestFailure> {
+    // Each of these falls back to a full handshake, as RFC 8446 §4.2.11 asks.
+    let suite = CipherSuite.Aes128GcmSha256;
+    var config = Arc.create(testConfig())!;
+    let first = connect(config, suite, GROUP_X25519, null)?;
+
+    // A changed ticket does not open.
+    var changed = offerOf(first) ?? { return Check.fail("offer"); };
+    changed.ticket[20] ^= 1;
+    Check.isFalse(connect(config, suite, GROUP_X25519, changed)?.resumed, "a changed ticket")?;
+
+    // A wrong binder.
+    var spoiled = offerOf(first) ?? { return Check.fail("offer"); };
+    spoiled.spoilBinder = true;
+    Check.isFalse(connect(config, suite, GROUP_X25519, spoiled)?.resumed, "a wrong binder")?;
+
+    // psk_ke alone: the server takes only psk_dhe_ke.
+    var pskKe = offerOf(first) ?? { return Check.fail("offer"); };
+    pskKe.modes[0] = 0;
+    Check.isFalse(connect(config, suite, GROUP_X25519, pskKe)?.resumed, "psk_ke")?;
+
+    // Another suite: the ticket is for AES-128-GCM.
+    Check.isFalse(
+        connect(config, CipherSuite.ChaCha20Poly1305Sha256, GROUP_X25519, offerOf(first))?.resumed,
+        "another suite",
+    )?;
+
+    // One rotation keeps the ticket; a second retires it.
+    let mine = config.getMut() ?? { return Check.fail("the configuration is shared"); };
+    mine.rotateTicketKeys();
+    Check.isTrue(connect(config, suite, GROUP_X25519, offerOf(first))?.resumed, "after one rotation")?;
+    let mine2 = config.getMut() ?? { return Check.fail("the configuration is shared"); };
+    mine2.rotateTicketKeys();
+    Check.isFalse(connect(config, suite, GROUP_X25519, offerOf(first))?.resumed, "after two rotations")?;
+
+    // Expired: a day and a second after issue (a fresh ticket, since the keys turned).
+    let fresh = connect(config, suite, GROUP_X25519, null)?;
+    let mine3 = config.getMut() ?? { return Check.fail("the configuration is shared"); };
+    mine3.clockMillis += 86401000;
+    return Check.isFalse(connect(config, suite, GROUP_X25519, offerOf(fresh))?.resumed, "an expired ticket");
+}

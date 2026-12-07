@@ -1,0 +1,315 @@
+// The ClientHello (RFC 8446 §4.1.2), parsed strictly: every length checked, nothing after the end, no extension
+// twice, pre_shared_key last. What the server reads is copied out; extensions it does not know are skipped, as
+// §4.2 requires. A malformed message gives the alert to send.
+
+const EXT_SERVER_NAME: u16 = 0;
+const EXT_SUPPORTED_GROUPS: u16 = 10;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
+const EXT_ALPN: u16 = 16;
+const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50;
+const EXT_RECORD_SIZE_LIMIT: u16 = 28;
+const EXT_PRE_SHARED_KEY: u16 = 41;
+const EXT_EARLY_DATA: u16 = 42;
+const EXT_SUPPORTED_VERSIONS: u16 = 43;
+const EXT_COOKIE: u16 = 44;
+const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
+const EXT_KEY_SHARE: u16 = 51;
+const EXT_PADDING: u16 = 21;
+
+const TLS13: u16 = 0x0304;
+const GROUP_SECP256R1: u16 = 0x0017;
+const GROUP_X25519: u16 = 0x001d;
+const SCHEME_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+
+/// One of the client's key shares.
+struct KeyShareEntry {
+    group: u16;
+    key: Vector<u8>;
+}
+
+/// One of the client's offered PSKs: a ticket and its obfuscated age.
+struct PskIdentity {
+    identity: Vector<u8>;
+    age: u32;
+}
+
+/// What the server reads from a ClientHello.
+struct ClientHello {
+    random: [u8; 32];
+    sessionId: Vector<u8>;
+    suites: Vector<u16>;
+    versions: Vector<u16>; // supported_versions; empty when absent
+    groups: Vector<u16>;   // supported_groups
+    hasGroups: bool;
+    schemes: Vector<u16>; // signature_algorithms
+    hasSchemes: bool;
+    keyShares: Vector<KeyShareEntry>;
+    hasKeyShare: bool;
+    serverName: Vector<u8>; // the host_name; empty when absent
+    alpn: Vector<Vector<u8>>;
+    hasAlpn: bool;
+    pskModes: Vector<u8>;
+    hasPskModes: bool;
+    pskIdentities: Vector<PskIdentity>;
+    binders: Vector<Vector<u8>>;
+    /// Where the binders' list starts in the message: the binders cover the message up to there (§4.2.11.2).
+    bindersAt: usize;
+    earlyData: bool;
+    cookie: Vector<u8>;
+    hasCookie: bool;
+    recordSizeLimit: u16; // 0 when absent
+    /// The bytes a second ClientHello must repeat (§4.1.2): every field after the header, and every extension
+    /// in its place but key_share, early_data, cookie, pre_shared_key and padding, which may change.
+    unchanging: Vector<u8>;
+
+    fn create() -> ClientHello => ClientHello {
+        random: [0u8; 32],
+        sessionId: Vector<u8>.create(),
+        suites: Vector<u16>.create(),
+        versions: Vector<u16>.create(),
+        groups: Vector<u16>.create(),
+        hasGroups: false,
+        schemes: Vector<u16>.create(),
+        hasSchemes: false,
+        keyShares: Vector<KeyShareEntry>.create(),
+        hasKeyShare: false,
+        serverName: Vector<u8>.create(),
+        alpn: Vector<Vector<u8>>.create(),
+        hasAlpn: false,
+        pskModes: Vector<u8>.create(),
+        hasPskModes: false,
+        pskIdentities: Vector<PskIdentity>.create(),
+        binders: Vector<Vector<u8>>.create(),
+        bindersAt: 0,
+        earlyData: false,
+        cookie: Vector<u8>.create(),
+        hasCookie: false,
+        recordSizeLimit: 0,
+        unchanging: Vector<u8>.create(),
+    };
+
+    fn offersVersion(borrow this, version: u16) -> bool {
+        for (v in this.versions.view()) {
+            if (v == version) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn offersScheme(borrow this, scheme: u16) -> bool {
+        for (s in this.schemes.view()) {
+            if (s == scheme) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// A parse's failure: the alert to send, or no memory.
+enum ParseError {
+    Alert(AlertDescription),
+    OutOfMemory,
+}
+
+fn decodeError() -> ParseError => ParseError.Alert(AlertDescription.DecodeError);
+fn illegal() -> ParseError => ParseError.Alert(AlertDescription.IllegalParameter);
+
+/// u16s from a vector of them (an even length).
+fn readU16List(data: Slice<u8>, c: borrow mut Cursor, into: borrow mut Vector<u16>) -> Result<void, ParseError> {
+    while (!c.finished()) {
+        let v = c.u16(data) ?? { return Err(decodeError()); };
+        if (into.push(v).isErr()) {
+            return Err(ParseError.OutOfMemory);
+        }
+    }
+    return Ok();
+}
+
+/// Copies `c`'s bytes into a new vector.
+fn copyOf(data: Slice<u8>, c: borrow Cursor) -> Result<Vector<u8>, ParseError> {
+    var v = Vector<u8>.create();
+    if (v.extend(data[c.at..c.end]).isErr()) {
+        return Err(ParseError.OutOfMemory);
+    }
+    return Ok(v);
+}
+
+/// Parses a ClientHello's body: `message` is the whole handshake message, its 4-byte header included (the
+/// offsets of the binders are counted from its start).
+fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
+    var ch = ClientHello.create();
+    if (message.length < 4 || message[0] != 1) {
+        return Err(decodeError());
+    }
+    var top = Cursor.over(message);
+    top.at = 4;
+    let legacyVersion = top.u16(message) ?? { return Err(decodeError()); };
+    let random = top.take(32) ?? { return Err(decodeError()); };
+    ch.random[..].copyFrom(message[random.at..random.end]);
+    let sessionId = top.vector(message, 1, 0, 32) ?? { return Err(decodeError()); };
+    ch.sessionId = copyOf(message, sessionId)?;
+    var suites = top.vector(message, 2, 2, 65534) ?? { return Err(decodeError()); };
+    if ((suites.end - suites.at) % 2 != 0) {
+        return Err(decodeError());
+    }
+    readU16List(message, mut suites, mut ch.suites)?;
+    let compression = top.vector(message, 1, 1, 255) ?? { return Err(decodeError()); };
+    if (top.finished()) {
+        // No extensions: TLS 1.2 or earlier, which this server does not speak.
+        return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
+    }
+    let fieldsEnd = top.at;
+    var extensions = top.vector(message, 2, 8, 65535) ?? { return Err(decodeError()); };
+    if (!top.finished()) {
+        return Err(decodeError());
+    }
+    if (ch.unchanging.extend(message[4..fieldsEnd]).isErr()) {
+        return Err(ParseError.OutOfMemory);
+    }
+
+    var seen = Vector<u16>.create();
+    while (!extensions.finished()) {
+        if (ch.pskIdentities.length > 0) {
+            // pre_shared_key must be the last extension (§4.2.11).
+            return Err(illegal());
+        }
+        let extensionAt = extensions.at;
+        let kind = extensions.u16(message) ?? { return Err(decodeError()); };
+        var body = extensions.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
+        let mayChange = kind == EXT_KEY_SHARE || kind == EXT_EARLY_DATA || kind == EXT_COOKIE ||
+            kind == EXT_PRE_SHARED_KEY || kind == EXT_PADDING;
+        if (!mayChange && ch.unchanging.extend(message[extensionAt..body.end]).isErr()) {
+            return Err(ParseError.OutOfMemory);
+        }
+        for (s in seen.view()) {
+            if (s == kind) {
+                return Err(illegal());
+            }
+        }
+        if (seen.push(kind).isErr()) {
+            return Err(ParseError.OutOfMemory);
+        }
+        if (kind == EXT_SUPPORTED_VERSIONS) {
+            var list = body.vector(message, 1, 2, 254) ?? { return Err(decodeError()); };
+            if ((list.end - list.at) % 2 != 0) {
+                return Err(decodeError());
+            }
+            readU16List(message, mut list, mut ch.versions)?;
+        } else if (kind == EXT_SUPPORTED_GROUPS) {
+            var list = body.vector(message, 2, 2, 65534) ?? { return Err(decodeError()); };
+            if ((list.end - list.at) % 2 != 0) {
+                return Err(decodeError());
+            }
+            readU16List(message, mut list, mut ch.groups)?;
+            ch.hasGroups = true;
+        } else if (kind == EXT_SIGNATURE_ALGORITHMS) {
+            var list = body.vector(message, 2, 2, 65534) ?? { return Err(decodeError()); };
+            if ((list.end - list.at) % 2 != 0) {
+                return Err(decodeError());
+            }
+            readU16List(message, mut list, mut ch.schemes)?;
+            ch.hasSchemes = true;
+        } else if (kind == EXT_SIGNATURE_ALGORITHMS_CERT) {
+            // Not used, the server having one chain for a name, but read so that a malformed one is refused.
+            let list = body.vector(message, 2, 2, 65534) ?? { return Err(decodeError()); };
+            if ((list.end - list.at) % 2 != 0) {
+                return Err(decodeError());
+            }
+        } else if (kind == EXT_KEY_SHARE) {
+            var list = body.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
+            while (!list.finished()) {
+                let group = list.u16(message) ?? { return Err(decodeError()); };
+                // An empty key is read, and refused by its group with illegal_parameter.
+                let key = list.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
+                for (e in ch.keyShares.view()) {
+                    if (e.group == group) {
+                        return Err(illegal()); // §4.2.8: one share per group
+                    }
+                }
+                let entry = KeyShareEntry { group: group, key: copyOf(message, key)? };
+                if (ch.keyShares.push(entry).isErr()) {
+                    return Err(ParseError.OutOfMemory);
+                }
+            }
+            ch.hasKeyShare = true;
+        } else if (kind == EXT_SERVER_NAME) {
+            var list = body.vector(message, 2, 1, 65535) ?? { return Err(decodeError()); };
+            while (!list.finished()) {
+                let nameType = list.u8(message) ?? { return Err(decodeError()); };
+                let name = list.vector(message, 2, 1, 65535) ?? { return Err(decodeError()); };
+                if (nameType == 0) {
+                    if (ch.serverName.length > 0) {
+                        return Err(illegal()); // RFC 6066 §3: one name of a type
+                    }
+                    ch.serverName = copyOf(message, name)?;
+                }
+            }
+        } else if (kind == EXT_ALPN) {
+            var list = body.vector(message, 2, 2, 65535) ?? { return Err(decodeError()); };
+            while (!list.finished()) {
+                let name = list.vector(message, 1, 1, 255) ?? { return Err(decodeError()); };
+                if (ch.alpn.push(copyOf(message, name)?).isErr()) {
+                    return Err(ParseError.OutOfMemory);
+                }
+            }
+            ch.hasAlpn = true;
+        } else if (kind == EXT_PSK_KEY_EXCHANGE_MODES) {
+            let list = body.vector(message, 1, 1, 255) ?? { return Err(decodeError()); };
+            ch.pskModes = copyOf(message, list)?;
+            ch.hasPskModes = true;
+        } else if (kind == EXT_EARLY_DATA) {
+            ch.earlyData = true;
+        } else if (kind == EXT_COOKIE) {
+            let value = body.vector(message, 2, 1, 65535) ?? { return Err(decodeError()); };
+            ch.cookie = copyOf(message, value)?;
+            ch.hasCookie = true;
+        } else if (kind == EXT_RECORD_SIZE_LIMIT) {
+            let limit = body.u16(message) ?? { return Err(decodeError()); };
+            if (limit < 64) {
+                return Err(illegal()); // RFC 8449 §4
+            }
+            ch.recordSizeLimit = limit;
+        } else if (kind == EXT_PRE_SHARED_KEY) {
+            var identities = body.vector(message, 2, 7, 65535) ?? { return Err(decodeError()); };
+            while (!identities.finished()) {
+                let identity = identities.vector(message, 2, 1, 65535) ?? { return Err(decodeError()); };
+                let age = identities.u32(message) ?? { return Err(decodeError()); };
+                let entry = PskIdentity { identity: copyOf(message, identity)?, age: age };
+                if (ch.pskIdentities.push(entry).isErr()) {
+                    return Err(ParseError.OutOfMemory);
+                }
+            }
+            ch.bindersAt = body.at;
+            var binders = body.vector(message, 2, 33, 65535) ?? { return Err(decodeError()); };
+            while (!binders.finished()) {
+                let binder = binders.vector(message, 1, 32, 255) ?? { return Err(decodeError()); };
+                if (ch.binders.push(copyOf(message, binder)?).isErr()) {
+                    return Err(ParseError.OutOfMemory);
+                }
+            }
+            if (ch.binders.length != ch.pskIdentities.length) {
+                return Err(illegal());
+            }
+        } else {
+            // An extension this server does not read: skipped (§4.2).
+            body.at = body.end;
+        }
+        if (!body.finished()) {
+            return Err(decodeError());
+        }
+    }
+
+    if (!ch.offersVersion(TLS13)) {
+        return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
+    }
+    // From here the client speaks TLS 1.3, which fixes legacy_version and the compression methods (§4.1.2).
+    if (legacyVersion != 0x0303) {
+        return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
+    }
+    if (compression.end - compression.at != 1 || message[compression.at] != 0) {
+        return Err(illegal());
+    }
+    return Ok(ch);
+}

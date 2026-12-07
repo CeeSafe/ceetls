@@ -1,0 +1,241 @@
+// TLS 1.3's key schedule and record protection against RFC 8448 §3 ("Simple 1-RTT Handshake"): every secret,
+// key and Finished value the trace prints, and every protected record of both sides, sealed and opened.
+
+const S3: StringView = RFC8448_SIMPLE;
+
+/// The `name` message the server or client constructs in §3.
+fn s3Message(name: StringView) -> Vector<u8> {
+    if (name == "ClientHello") {
+        return trace1(S3, "client construct a ClientHello", "ClientHello");
+    }
+    if (name == "client Finished") {
+        return trace1(S3, "client construct a Finished", "Finished");
+    }
+    var action = Vector<u8>.withCapacity(64)!;
+    action.extend("server construct ".bytes())!;
+    action.extend(name.bytes())!;
+    action.extend(" handshake message".bytes())!;
+    let a = StringView.fromUtf8(action.view()) ?? "";
+    var n = name;
+    for (word in name.split(" ")) {
+        n = word;
+    }
+    return trace1(S3, a, n);
+}
+
+@test
+fn rfc8448KeySchedule() -> Result<void, TestFailure> {
+    // ECDHE: the server's private key and the client's public key.
+    let serverPrivate = trace1(S3, "server create an ephemeral x25519", "private key");
+    let clientPublic = trace1(S3, "client create an ephemeral x25519", "public key");
+    let key = X25519PrivateKey.fromBytes(serverPrivate.view()) ?? { return Check.fail("x25519 key"); };
+    let shared = key.sharedSecret(clientPublic.view()) ?? { return Check.fail("x25519 shared"); };
+    let ikm = trace1(S3, "server extract secret \"handshake\"", "IKM");
+    Check.equalBytes(shared[..], ikm.view())?;
+
+    var ks = KeySchedule.create(false, []);
+    let early = trace1(S3, "server extract secret \"early\"", "secret");
+    Check.equalBytes(ks.secret.view(), early.view())?;
+
+    var transcript = Transcript.create(false);
+    let ch = s3Message("ClientHello");
+    let sh = s3Message("a ServerHello");
+    transcript.update(ch.view());
+    transcript.update(sh.view());
+    let helloHash = transcript.current();
+
+    ks.advance(shared[..]);
+    let hs = trace1(S3, "server extract secret \"handshake\"", "secret");
+    Check.equalBytes(ks.secret.view(), hs.view())?;
+    let cHs = ks.derive("c hs traffic", helloHash.view());
+    let sHs = ks.derive("s hs traffic", helloHash.view());
+    let cHsExpected = trace1(S3, "server derive secret \"tls13 c hs traffic\"", "expanded");
+    let sHsExpected = trace1(S3, "server derive secret \"tls13 s hs traffic\"", "expanded");
+    Check.equalBytes(cHs.view(), cHsExpected.view())?;
+    Check.equalBytes(sHs.view(), sHsExpected.view())?;
+
+    // The handshake traffic keys.
+    var k = [0u8; 16];
+    var iv = [0u8; 12];
+    trafficKey(CipherSuite.Aes128GcmSha256, sHs.view(), mut k[..], mut iv[..]);
+    let wKey = trace1(S3, "server derive write traffic keys for handshake data", "key expanded");
+    let wIv = trace1(S3, "server derive write traffic keys for handshake data", "iv expanded");
+    Check.equalBytes(k[..], wKey.view())?;
+    Check.equalBytes(iv[..], wIv.view())?;
+
+    // The server's Finished covers everything up to CertificateVerify.
+    let ee = s3Message("an EncryptedExtensions");
+    let cert = s3Message("a Certificate");
+    let cv = s3Message("a CertificateVerify");
+    transcript.update(ee.view());
+    transcript.update(cert.view());
+    transcript.update(cv.view());
+    let serverFinished = finishedData(false, sHs.view(), transcript.current().view());
+    let sFinExpected = trace1(S3, "server calculate finished", "finished");
+    Check.equalBytes(serverFinished.view(), sFinExpected.view())?;
+    let fin = s3Message("a Finished");
+    Check.equalBytes(fin.view()[4..], serverFinished.view())?;
+    transcript.update(fin.view());
+    let serverFinishedHash = transcript.current();
+
+    ks.advance([]);
+    let master = trace1(S3, "server extract secret \"master\"", "secret");
+    Check.equalBytes(ks.secret.view(), master.view())?;
+    let cAp = ks.derive("c ap traffic", serverFinishedHash.view());
+    let sAp = ks.derive("s ap traffic", serverFinishedHash.view());
+    let exp = ks.derive("exp master", serverFinishedHash.view());
+    let cApExpected = trace1(S3, "server derive secret \"tls13 c ap traffic\"", "expanded");
+    let sApExpected = trace1(S3, "server derive secret \"tls13 s ap traffic\"", "expanded");
+    let expExpected = trace1(S3, "server derive secret \"tls13 exp master\"", "expanded");
+    Check.equalBytes(cAp.view(), cApExpected.view())?;
+    Check.equalBytes(sAp.view(), sApExpected.view())?;
+    Check.equalBytes(exp.view(), expExpected.view())?;
+
+    // The client's Finished covers everything up to the server's; the resumption master secret, everything.
+    let clientFinished = finishedData(false, cHs.view(), serverFinishedHash.view());
+    let cFinExpected = trace1(S3, "client calculate finished", "finished");
+    Check.equalBytes(clientFinished.view(), cFinExpected.view())?;
+    transcript.update(s3Message("client Finished").view());
+    let res = ks.derive("res master", transcript.current().view());
+    let resExpected = trace1(S3, "client derive secret \"tls13 res master\"", "expanded");
+    Check.equalBytes(res.view(), resExpected.view())?;
+
+    // The ticket's PSK: HKDF-Expand-Label(res master, "resumption", ticket nonce).
+    let nonce = trace1(S3, "server generate resumption secret", "hash");
+    let psk = expandLabel(false, res.view(), "resumption", nonce.view());
+    let pskExpected = trace1(S3, "server generate resumption secret", "expanded");
+    return Check.equalBytes(psk.view(), pskExpected.view());
+}
+
+/// Seals `payload` as a record of `contentType` and compares with the trace's record.
+fn sealsAs(
+    p: borrow mut RecordProtection,
+    contentType: u8,
+    payload: Slice<u8>,
+    record: Slice<u8>,
+) -> Result<void, TestFailure> {
+    var out = Vector<u8>.withCapacity(record.length)!;
+    p.seal(contentType, payload, 0, mut out)!;
+    return Check.equalBytes(out.view(), record);
+}
+
+/// Opens the trace's record and compares its content type and plaintext.
+fn opensAs(
+    p: borrow mut RecordProtection,
+    record: Slice<u8>,
+    contentType: u8,
+    payload: Slice<u8>,
+) -> Result<void, TestFailure> {
+    var body = Vector<u8>.withCapacity(record.length)!;
+    body.extend(record[5..])!;
+    let (kind, length) = p.open(record[..5], body.viewMut()) ?? { return Check.fail("the record did not open"); };
+    Check.equalU64(kind as u64, contentType as u64)?;
+    return Check.equalBytes(body.view()[..length], payload);
+}
+
+@test
+fn rfc8448Records() -> Result<void, TestFailure> {
+    let sHs = trace1(S3, "server derive secret \"tls13 s hs traffic\"", "expanded");
+    let cHs = trace1(S3, "server derive secret \"tls13 c hs traffic\"", "expanded");
+    let sAp = trace1(S3, "server derive secret \"tls13 s ap traffic\"", "expanded");
+    let cAp = trace1(S3, "server derive secret \"tls13 c ap traffic\"", "expanded");
+    let suite = CipherSuite.Aes128GcmSha256;
+
+    // The server's handshake flight: EncryptedExtensions to Finished, in one record.
+    var serverHs = RecordProtection.create(suite, sHs.view());
+    let flight = traceValue(S3, "server send handshake record", "payload", 1);
+    let flightRecord = traceValue(S3, "server send handshake record", "complete record", 1);
+    sealsAs(mut serverHs, 22, flight.view(), flightRecord.view())?;
+
+    // The client's Finished, opened with the client's handshake keys.
+    var clientHs = RecordProtection.create(suite, cHs.view());
+    let cFin = traceValue(S3, "client send handshake record", "payload", 1);
+    let cFinRecord = traceValue(S3, "client send handshake record", "complete record", 1);
+    opensAs(mut clientHs, cFinRecord.view(), 22, cFin.view())?;
+
+    // Application keys: the server's NewSessionTicket, then data both ways, then both alerts.
+    var serverAp = RecordProtection.create(suite, sAp.view());
+    var clientAp = RecordProtection.create(suite, cAp.view());
+    let ticket = traceValue(S3, "server send handshake record", "payload", 2);
+    let ticketRecord = traceValue(S3, "server send handshake record", "complete record", 2);
+    sealsAs(mut serverAp, 22, ticket.view(), ticketRecord.view())?;
+    let cData = trace1(S3, "client send application_data record", "payload");
+    let cDataRecord = trace1(S3, "client send application_data record", "complete record");
+    opensAs(mut clientAp, cDataRecord.view(), 23, cData.view())?;
+    let sData = trace1(S3, "server send application_data record", "payload");
+    let sDataRecord = trace1(S3, "server send application_data record", "complete record");
+    sealsAs(mut serverAp, 23, sData.view(), sDataRecord.view())?;
+    let cAlert = trace1(S3, "client send alert record", "payload");
+    let cAlertRecord = trace1(S3, "client send alert record", "complete record");
+    opensAs(mut clientAp, cAlertRecord.view(), 21, cAlert.view())?;
+    let sAlert = trace1(S3, "server send alert record", "payload");
+    let sAlertRecord = trace1(S3, "server send alert record", "complete record");
+    return sealsAs(mut serverAp, 21, sAlert.view(), sAlertRecord.view());
+}
+
+@test
+fn recordRefusals() -> Result<void, TestFailure> {
+    let cAp = trace1(S3, "server derive secret \"tls13 c ap traffic\"", "expanded");
+    let record = trace1(S3, "client send application_data record", "complete record");
+    let suite = CipherSuite.Aes128GcmSha256;
+
+    // A changed byte anywhere in the ciphertext or header is refused.
+    var changed = joined(record.view(), []);
+    changed[10] = changed[10] ^ 1;
+    var p1 = RecordProtection.create(suite, cAp.view());
+    var body1 = joined(changed.view()[5..], []);
+    Check.isTrue(p1.open(changed.view()[..5], body1.viewMut()).isNull(), "a changed ciphertext was opened")?;
+    var header = joined(record.view()[..5], []);
+    header[4] = header[4] ^ 1;
+    var p2 = RecordProtection.create(suite, cAp.view());
+    var body2 = joined(record.view()[5..], []);
+    Check.isTrue(p2.open(header.view(), body2.viewMut()).isNull(), "a changed header was opened")?;
+
+    // Out of order: the second record's sequence number is wrong for the first.
+    var p3 = RecordProtection.create(suite, cAp.view());
+    var mine = Vector<u8>.withCapacity(64)!;
+    p3.seal(23, "x".bytes(), 0, mut mine)!;
+    var p4 = RecordProtection.create(suite, cAp.view());
+    var first = Vector<u8>.withCapacity(64)!;
+    p4.seal(23, "a".bytes(), 0, mut first)!;
+    var second = Vector<u8>.withCapacity(64)!;
+    p4.seal(23, "b".bytes(), 0, mut second)!;
+    var p5 = RecordProtection.create(suite, cAp.view());
+    var body5 = joined(second.view()[5..], []);
+    Check.isTrue(p5.open(second.view()[..5], body5.viewMut()).isNull(), "a record out of order was opened")?;
+
+    // Padding: a record with 100 zero bytes after its type opens to the same plaintext; one of padding only
+    // (no content type) is refused.
+    var p6 = RecordProtection.create(suite, cAp.view());
+    var padded = Vector<u8>.withCapacity(256)!;
+    p6.seal(23, "hello".bytes(), 100, mut padded)!;
+    var p7 = RecordProtection.create(suite, cAp.view());
+    opensAs(mut p7, padded.view(), 23, "hello".bytes())?;
+    var p8 = RecordProtection.create(suite, cAp.view());
+    var allPadding = Vector<u8>.withCapacity(64)!;
+    p8.seal(0, [], 10, mut allPadding)!;
+    var p9 = RecordProtection.create(suite, cAp.view());
+    var body9 = joined(allPadding.view()[5..], []);
+    // A record of padding only opens with content type 0, which the caller refuses.
+    let (kind, _) = p9.open(allPadding.view()[..5], body9.viewMut()) ?? {
+        return Check.fail("a record of padding only did not open");
+    };
+    return Check.equalU64(kind as u64, 0);
+}
+
+@test
+fn otherSuitesRoundTrip() -> Result<void, TestFailure> {
+    // AES-256-GCM-SHA384 and ChaCha20-Poly1305: a record each way under the same secret.
+    let secret = pattern(48);
+    for (which in 0..2) {
+        let suite = if (which == 0) CipherSuite.Aes256GcmSha384 else CipherSuite.ChaCha20Poly1305Sha256;
+        let length: usize = if (which == 0) 48 else 32;
+        var a = RecordProtection.create(suite, secret.view()[..length]);
+        var b = RecordProtection.create(suite, secret.view()[..length]);
+        var record = Vector<u8>.withCapacity(64)!;
+        a.seal(23, "both ways".bytes(), 3, mut record)!;
+        opensAs(mut b, record.view(), 23, "both ways".bytes())?;
+    }
+    Check.isTrue(suiteOf(0x1302).isSome(), "0x1302 is a suite")?;
+    return Check.isTrue(suiteOf(0x1304).isNull(), "0x1304 (CCM) is not one of ours");
+}

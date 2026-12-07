@@ -1,0 +1,169 @@
+// Reading and writing TLS's wire structures (RFC 8446 §3): big-endian integers, and vectors with a 1-, 2- or
+// 3-byte length before them. A read past what is there gives null: the caller sends `decode_error`.
+
+/// A TLS 1.3 alert's description (RFC 8446 §6).
+public enum AlertDescription {
+    CloseNotify,
+    UnexpectedMessage,
+    BadRecordMac,
+    RecordOverflow,
+    HandshakeFailure,
+    BadCertificate,
+    IllegalParameter,
+    DecodeError,
+    DecryptError,
+    ProtocolVersion,
+    InsufficientSecurity,
+    InternalError,
+    MissingExtension,
+    UnsupportedExtension,
+    UnrecognizedName,
+    NoApplicationProtocol,
+}
+
+/// The alert's code on the wire.
+fn alertCode(a: AlertDescription) -> u8 => match (a) {
+    AlertDescription.CloseNotify => 0,
+    AlertDescription.UnexpectedMessage => 10,
+    AlertDescription.BadRecordMac => 20,
+    AlertDescription.RecordOverflow => 22,
+    AlertDescription.HandshakeFailure => 40,
+    AlertDescription.BadCertificate => 42,
+    AlertDescription.IllegalParameter => 47,
+    AlertDescription.DecodeError => 50,
+    AlertDescription.DecryptError => 51,
+    AlertDescription.ProtocolVersion => 70,
+    AlertDescription.InsufficientSecurity => 71,
+    AlertDescription.InternalError => 80,
+    AlertDescription.MissingExtension => 109,
+    AlertDescription.UnsupportedExtension => 110,
+    AlertDescription.UnrecognizedName => 112,
+    AlertDescription.NoApplicationProtocol => 120,
+};
+
+/// A position in a byte string being read, and the end it must not pass. The bytes are passed to every call.
+struct Cursor {
+    at: usize;
+    end: usize;
+
+    fn over(data: Slice<u8>) -> Cursor => Cursor { at: 0, end: data.length };
+
+    fn remaining(borrow this) -> usize => this.end - this.at;
+
+    fn finished(borrow this) -> bool => this.at == this.end;
+
+    fn u8(borrow mut this, data: Slice<u8>) -> u8? {
+        if (this.remaining() < 1) {
+            return null;
+        }
+        this.at += 1;
+        return data[this.at - 1];
+    }
+
+    fn u16(borrow mut this, data: Slice<u8>) -> u16? {
+        if (this.remaining() < 2) {
+            return null;
+        }
+        this.at += 2;
+        return data.readBE<u16>(this.at - 2);
+    }
+
+    fn u24(borrow mut this, data: Slice<u8>) -> u32? {
+        if (this.remaining() < 3) {
+            return null;
+        }
+        let v = ((data[this.at] as u32) << 16) | ((data[this.at + 1] as u32) << 8) | (data[this.at + 2] as u32);
+        this.at += 3;
+        return v;
+    }
+
+    fn u32(borrow mut this, data: Slice<u8>) -> u32? {
+        if (this.remaining() < 4) {
+            return null;
+        }
+        this.at += 4;
+        return data.readBE<u32>(this.at - 4);
+    }
+
+    /// `count` bytes, as a cursor over them; this one moves past them.
+    fn take(borrow mut this, count: usize) -> Cursor? {
+        if (this.remaining() < count) {
+            return null;
+        }
+        let inner = Cursor { at: this.at, end: this.at + count };
+        this.at += count;
+        return inner;
+    }
+
+    /// A vector whose length is in the `lengthBytes` (1, 2 or 3) bytes before it, at least `min` and at most `max`
+    /// bytes long: a cursor over its contents.
+    fn vector(borrow mut this, data: Slice<u8>, lengthBytes: usize, min: usize, max: usize) -> Cursor? {
+        let length = if (lengthBytes == 1) {
+            (this.u8(data) ?? { return null; }) as usize
+        } else if (lengthBytes == 2) {
+            (this.u16(data) ?? { return null; }) as usize
+        } else {
+            (this.u24(data) ?? { return null; }) as usize
+        };
+        if (length < min || length > max) {
+            return null;
+        }
+        return this.take(length);
+    }
+}
+
+/// Appends integers and length-prefixed vectors to a buffer. A vector's length is written when it is closed.
+struct Writer {
+    bytes: Vector<u8>;
+
+    fn create() -> Writer => Writer { bytes: Vector<u8>.create() };
+
+    fn u8(borrow mut this, v: u8) -> Result<void, AllocError> => this.bytes.push(v);
+
+    fn u16(borrow mut this, v: u16) -> Result<void, AllocError> {
+        this.bytes.push(truncate<u8>(v >> 8))?;
+        return this.bytes.push(truncate<u8>(v));
+    }
+
+    fn u24(borrow mut this, v: usize) -> Result<void, AllocError> {
+        this.bytes.push(truncate<u8>(v >> 16))?;
+        this.bytes.push(truncate<u8>(v >> 8))?;
+        return this.bytes.push(truncate<u8>(v));
+    }
+
+    fn u32(borrow mut this, v: u32) -> Result<void, AllocError> {
+        this.u16(truncate<u16>(v >> 16))?;
+        return this.u16(truncate<u16>(v));
+    }
+
+    fn put(borrow mut this, data: Slice<u8>) -> Result<void, AllocError> => this.bytes.extend(data);
+
+    /// Opens a vector with a length of `lengthBytes` bytes: its position, to pass to `close`.
+    fn open(borrow mut this, lengthBytes: usize) -> Result<usize, AllocError> {
+        let at = this.bytes.length;
+        for (i in 0..lengthBytes) {
+            this.bytes.push(0)?;
+        }
+        return Ok(at);
+    }
+
+    /// Writes the length of the vector opened at `at` with `lengthBytes` bytes of length.
+    fn close(borrow mut this, at: usize, lengthBytes: usize) {
+        let length = this.bytes.length - at - lengthBytes;
+        let view = this.bytes.viewMut();
+        for (i in 0..lengthBytes) {
+            view[at + i] = truncate<u8>(length >> (8 * (lengthBytes - 1 - i)));
+        }
+    }
+}
+
+/// Removes the first `count` bytes of `v`, moving the rest to the front.
+fn removePrefix(v: borrow mut Vector<u8>, count: usize) {
+    let length = v.length;
+    if (count >= length) {
+        v.clear();
+        return;
+    }
+    v.viewMut().copyWithin(count, 0, length - count);
+    v.truncate(length - count);
+}

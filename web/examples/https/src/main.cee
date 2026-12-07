@@ -1,0 +1,150 @@
+// httpserver over HTTPS with ceetls: no OpenSSL. HTTP/2 or HTTP/1.1, as ALPN chooses.
+//
+//   ceesafec build && out/https cert.pem key.pem [port]       then:  curl -k https://127.0.0.1:8443/
+import web_core;
+import web_transport;
+import web_http;
+import httpserver;
+import ceetls;
+import ceetls_web;
+
+struct Site {}
+
+struct Home {}
+
+impl Handler<Site> for Home {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<Site>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> => await Reply.text(exchange, Status.ok(), "hello over ceetls\n");
+}
+
+/// A body of `n` bytes, to see records and flow control at work.
+struct Bytes {}
+
+impl Handler<Site> for Bytes {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<Site>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let n = ctx.paramInt("n") ?? { return await Reply.problem(exchange, Status.badRequest(), "No n", ""); };
+        if (n < 0 || n > 16777216) {
+            return await Reply.problem(exchange, Status.badRequest(), "n is 0 to 16 MiB", "");
+        }
+        var body = Vector<u8>.create();
+        for (i in 0..truncate<usize>(n)) {
+            if (body.push(truncate<u8>(97 + i % 26)).isErr()) {
+                return await Reply.problem(exchange, Status.internalServerError(), "Out of memory", "");
+            }
+        }
+        return await Reply.bytes(exchange, Status.ok(), "application/octet-stream", body.view());
+    }
+}
+
+fn boxed<H: Handler<Site> + Send + Share>(handler: H) -> Result<Box<dyn Handler<Site> + Send + Share>, RouteError> {
+    match (Box.create(handler)) {
+        Ok(b) => {
+            let d: Box<dyn Handler<Site> + Send + Share> = b;
+            return Ok(d);
+        }
+        Err(_) => { return Err(RouteError.OutOfMemory); }
+    }
+}
+
+fn application() -> Result<App<Site>, RouteError> {
+    var app = App<Site>.create(Site {}, Limits.defaults())?;
+    app.get("/", boxed(Home {})?)?;
+    app.get("/bytes/{n:int}", boxed(Bytes {})?)?;
+    return Ok(app);
+}
+
+/// The whole file at `path`.
+fn fileBytes(path: StringView) -> Vector<u8> {
+    var file = File.open(path).ok() ?? {
+        Console.writeLine("https: cannot open a file");
+        Process.exit(1);
+    };
+    var bytes = Vector<u8>.create();
+    var piece = [0u8; 4096];
+    loop {
+        let n = match (file.read(mut piece[..])) {
+            Ok(n) => n,
+            Err(_) => {
+                Console.writeLine("https: cannot read a file");
+                Process.exit(1);
+            }
+        };
+        if (n == 0) {
+            return bytes;
+        }
+        bytes.extend(piece[..n])!;
+    }
+}
+
+async fn serve(app: App<Site>, listener: borrow Listener, config: CeeTlsConfig) -> Result<ServerReport, NetError> {
+    let drain = Drain.create()?;
+    let limits = ConnectionLimits.defaults();
+    let tls = match (CeeTlsAcceptor.create(config)) {
+        Ok(a) => a,
+        Err(_) => { return Err(NetError.OutOfMemory); }
+    };
+    let acceptor: Box<dyn Acceptor + Send + Share> = match (Box.create(tls)) {
+        Ok(b) => b,
+        Err(_) => { return Err(NetError.OutOfMemory); },
+    };
+    return await app.run(listener, acceptor, limits, drain);
+}
+
+fn main() {
+    let certPath = Process.argument(1) ?? {
+        Console.writeLine("usage: https cert.pem key.pem [port]");
+        Process.exit(2);
+    };
+    let keyPath = Process.argument(2) ?? {
+        Console.writeLine("usage: https cert.pem key.pem [port]");
+        Process.exit(2);
+    };
+    let port: u16 = match (Process.argument(3)) {
+        Some(p) => p.parseInt<u16>() ?? 8443,
+        null => 8443,
+    };
+    var config = match (CeeTlsConfig.server(fileBytes(certPath).view(), fileBytes(keyPath).view())) {
+        Ok(c) => c,
+        Err(_) => {
+            Console.writeLine("https: the certificate or key was refused");
+            Process.exit(1);
+        }
+    };
+    if (config.setAlpn([Alpn.Http2, Alpn.Http11][..]).isErr()) {
+        Console.writeLine("https: ALPN");
+        Process.exit(1);
+    }
+    let app = match (application()) {
+        Ok(a) => a,
+        Err(_) => {
+            Console.writeLine("https: could not build the routes");
+            Process.exit(1);
+        },
+    };
+    let options = ListenOptions { backlog: 0, reuseAddress: true, reusePort: false, v6Only: false };
+    let listener = match (Listener.bindWith(SocketAddresses.v4Loopback(port), options)) {
+        Ok(l) => l,
+        Err(e) => {
+            Console.writeLine(NetErrors.describe(e));
+            Process.exit(1);
+        },
+    };
+    Console.writeLine("https: listening on https://127.0.0.1");
+    Console.flush();
+    match (Async.run(serve(app, listener, config))) {
+        Ok(_) => {}
+        Err(e) => {
+            Console.writeLine(NetErrors.describe(e));
+            Process.exit(1);
+        }
+    }
+}

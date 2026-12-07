@@ -1,8 +1,7 @@
-# ceetls CI (ADR 0001 §3 and §4): the tests compiled on Linux x86-64 and macOS arm64, interpreted (on main and by
-# hand), and under the
-# allocation sweep; the assembly scan with GCC and clang on x86-64, failing if a branch-free function branches; the
-# differential test against OpenSSL; and the timing test, which reports but does not fail the run (a shared
-# runner's noise is not this package's leak).
+# ceetls CI (ADR 0001 §3 and §4): the tests compiled on Linux x86-64 and macOS arm64, and under the allocation
+# sweep; interpreted, on main and by hand; the assembly scan with GCC and clang on x86-64, failing if a branch-free
+# function branches; the differential test against OpenSSL; and the timing test, which reports but does not fail
+# the run (a shared runner's noise is not this package's leak). Stage 2 adds the interop run of ADR 0002 §3.
 name: ci
 
 on:
@@ -45,13 +44,49 @@ jobs:
           ceesafec check --deny-warnings
           ceesafec fmt --check
           ceesafec fmt --check tests
-          for p in tools/differential tools/timing; do
+          # The TLS timing targets, checked with the package's sources as one package.
+          ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
+          ceesafec fmt --check tools/timing_tls.cee
+          for p in tools/differential tools/timing web web/examples/https; do
             (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
           done
       - name: Tests, compiled
         run: ceesafec test --deny-warnings
       - name: Allocation sweep
         run: ceesafec test --sweep alloc
+
+  # ADR 0002 §3.3: a million mutated client flights fed to the server, from a new seed each run (the run number), so
+  # that the runs together cover more. A failure prints its seed and input; CEETLS_FUZZ_SEED repeats it.
+  fuzz:
+    name: fuzz (a million inputs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: Fuzz
+        run: >-
+          CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
+          ceesafec test --filter fuzzServerInput --timeout 3000 --show-output
+
+  # ADR 0002 §3: real clients against httpserver over ceetls_web (tools/interop.sh): curl over HTTP/2 and HTTP/1.1,
+  # OpenSSL's s_client on every suite and group, a HelloRetryRequest and resumption, and h2load.
+  interop:
+    name: interop (OpenSSL, curl, h2load)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec and the clients
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+          sudo apt-get update && sudo apt-get install -y nghttp2-client netcat-openbsd
+      - name: Interop
+        run: OPENSSL=openssl CURL=curl tools/interop.sh
 
   # Slow (half an hour or more), so not on every push to a pull request, where each push would cancel it: on main,
   # and by hand (Actions, "Run workflow") before a merge.
@@ -136,6 +171,10 @@ jobs:
       - name: Build
         working-directory: tools/timing
         run: ceesafec build
+      - name: Build the TLS targets
+        run: >-
+          ceesafec build -o tools/timing/out/timing_tls
+          src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
       - name: Measure
         run: |
           set -o pipefail

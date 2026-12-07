@@ -1,0 +1,454 @@
+// The server against RFC 8448's traces, byte for byte (ADR 0002 §3.1). The server is given the trace's
+// randomness (its ServerHello random, ephemeral private key and ticket age_add) and, through the replay seams,
+// the trace's RSA-PSS signature and ticket, which no server could reproduce. Every byte it sends must then be the
+// trace's, except that its NewSessionTicket carries no early_data extension (stage 2 refuses 0-RTT).
+
+/// The DER of the first certificate in a Certificate message.
+fn leafOf(certificateMessage: Slice<u8>) -> Vector<u8> {
+    // type(1), length(3), context length(1) = 0, list length(3), entry length(3) at 8, then the DER at 11.
+    let length = ((certificateMessage[8] as usize) << 16) | ((certificateMessage[9] as usize) << 8) |
+        (certificateMessage[10] as usize);
+    return joined(certificateMessage[11..11 + length], []);
+}
+
+/// A server configured to replay `trace`: its certificate, signature, groups, randomness and ticket.
+fn replayingConfig(trace: StringView, helloIndex: usize, ticket: bool) -> ServerConfig {
+    let cert = trace1(trace, "server construct a Certificate", "Certificate");
+    let cv = trace1(trace, "server construct a CertificateVerify", "CertificateVerify");
+    var chain = Vector<Vector<u8>>.create();
+    chain.push(leafOf(cert.view()))!;
+    let certified = CertifiedKey {
+        chain: chain,
+        key: null,
+        replayScheme: cv.view().readBE<u16>(4),
+        replaySignature: joined(cv.view()[8..], []),
+    };
+    var config = ServerConfig.of(certified)!;
+    // §3's server lists these groups in EncryptedExtensions: x25519, secp256r1, secp384r1, secp521r1, ffdhe2048
+    // to ffdhe8192.
+    config.advertisedGroups.clear();
+    for (g in [0x001du16, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104]) {
+        config.advertisedGroups.push(g)!;
+    }
+    // The randomness, in the order the server draws it: ServerHello's random, the ephemeral key, the age_add.
+    let sh = traceValue(trace, "server construct a ServerHello", "ServerHello", helloIndex);
+    config.replayEntropy.extend(sh.view()[6..38])!;
+    let key = trace1(trace, "server create an ephemeral", "private key");
+    config.replayEntropy.extend(key.view())!;
+    if (!ticket) {
+        // §5 and §7 send none.
+        config.ticketCount = 0;
+        return config;
+    }
+    let nst = trace1(trace, "server construct a NewSessionTicket", "NewSessionTicket");
+    config.replayEntropy.extend(nst.view()[8..12])!;
+    config.ticketLifetime = nst.view().readBE<u32>(4);
+    // The ticket: after lifetime(4), age_add(4) and the nonce (its length byte, then its bytes).
+    let nonceLength = nst[12] as usize;
+    let ticketAt = 13 + nonceLength;
+    let ticketLength = nst.view().readBE<u16>(ticketAt) as usize;
+    config.replayTicket.extend(nst.view()[ticketAt + 2..ticketAt + 2 + ticketLength])!;
+    return config;
+}
+
+fn replayingServer(trace: StringView) -> Arc<ServerConfig> => Arc.create(replayingConfig(trace, 0, true))!;
+
+/// §5's server: secp256r1 only, so x25519's share brings a HelloRetryRequest, with the trace's cookie.
+fn retryServer() -> Arc<ServerConfig> {
+    let T = RFC8448_RETRY;
+    var config = replayingConfig(T, 1, false);
+    // §5's server takes only secp256r1, so x25519's share brings a HelloRetryRequest; it lists three groups.
+    config.groups.clear();
+    config.groups.push(GROUP_SECP256R1)!;
+    config.advertisedGroups.clear();
+    for (g in [0x0017u16, 0x0018, 0x001d]) {
+        config.advertisedGroups.push(g)!;
+    }
+    // The cookie of its HelloRetryRequest: after the key_share extension (offset 44, 6 bytes) come the cookie
+    // extension's type and length, then the cookie's own length at 54.
+    let hrr = traceValue(T, "server construct a ServerHello", "ServerHello", 0);
+    let cookieLength = hrr.view().readBE<u16>(54) as usize;
+    config.replayCookie.extend(hrr.view()[56..56 + cookieLength])!;
+    return Arc.create(config)!;
+}
+
+/// §4's server: given §3's certificate, §4's randomness, and what §3's ticket stands for.
+fn resumptionServer() -> Arc<ServerConfig> {
+    let S = RFC8448_SIMPLE;
+    let T = RFC8448_RESUMED;
+    var config = replayingConfig(S, 0, false);
+    config.replayEntropy.clear();
+    let sh = trace1(T, "server construct a ServerHello", "ServerHello");
+    config.replayEntropy.extend(sh.view()[6..38])!;
+    config.replayEntropy.extend(trace1(T, "server create an ephemeral", "private key").view())!;
+    config.clockMillis = 1800000000000;
+
+    // What §3's ticket stands for: the PSK from §3's resumption secret and the ticket's nonce.
+    let nst = trace1(S, "server construct a NewSessionTicket", "NewSessionTicket");
+    let nonceLength = nst[12] as usize;
+    let ticketAt = 13 + nonceLength;
+    let ticketLength = nst.view().readBE<u16>(ticketAt) as usize;
+    config.replayTicket.extend(nst.view()[ticketAt + 2..ticketAt + 2 + ticketLength])!;
+    let resumptionSecret = trace1(S, "client derive secret \"tls13 res master\"", "expanded");
+    var name = Vector<u8>.create();
+    name.extend("server".bytes())!;
+    config.replayTicketState = TicketState {
+        suite: CipherSuite.Aes128GcmSha256,
+        psk: expandLabel(false, resumptionSecret.view(), "resumption", nst.view()[13..13 + nonceLength]),
+        ageAdd: nst.view().readBE<u32>(8),
+        issuedMillis: 1800000000000,
+        lifetime: nst.view().readBE<u32>(4),
+        alpn: Vector<u8>.create(),
+        serverName: name,
+    };
+    return Arc.create(config)!;
+}
+
+/// Feeds one of the client's records from the trace; the server must take it.
+fn fed(server: borrow mut ServerConnection, record: Slice<u8>) -> Result<void, TestFailure> {
+    return match (server.feed(record)) {
+        Ok(_) => Ok(),
+        Err(_) => Check.fail("the server refused one of the trace's records"),
+    };
+}
+
+/// All the server's pending output.
+fn drained(s: borrow mut ServerConnection) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(s.pendingOutput())!;
+    for (i in 0..s.pendingOutput()) {
+        out.push(0)!;
+    }
+    let n = s.takeOutput(out.viewMut());
+    out.truncate(n);
+    return out;
+}
+
+/// The trace's NewSessionTicket without its early_data extension, as stage 2's server sends it.
+fn ticketWithoutEarlyData(nst: Slice<u8>) -> Vector<u8> {
+    // The extensions are the last 10 bytes: length 8, then early_data (0x002a) with a 4-byte max_early_data_size.
+    var out = joined(nst[..nst.length - 10], [0u8, 0][..]);
+    let body = out.length - 4;
+    out[1] = truncate<u8>(body >> 16);
+    out[2] = truncate<u8>(body >> 8);
+    out[3] = truncate<u8>(body);
+    return out;
+}
+
+@test
+fn serverReplaysSimpleHandshake() -> Result<void, TestFailure> {
+    let T = RFC8448_SIMPLE;
+    var server = ServerConnection.create(replayingServer(T));
+
+    // The client's ClientHello: the server answers with its ServerHello record and its encrypted flight.
+    let ch = traceValue(T, "client send handshake record", "complete record", 0);
+    match (server.feed(ch.view())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the server refused RFC 8448's ClientHello"); }
+    }
+    let sentHello = drained(mut server);
+    let shRecord = traceValue(T, "server send handshake record", "complete record", 0);
+    let flightRecord = traceValue(T, "server send handshake record", "complete record", 1);
+    let expected = joined(shRecord.view(), flightRecord.view());
+    Check.equalBytes(sentHello.view(), expected.view())?;
+
+    // The client's Finished: the handshake is done, and the server sends its ticket.
+    let fin = traceValue(T, "client send handshake record", "complete record", 1);
+    match (server.feed(fin.view())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the server refused the client's Finished"); }
+    }
+    Check.isTrue(server.isHandshakeDone(), "the handshake is done")?;
+    let event = server.next() ?? { return Check.fail("no event"); };
+    Check.isTrue(match (event) { TlsEvent.HandshakeDone => true, _ => false }, "HandshakeDone")?;
+    let sentTicket = drained(mut server);
+    let sAp = trace1(T, "server derive secret \"tls13 s ap traffic\"", "expanded");
+    var ap = RecordProtection.create(CipherSuite.Aes128GcmSha256, sAp.view());
+    let nst = trace1(T, "server construct a NewSessionTicket", "NewSessionTicket");
+    var ticketRecord = Vector<u8>.create();
+    ap.seal(22, ticketWithoutEarlyData(nst.view()).view(), 0, mut ticketRecord)!;
+    Check.equalBytes(sentTicket.view(), ticketRecord.view())?;
+
+    // Data both ways: the client's opens; the server's seals to the trace's record (its sequence number is 1,
+    // after the ticket, as in the trace).
+    let cData = trace1(T, "client send application_data record", "complete record");
+    match (server.feed(cData.view())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the server refused the client's data"); }
+    }
+    var buffer = [0u8; 100];
+    let n = server.read(mut buffer[..]);
+    let cPayload = trace1(T, "client send application_data record", "payload");
+    Check.equalBytes(buffer[..n], cPayload.view())?;
+    let sPayload = trace1(T, "server send application_data record", "payload");
+    match (server.write(sPayload.view())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the server could not write"); }
+    }
+    let sentData = drained(mut server);
+    let sDataRecord = trace1(T, "server send application_data record", "complete record");
+    Check.equalBytes(sentData.view(), sDataRecord.view())?;
+
+    // The client's close_notify, then the server's.
+    let cAlert = trace1(T, "client send alert record", "complete record");
+    match (server.feed(cAlert.view())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the server refused the client's close_notify"); }
+    }
+    let closed = server.next() ?? { return Check.fail("no PeerClosed"); };
+    Check.isTrue(match (closed) { TlsEvent.PeerClosed => true, _ => false }, "PeerClosed")?;
+    server.close();
+    let sentAlert = drained(mut server);
+    let sAlertRecord = trace1(T, "server send alert record", "complete record");
+    return Check.equalBytes(sentAlert.view(), sAlertRecord.view());
+}
+
+@test
+fn serverReplaysHelloRetry() -> Result<void, TestFailure> {
+    let T = RFC8448_RETRY;
+    var server = ServerConnection.create(retryServer());
+
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 0).view())?;
+    let sentRetry = drained(mut server);
+    let hrrRecord = traceValue(T, "server send handshake record", "complete record", 0);
+    Check.equalBytes(sentRetry.view(), hrrRecord.view())?;
+
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 1).view())?;
+    let sentHello = drained(mut server);
+    let shRecord = traceValue(T, "server send handshake record", "complete record", 1);
+    let flightRecord = traceValue(T, "server send handshake record", "complete record", 2);
+    let expected = joined(shRecord.view(), flightRecord.view());
+    Check.equalBytes(sentHello.view(), expected.view())?;
+
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 2).view())?;
+    Check.isTrue(server.isHandshakeDone(), "the handshake is done")?;
+    Check.equalU64(server.pendingOutput() as u64, 0)?;
+
+    fed(mut server, trace1(T, "client send alert record", "complete record").view())?;
+    server.close();
+    let sentAlert = drained(mut server);
+    let sAlertRecord = trace1(T, "server send alert record", "complete record");
+    return Check.equalBytes(sentAlert.view(), sAlertRecord.view());
+}
+
+@test
+fn serverReplaysCompatibilityMode() -> Result<void, TestFailure> {
+    // §7: the client sends a legacy session id, which the server echoes, and each side sends a ChangeCipherSpec
+    // after its first handshake message.
+    let T = RFC8448_COMPATIBILITY;
+    var server = ServerConnection.create(Arc.create(replayingConfig(T, 0, false))!);
+    fed(mut server, trace1(T, "client send handshake record", "complete record").view())?;
+    let sent = drained(mut server);
+    let shRecord = traceValue(T, "server send handshake record", "complete record", 0);
+    let ccs = trace1(T, "server send change_cipher_spec record", "complete record");
+    let flightRecord = traceValue(T, "server send handshake record", "complete record", 1);
+    let expected = joined(joined(shRecord.view(), ccs.view()).view(), flightRecord.view());
+    Check.equalBytes(sent.view(), expected.view())?;
+
+    fed(mut server, trace1(T, "client send change_cipher_spec record", "complete record").view())?;
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 1).view())?;
+    Check.isTrue(server.isHandshakeDone(), "the handshake is done")?;
+    fed(mut server, trace1(T, "client send alert record", "complete record").view())?;
+    server.close();
+    let sentAlert = drained(mut server);
+    return Check.equalBytes(sentAlert.view(), trace1(T, "server send alert record", "complete record").view());
+}
+
+@test
+fn serverTakesBytesOneAtATime() -> Result<void, TestFailure> {
+    // The records split anywhere: §3's ClientHello fed byte by byte gives the same flight.
+    let T = RFC8448_SIMPLE;
+    var server = ServerConnection.create(replayingServer(T));
+    let ch = traceValue(T, "client send handshake record", "complete record", 0);
+    for (b in ch.view()) {
+        fed(mut server, [b][..])?;
+    }
+    let sent = drained(mut server);
+    let shRecord = traceValue(T, "server send handshake record", "complete record", 0);
+    let flightRecord = traceValue(T, "server send handshake record", "complete record", 1);
+    return Check.equalBytes(sent.view(), joined(shRecord.view(), flightRecord.view()).view());
+}
+
+/// Whether the server failed with alert `a`.
+fn failedWith(server: borrow ServerConnection, a: AlertDescription) -> bool => match (server.error()) {
+    Some(TlsError.Alert(got)) => alertCode(got) == alertCode(a),
+    _ => false,
+};
+
+@test
+fn serverRefusals() -> Result<void, TestFailure> {
+    let T = RFC8448_SIMPLE;
+
+    // A ChangeCipherSpec before the ClientHello: unexpected_message, sent in the clear, and then closed.
+    var early = ServerConnection.create(replayingServer(T));
+    Check.isTrue(early.feed([20u8, 3, 3, 0, 1, 1][..]).isErr(), "an early ChangeCipherSpec is refused")?;
+    Check.isTrue(failedWith(early, AlertDescription.UnexpectedMessage), "unexpected_message")?;
+    let alert = drained(mut early);
+    Check.equalBytes(alert.view(), [21u8, 3, 3, 0, 2, 2, 10][..])?;
+    Check.isTrue(early.feed([22u8][..]).isErr(), "closed after an error")?;
+
+    // A record longer than 2^14 in the clear: record_overflow.
+    var long = ServerConnection.create(replayingServer(T));
+    Check.isTrue(long.feed([22u8, 3, 3, 0x40, 1][..]).isErr(), "an overlong record is refused")?;
+    Check.isTrue(failedWith(long, AlertDescription.RecordOverflow), "record_overflow")?;
+
+    // The client's Finished with one bit changed: bad_record_mac, sent under the handshake keys.
+    var tampered = ServerConnection.create(replayingServer(T));
+    fed(mut tampered, traceValue(T, "client send handshake record", "complete record", 0).view())?;
+    let _ = drained(mut tampered);
+    var fin = traceValue(T, "client send handshake record", "complete record", 1);
+    fin[10] ^= 1;
+    Check.isTrue(tampered.feed(fin.view()).isErr(), "a changed Finished is refused")?;
+    Check.isTrue(failedWith(tampered, AlertDescription.BadRecordMac), "bad_record_mac")?;
+    let sealed = drained(mut tampered);
+    Check.equalU64(sealed.length as u64, 5 + 2 + 1 + 16)?;
+    Check.isFalse(tampered.isHandshakeDone(), "no handshake")?;
+
+    // Application data before the handshake is done.
+    var data = ServerConnection.create(replayingServer(T));
+    Check.isTrue(data.feed([23u8, 3, 3, 0, 1, 0][..]).isErr(), "early application data is refused")?;
+    Check.isTrue(failedWith(data, AlertDescription.UnexpectedMessage), "unexpected_message for data")?;
+
+    // A ClientHello offering only a suite the server lacks: handshake_failure.
+    var suites = ServerConnection.create(replayingServer(T));
+    var ch = traceValue(T, "client send handshake record", "complete record", 0);
+    // The suites follow the record header (5), the message header (4), version (2), random (32) and the empty
+    // session id (1): their length is at 44, then TLS_AES_128_GCM_SHA256, ChaCha20 and AES-256 at 46.
+    for (i in 0..6) {
+        ch[46 + i] = 0x99;
+    }
+    Check.isTrue(suites.feed(ch.view()).isErr(), "no common suite")?;
+    Check.isTrue(failedWith(suites, AlertDescription.HandshakeFailure), "handshake_failure")?;
+    return Ok();
+}
+
+/// §3's server after the client's ClientHello, and the client's handshake keys.
+fn afterHello() -> Result<(ServerConnection, RecordProtection), TestFailure> {
+    let T = RFC8448_SIMPLE;
+    var server = ServerConnection.create(replayingServer(T));
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 0).view())?;
+    let _ = drained(mut server);
+    let cHs = trace1(T, "server derive secret \"tls13 c hs traffic\"", "expanded");
+    return Ok((server, RecordProtection.create(CipherSuite.Aes128GcmSha256, cHs.view())));
+}
+
+/// §3's server connected, and the client's application keys.
+fn connectedServer() -> Result<(ServerConnection, RecordProtection), TestFailure> {
+    let T = RFC8448_SIMPLE;
+    let (var s, _) = afterHello()?;
+    fed(mut s, traceValue(T, "client send handshake record", "complete record", 1).view())?;
+    let _ = drained(mut s);
+    let cAp = trace1(T, "server derive secret \"tls13 c ap traffic\"", "expanded");
+    return Ok((s, RecordProtection.create(CipherSuite.Aes128GcmSha256, cAp.view())));
+}
+
+/// A record of `contentType` with `data` and `padding` zeros, sealed with `keys`.
+fn sealedWith(keys: borrow mut RecordProtection, contentType: u8, data: Slice<u8>, padding: usize) -> Vector<u8> {
+    var record = Vector<u8>.create();
+    keys.seal(contentType, data, padding, mut record)!;
+    return record;
+}
+
+/// Whether feeding `record` to `server` fails with alert `a`.
+fn alertedWith(server: borrow mut ServerConnection, record: Slice<u8>, a: AlertDescription) -> bool =>
+    server.feed(record).isErr() && failedWith(server, a);
+
+@test
+fn serverRefusesWhatTlsfuzzerSends() -> Result<void, TestFailure> {
+    // Cases tlsfuzzer's TLS 1.3 scripts found: each alert is the one RFC 8446 names.
+    // A second ChangeCipherSpec (test-tls13-multiple-ccs-messages).
+    let (var twice, _) = afterHello()?;
+    fed(mut twice, [20u8, 3, 3, 0, 1, 1][..])?;
+    Check.isTrue(alertedWith(mut twice, [20u8, 3, 3, 0, 1, 1][..], AlertDescription.UnexpectedMessage), "two CCS")?;
+
+    // A Finished one byte short: decode_error, not decrypt_error (test-tls13-finished).
+    let (var short, var keys1) = afterHello()?;
+    var finished = joined([20u8, 0, 0, 31][..], [0u8; 31][..]);
+    let r1 = sealedWith(mut keys1, 22, finished.view(), 0);
+    Check.isTrue(alertedWith(mut short, r1.view(), AlertDescription.DecodeError), "a short Finished")?;
+    finished.clear();
+
+    // A record of padding only: unexpected_message (test-tls13-zero-content-type).
+    let (var padded, var keys2) = afterHello()?;
+    let r2 = sealedWith(mut keys2, 0, [], 10);
+    Check.isTrue(alertedWith(mut padded, r2.view(), AlertDescription.UnexpectedMessage), "padding only")?;
+
+    // An empty alert: unexpected_message (test-tls13-empty-alert).
+    let (var empty, var keys3) = afterHello()?;
+    let r3 = sealedWith(mut keys3, 21, [], 0);
+    Check.isTrue(alertedWith(mut empty, r3.view(), AlertDescription.UnexpectedMessage), "an empty alert")?;
+
+    // The client's fatal alert, sealed or in the clear: an error of feed, answered with nothing
+    // (test-tls13-unencrypted-alert).
+    let (var sealedAlert, var keys4) = afterHello()?;
+    let r4 = sealedWith(mut keys4, 21, [2u8, 48][..], 0);
+    Check.isTrue(
+        match (sealedAlert.feed(r4.view())) { Err(TlsError.PeerAlert(48)) => true, _ => false },
+        "the sealed alert is reported",
+    )?;
+    Check.equalU64(sealedAlert.pendingOutput() as u64, 0)?;
+    let (var clearAlert, _) = afterHello()?;
+    Check.isTrue(
+        match (clearAlert.feed([21u8, 3, 3, 0, 2, 2, 48][..])) { Err(TlsError.PeerAlert(48)) => true, _ => false },
+        "the alert in the clear is reported",
+    )?;
+
+    // Content, type and padding over 2^14 + 1 bytes: record_overflow (test-tls13-record-layer-limits).
+    let (var over, var keys5) = connectedServer()?;
+    let big = [0x41u8; 16384];
+    let r5 = sealedWith(mut keys5, 23, big[..16376], 9);
+    Check.isTrue(alertedWith(mut over, r5.view(), AlertDescription.RecordOverflow), "inner plaintext too long")?;
+    let (var fits, var keys6) = connectedServer()?;
+    let r6 = sealedWith(mut keys6, 23, big[..16376], 8);
+    fed(mut fits, r6.view())?;
+
+    // A second ClientHello that is not the first with a new key share: illegal_parameter
+    // (test-tls13-shuffled-extentions). Here §5's, with one byte of its random changed.
+    let R = RFC8448_RETRY;
+    var retried = ServerConnection.create(retryServer());
+    fed(mut retried, traceValue(R, "client send handshake record", "complete record", 0).view())?;
+    var second = traceValue(R, "client send handshake record", "complete record", 1);
+    second[11] ^= 1;
+    Check.isTrue(alertedWith(mut retried, second.view(), AlertDescription.IllegalParameter), "a changed hello")?;
+
+    // A KeyUpdate asking for 2: illegal_parameter (test-tls13-keyupdate).
+    let (var update, var keys7) = connectedServer()?;
+    let r7 = sealedWith(mut keys7, 22, [24u8, 0, 0, 1, 2][..], 0);
+    return Check.isTrue(alertedWith(mut update, r7.view(), AlertDescription.IllegalParameter), "KeyUpdate 2");
+}
+
+@test
+fn serverReplaysResumption() -> Result<void, TestFailure> {
+    // §4: the client offers §3's ticket, with early data. The server checks the binder and resumes; its
+    // ServerHello is the trace's byte for byte. It turns the early data down, as stage 2 does, so its
+    // EncryptedExtensions lack early_data, and its Finished covers that. The early data record is skipped.
+    let S = RFC8448_SIMPLE;
+    let T = RFC8448_RESUMED;
+    var server = ServerConnection.create(resumptionServer());
+
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 0).view())?;
+    fed(mut server, traceValue(T, "client send application_data record", "complete record", 0).view())?;
+    Check.isTrue(server.resumed(), "the server takes §3's ticket")?;
+    let sent = recordsOf(drained(mut server).view());
+    Check.equalU64(sent.length as u64, 2)?;
+    let shRecord = traceValue(T, "server send handshake record", "complete record", 0);
+    Check.equalBytes(sent[0].view(), shRecord.view())?;
+
+    // The flight opens under the trace's server handshake secret: EncryptedExtensions without early_data
+    // (its last 4 bytes in the trace), then a Finished over that.
+    let sHs = trace1(T, "server derive secret \"tls13 s hs traffic\"", "expanded");
+    var keys = RecordProtection.create(CipherSuite.Aes128GcmSha256, sHs.view());
+    let (inner, messages) = opened(mut keys, sent[1].view());
+    Check.equalU64(inner as u64, 22)?;
+    let traceEe = trace1(T, "server construct an EncryptedExtensions", "EncryptedExtensions");
+    var ee = joined(traceEe.view()[..traceEe.length - 4], []);
+    ee[3] -= 4;
+    ee[5] -= 4;
+    Check.equalBytes(messages.view()[..ee.length], ee.view())?;
+    let ch = trace1(T, "client send handshake record", "payload");
+    var transcript = Transcript.create(false);
+    transcript.update(ch.view());
+    transcript.update(trace1(T, "server construct a ServerHello", "ServerHello").view());
+    transcript.update(ee.view());
+    let verify = finishedData(false, sHs.view(), transcript.current().view());
+    return Check.equalBytes(messages.view()[ee.length..], joined([20u8, 0, 0, 32][..], verify.view()).view());
+}

@@ -1,0 +1,11 @@
+[package]
+name = "ceetls_web"
+version = "0.1.0"
+kind = "library"
+ceesafec = ">=0.95.59"
+
+[dependencies]
+ceetls = { path = ".." }
+# The revision httpserver uses, so that the two share web_core and web_transport.
+web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "ceb684c", dir = "packages/web_core" }
+web_transport = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "ceb684c", dir = "packages/web_transport" }

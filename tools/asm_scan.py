@@ -49,6 +49,8 @@ DEFAULT = [
     "ceeF_scalarMul",
     "ceeF_toAffine",
     "ceeF_ecdsaSign",
+    # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes.
+    "ceeM_16RecordProtection_open",
 ]
 
 # Conditional branches (arm64, x86-64): what ADR 0001 §4 rules out on secrets.

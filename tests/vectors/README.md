@@ -31,3 +31,16 @@ and commit both.
 | `chacha20_poly1305_tests.cee` | RFC 8439 §2.5.2, §2.8.2 and every vector of Appendix A (A.1–A.5, Poly1305's edge cases #5–#11 among them), transcribed from the RFC's text by a script and checked against an independent Python model |
 | `x25519_tests.cee` | RFC 7748 §5.2 (its two vectors, and the iterated test to 1 000) and §6.1 (Alice and Bob) |
 | `p256_tests.cee` | RFC 6979 A.2.5: the P-256 key pair and the ECDSA signatures with SHA-256 and SHA-384 over "sample" and "test" |
+
+## RFC texts
+
+`rfc/rfc8448.txt` is RFC 8448 ("Example Handshake Traces for TLS 1.3"), from the RFC Editor. `tools/rfc8448_to_cee.py`
+makes `tests/rfc8448_vectors.cee` from it.
+
+## PEM certificates and keys (`pem/`)
+
+Made for these tests with OpenSSL (LibreSSL 3.3.6); `tools/pem_to_cee.py` turns them into
+`tests/pem_vectors.cee`. The private keys are test fixtures, published here on purpose and used nowhere else:
+- P-256 keys a, b and c (a in both SEC 1 and PKCS#8);
+- self-signed certificates for `localhost` (key a), `www.example.com` (key b) and `*.example.com` (key c);
+- keys the server refuses: P-256 with explicit curve parameters, P-384, and RSA.

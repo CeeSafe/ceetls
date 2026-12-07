@@ -1,0 +1,245 @@
+// PEM (RFC 7468) and the DER a server's certificate and key need (X.690): the certificate chain's blocks, the
+// leaf's P-256 public key, and a P-256 private key in PKCS#8 (RFC 5958) or SEC 1 (RFC 5915).
+//
+// The block search and the DER reader follow cee-proxy's `cp_tls` (`pem.cee`, `x509.cee`), with one change of
+// ADR 0002 §2.3: a block whose base64 is bad fails the whole load, where `cp_tls` skips it. The base64 is decoded
+// here in constant time, since it carries the private key.
+
+const TAG_INTEGER: u8 = 0x02;
+const TAG_BIT_STRING: u8 = 0x03;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_OID: u8 = 0x06;
+const TAG_SEQUENCE: u8 = 0x30;
+
+/// 1.2.840.10045.2.1 (id-ecPublicKey) and 1.2.840.10045.3.1.7 (prime256v1, secp256r1), their content bytes.
+const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_PRIME256V1: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+/// All ones when `lo <= c <= hi`, else zero; without a branch on `c`.
+fn rangeMask(c: u32, lo: u32, hi: u32) -> u32 {
+    let below = c.wrappingSub(lo) >> 31; // 1 when c < lo (all values are under 256)
+    let above = hi.wrappingSub(c) >> 31; // 1 when c > hi
+    return 0u32.wrappingSub(1 ^ (below | above));
+}
+
+/// The 6-bit value of a base64 character, and all ones in the second when it is one; in constant time.
+fn base64Value(c: u8) -> (u32, u32) {
+    let x = c as u32;
+    let upper = rangeMask(x, 65, 90);
+    let lower = rangeMask(x, 97, 122);
+    let digit = rangeMask(x, 48, 57);
+    let plus = rangeMask(x, 43, 43);
+    let slash = rangeMask(x, 47, 47);
+    let value = (upper & x.wrappingSub(65)) | (lower & x.wrappingSub(71)) | (digit & x.wrappingAdd(4)) |
+        (plus & 62) | (slash & 63);
+    return (value, upper | lower | digit | plus | slash);
+}
+
+/// Decodes base64 with line breaks and spaces, appending to `out`: false when it is not base64. The characters'
+/// values are found without branches or tables; only where the text ends and its padding depend on its length.
+fn decodeBase64(text: Slice<u8>, out: borrow mut Vector<u8>) -> Result<bool, AllocError> {
+    var bits: u32 = 0;
+    var count: usize = 0;
+    var padding: usize = 0;
+    var bad: u32 = 0;
+    for (c in text) {
+        if (c == 0x20 || c == 0x09 || c == 0x0d || c == 0x0a) {
+            continue;
+        }
+        if (c == 0x3d) {
+            padding += 1;
+            continue;
+        }
+        if (padding > 0) {
+            return Ok(false); // data after padding
+        }
+        let (value, valid) = base64Value(c);
+        bad |= ~valid;
+        bits = (bits << 6) | (value & 63);
+        count += 1;
+        if (count == 4) {
+            out.push(truncate<u8>(bits >> 16))?;
+            out.push(truncate<u8>(bits >> 8))?;
+            out.push(truncate<u8>(bits))?;
+            bits = 0;
+            count = 0;
+        }
+    }
+    if (count == 2 && padding <= 2) {
+        out.push(truncate<u8>(bits >> 4))?;
+    } else if (count == 3 && padding <= 1) {
+        out.push(truncate<u8>(bits >> 10))?;
+        out.push(truncate<u8>(bits >> 2))?;
+    } else if (count != 0 || padding != 0) {
+        return Ok(false);
+    }
+    Secret.wipe(mut bits);
+    return Ok(bad == 0);
+}
+
+/// The DER of each block labelled `label` in `pem`, in order, into `into`: false when a block's base64 is bad or
+/// a block does not end.
+fn pemBlocks(pem: Slice<u8>, label: StringView, into: borrow mut Vector<Vector<u8>>) -> Result<bool, AllocError> {
+    into.clear();
+    var begin = Vector<u8>.create();
+    begin.extend("-----BEGIN ".bytes())?;
+    begin.extend(label.bytes())?;
+    begin.extend("-----".bytes())?;
+    var end = Vector<u8>.create();
+    end.extend("-----END ".bytes())?;
+    end.extend(label.bytes())?;
+    end.extend("-----".bytes())?;
+    var at: usize = 0;
+    loop {
+        let start = match (pem[at..].indexOf(begin.view())) {
+            Some(i) => at + i + begin.length,
+            null => { return Ok(true); }
+        };
+        let stop = match (pem[start..].indexOf(end.view())) {
+            Some(i) => start + i,
+            null => { return Ok(false); }
+        };
+        var der = Vector<u8>.create();
+        if (!decodeBase64(pem[start..stop], mut der)?) {
+            let bytes = der.viewMut();
+            Secret.wipe(mut bytes);
+            return Ok(false);
+        }
+        into.push(der)?;
+        at = stop + end.length;
+    }
+}
+
+/// One element read from DER: its tag and where its content lies.
+struct Tlv {
+    tag: u8;
+    start: usize;
+    end: usize;
+}
+
+/// The element at `at` within `der[..limit]`, or null when malformed (an indefinite length, a multi-byte tag, or
+/// one running past the limit). From `cp_tls`'s `readTlv`.
+fn readTlv(der: Slice<u8>, at: usize, limit: usize) -> Tlv? {
+    if (limit > der.length || at >= limit || limit - at < 2) {
+        return null;
+    }
+    let tag = der[at];
+    if ((tag & 0x1f) == 0x1f) {
+        return null;
+    }
+    let first = der[at + 1];
+    var length: usize = 0;
+    var start = at + 2;
+    if (first < 0x80) {
+        length = first as usize;
+    } else {
+        let count = (first & 0x7f) as usize;
+        if (count == 0 || count > 4 || count > limit - start) {
+            return null;
+        }
+        for (i in 0..count) {
+            length = (length << 8) | der[start + i] as usize;
+        }
+        start += count;
+    }
+    if (length > limit - start) {
+        return null;
+    }
+    return Tlv { tag: tag, start: start, end: start + length };
+}
+
+/// The element at `at` with tag `tag`, or null.
+fn expectTlv(der: Slice<u8>, at: usize, limit: usize, tag: u8) -> Tlv? {
+    let t = readTlv(der, at, limit) ?? { return null; };
+    if (t.tag != tag) {
+        return null;
+    }
+    return t;
+}
+
+/// Whether `algorithm` (an AlgorithmIdentifier's content) is id-ecPublicKey on prime256v1.
+fn isP256Algorithm(der: Slice<u8>, algorithm: Tlv) -> bool {
+    let kind = expectTlv(der, algorithm.start, algorithm.end, TAG_OID) ?? { return false; };
+    let curve = expectTlv(der, kind.end, algorithm.end, TAG_OID) ?? { return false; };
+    return der[kind.start..kind.end] == OID_EC_PUBLIC_KEY[..] && der[curve.start..curve.end] == OID_PRIME256V1[..] &&
+        curve.end == algorithm.end;
+}
+
+/// The uncompressed P-256 point of a certificate's SubjectPublicKeyInfo, or null when the certificate is
+/// malformed or its key is not P-256.
+fn leafPublicKey(der: Slice<u8>) -> [u8; 65]? {
+    let certificate = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
+    let tbs = expectTlv(der, certificate.start, certificate.end, TAG_SEQUENCE) ?? { return null; };
+    var at = tbs.start;
+    let first = readTlv(der, at, tbs.end) ?? { return null; };
+    if (first.tag == 0xa0) {
+        at = first.end; // [0] version
+    }
+    // serial, signature, issuer, validity, subject; then subjectPublicKeyInfo.
+    for (i in 0..5) {
+        let skipped = readTlv(der, at, tbs.end) ?? { return null; };
+        at = skipped.end;
+    }
+    let spki = expectTlv(der, at, tbs.end, TAG_SEQUENCE) ?? { return null; };
+    let algorithm = expectTlv(der, spki.start, spki.end, TAG_SEQUENCE) ?? { return null; };
+    if (!isP256Algorithm(der, algorithm)) {
+        return null;
+    }
+    let bits = expectTlv(der, algorithm.end, spki.end, TAG_BIT_STRING) ?? { return null; };
+    if (bits.end - bits.start != 66 || der[bits.start] != 0 || der[bits.start + 1] != 4) {
+        return null;
+    }
+    var point = [0u8; 65];
+    point[..].copyFrom(der[bits.start + 1..bits.end]);
+    return point;
+}
+
+/// A SEC 1 ECPrivateKey (RFC 5915): version 1, the 32-byte scalar, and, if present, parameters naming P-256.
+fn keyFromSec1(der: Slice<u8>, at: usize, limit: usize) -> P256PrivateKey? {
+    let key = expectTlv(der, at, limit, TAG_SEQUENCE) ?? { return null; };
+    let version = expectTlv(der, key.start, key.end, TAG_INTEGER) ?? { return null; };
+    if (version.end - version.start != 1 || der[version.start] != 1) {
+        return null;
+    }
+    let scalar = expectTlv(der, version.end, key.end, TAG_OCTET_STRING) ?? { return null; };
+    if (scalar.end - scalar.start != 32) {
+        return null;
+    }
+    let next = readTlv(der, scalar.end, key.end);
+    match (next) {
+        Some(t) => {
+            if (t.tag == 0xa0) {
+                let curve = expectTlv(der, t.start, t.end, TAG_OID) ?? { return null; };
+                if (der[curve.start..curve.end] != OID_PRIME256V1[..]) {
+                    return null;
+                }
+            }
+        }
+        null => {}
+    }
+    return P256PrivateKey.fromBytes(der[scalar.start..scalar.end]);
+}
+
+/// A P-256 private key in PKCS#8 (RFC 5958: version 0, id-ecPublicKey on prime256v1, the SEC 1 key) or SEC 1.
+fn p256KeyFromDer(der: Slice<u8>) -> P256PrivateKey? {
+    let outer = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
+    if (outer.end != der.length) {
+        return null;
+    }
+    let version = expectTlv(der, outer.start, outer.end, TAG_INTEGER) ?? { return null; };
+    if (version.end - version.start != 1) {
+        return null;
+    }
+    if (der[version.start] == 1) {
+        return keyFromSec1(der, 0, der.length);
+    }
+    if (der[version.start] != 0) {
+        return null;
+    }
+    let algorithm = expectTlv(der, version.end, outer.end, TAG_SEQUENCE) ?? { return null; };
+    if (!isP256Algorithm(der, algorithm)) {
+        return null;
+    }
+    let wrapped = expectTlv(der, algorithm.end, outer.end, TAG_OCTET_STRING) ?? { return null; };
+    return keyFromSec1(der, wrapped.start, wrapped.end);
+}
