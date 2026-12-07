@@ -44,6 +44,9 @@ jobs:
           ceesafec check --deny-warnings
           ceesafec fmt --check
           ceesafec fmt --check tests
+          # The TLS timing targets, checked with the package's sources as one package.
+          ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
+          ceesafec fmt --check tools/timing_tls.cee
           for p in tools/differential tools/timing web web/examples/https; do
             (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
           done
@@ -168,6 +171,10 @@ jobs:
       - name: Build
         working-directory: tools/timing
         run: ceesafec build
+      - name: Build the TLS targets
+        run: >-
+          ceesafec build -o tools/timing/out/timing_tls
+          src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
       - name: Measure
         run: |
           set -o pipefail

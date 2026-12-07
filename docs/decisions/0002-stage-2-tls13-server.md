@@ -394,3 +394,20 @@ The risk is in interop: what real clients send that the RFC allows and the trace
     certificates, external PSKs) or need a particular server.
   - 165 tests pass, the allocation sweep is clean (12 037 runs), and `tools/interop.sh` passes. Next: the timing
     additions of §3.4.
+- 2026-12-07: the timing additions (§3.4).
+  - The TLS code to time is package-private, so `tools/timing_tls.cee` is built with the package's sources as
+    one package. It has five targets:
+    - `record-open-tag`: a record under AES-128-GCM with a wrong tag;
+    - `record-padding`: records of one length, the content and padding split anywhere;
+    - `finished`: the verify_data, then the comparison;
+    - `binder`: `binderMatches`;
+    - `ticket-open`: `openTicket` with a wrong tag.
+  - For the comparisons, class 0 is the right value with its last byte changed and class 1 a random one.
+  - `tools/timing.py` runs them beside the crypto targets, and CI's timing job builds them.
+  - On macOS (arm64, 200 000 samples each), every |t| is below 1.8, and the control's is 360.
+  - The assembly scan now lists `RecordProtection.open`. Its padding search is a select (`csel`); its branches
+    are on the length, the counter, the bounds and the tag's result, which is public once the record is
+    refused.
+  - The Finished and binder comparisons are `ConstantTime.equal`, and ticket opening is the AEAD's open: both
+    were scanned already.
+  - Left of stage 2: Chrome and Firefox by hand.

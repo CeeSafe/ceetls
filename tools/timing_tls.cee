@@ -1,0 +1,173 @@
+// The timing test's TLS targets (ADR 0002 §3.4), beside tools/timing's crypto ones. They are package-private, so
+// this program is built with the package's sources, as one package:
+//
+//     ceesafec build -o tools/timing/out/timing_tls src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
+//     timing_tls <target> <samples>
+//
+// As in tools/timing: for each sample a class at random, 0 fixed and 1 random, every input prepared before any
+// measuring, and `class nanoseconds` a line at the end, for tools/timing.py.
+//
+// The comparisons' secret is the value the server computes: class 0 offers it with its last byte changed, class 1
+// a random value. A comparison that stopped at the first difference would take longer on class 0.
+
+const SIZE: usize = 128;
+
+/// Bytes from the system's random source.
+fn randomFill(into: SliceMut<u8>) {
+    if (Random.fill(into).isErr()) {
+        panic("no random source");
+    }
+}
+
+/// `right` with its last byte changed (class 0), or random bytes (class 1), into `into`.
+fn wrong(into: SliceMut<u8>, right: Slice<u8>, class: u64) {
+    if (class == 0) {
+        into.copyFrom(right);
+        into[into.length - 1] = into[into.length - 1] ^ 1;
+    } else {
+        randomFill(into);
+    }
+}
+
+fn fold(sink: u64, bytes: Slice<u8>) -> u64 {
+    var s = sink;
+    for (b in bytes) {
+        s = s.rotateLeft(5) ^ (b as u64);
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let target = Process.argument(1) ?? "";
+    let samples = (Process.argument(2) ?? "10000").parseInt<u64>() ?? 10000;
+    let count = samples as usize;
+    var classes = Vector<u8>.withCapacity(count)!;
+    var times = Vector<u64>.withCapacity(count)!;
+    var sink: u64 = 0;
+
+    // The public inputs.
+    var message = [0u8; 256];
+    for (i in 0..256usize) {
+        message[i] = truncate<u8>(i * 7);
+    }
+    let secret = message[..32];
+    let suite = CipherSuite.Aes128GcmSha256;
+
+    // A record of SIZE bytes of content, sealed under `secret`, and the right values of the comparisons.
+    var sealed = Vector<u8>.create();
+    var sealer = RecordProtection.create(suite, secret);
+    sealer.seal(23, message[..SIZE], 0, mut sealed)!;
+    let transcriptHash = Sha256.of(message[..]);
+    let finished = finishedData(false, secret, transcriptHash[..]);
+    let psk = message[32..64];
+    let partialHello = message[64..256];
+    let early = KeySchedule.create(false, psk);
+    let binderKey = early.derive("res binder", hashOf(false, []).view());
+    var transcript = Transcript.create(false);
+    transcript.update(partialHello);
+    let binder = finishedData(false, binderKey.view(), transcript.current().view());
+    let ticketKey = message[96..128];
+    var ticketNonce = [0u8; 12];
+    ticketNonce[..].copyFrom(message[128..140]);
+    var ticketBody = [0u8; 64];
+    ticketBody[..].copyFrom(message[140..204]);
+    let ticketAead = ChaCha20Poly1305.create(ticketKey) ?? { panic("ticket key"); };
+    let ticketTag = ticketAead.seal(ticketNonce, TICKET_CONTEXT.bytes(), mut ticketBody[..]);
+
+    // Every class and input, before any measuring.
+    let width = sealed.length;
+    var inputs = Vector<u8>.withCapacity(count * width)!;
+    var input = Vector<u8>.create();
+    input.resize(width, 0)!;
+    for (n in 0..count) {
+        let class = Random.below(2).ok() ?? { panic("no random source"); };
+        classes.push(truncate<u8>(class))!;
+        let cleared = input.viewMut();
+        cleared.fill(0);
+        if (target == "record-open-tag") {
+            // The record with a wrong tag.
+            let w = input.viewMut();
+            w.copyFrom(sealed.view());
+            wrong(mut w[width - 16..], sealed.view()[width - 16..], class);
+        } else if (target == "record-padding") {
+            // A record of the same length, its content and padding split at the secret: none for class 0, any
+            // for class 1.
+            var cut: usize = SIZE;
+            if (class == 1) {
+                let r = Random.below(SIZE as u64 + 1).ok() ?? { panic("no random source"); };
+                cut = r as usize;
+            }
+            var record = Vector<u8>.create();
+            var p = RecordProtection.create(suite, secret);
+            p.seal(23, message[..cut], SIZE - cut, mut record)!;
+            input.viewMut().copyFrom(record.view());
+        } else if (target == "finished") {
+            let w = input.viewMut();
+            wrong(mut w[..finished.length], finished.view(), class);
+        } else if (target == "binder") {
+            let w = input.viewMut();
+            wrong(mut w[..binder.length], binder.view(), class);
+        } else if (target == "ticket-open") {
+            let w = input.viewMut();
+            wrong(mut w[..16], ticketTag[..], class);
+        } else {
+            Console.writeErrorLine("targets: record-open-tag record-padding finished binder ticket-open");
+            return 2;
+        }
+        inputs.extend(input.view())!;
+    }
+
+    var ticket = Vector<u8>.create();
+    for (n in 0..count) {
+        let given = inputs.view()[n * width..n * width + width];
+        var start: u64 = 0;
+        var end: u64 = 0;
+        if (target == "record-open-tag" || target == "record-padding") {
+            var p = RecordProtection.create(suite, secret);
+            var header = [0u8; 5];
+            header[..].copyFrom(given[..5]);
+            var body = Vector<u8>.create();
+            body.extend(given[5..])!;
+            let b = body.viewMut();
+            start = Clock.monotonicNanos();
+            let opened = p.open(header[..], b);
+            end = Clock.monotonicNanos();
+            sink = match (opened) {
+                Some((kind, length)) => sink ^ (kind as u64) ^ (length as u64),
+                null => sink ^ 1,
+            };
+        } else if (target == "finished") {
+            // What handleFinished does: the expected verify_data, then the comparison.
+            start = Clock.monotonicNanos();
+            let expected = finishedData(false, secret, transcriptHash[..]);
+            let ok = ConstantTime.equal(given[..expected.length], expected.view());
+            end = Clock.monotonicNanos();
+            sink = sink ^ (if (ok) 1 else 0);
+        } else if (target == "binder") {
+            start = Clock.monotonicNanos();
+            let ok = binderMatches(psk, [], partialHello, given[..binder.length]);
+            end = Clock.monotonicNanos();
+            sink = sink ^ (if (ok) 1 else 0);
+        } else {
+            // The ticket: nonce, ciphertext, then the tag given.
+            ticket.clear();
+            ticket.extend(ticketNonce[..])!;
+            ticket.extend(ticketBody[..])!;
+            ticket.extend(given[..16])!;
+            start = Clock.monotonicNanos();
+            let state = openTicket(ticketKey, ticket.view())!;
+            end = Clock.monotonicNanos();
+            sink = sink ^ (if (state.isSome()) 1 else 0);
+        }
+        times.push(end - start)!;
+    }
+    sink = fold(sink, sealed.view());
+    for (i in 0..classes.length) {
+        Console.write(classes[i] as u64);
+        Console.write(" ");
+        Console.write(times[i]);
+        Console.write("\n");
+    }
+    Console.writeErrorLine(if (sink == 0) "sink 0" else "sink");
+    return 0;
+}

@@ -7,6 +7,7 @@ percentile crops (which take away the long tail that interrupts leave). |t| abov
 size, that the time depends on the secret; dudect calls above 10 a definite leak.
 
     (cd tools/timing && ceesafec build)
+    ceesafec build -o tools/timing/out/timing_tls src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
     python3 -I tools/timing.py [--samples N] [target ...]
 
 Exit status 0 when every target stays below 4.5 and the positive control, which leaks on purpose, does not.
@@ -20,8 +21,11 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
 PROGRAM = ROOT / "timing" / "out" / "timing"
+# The TLS targets (ADR 0002 §3.4) are package-private: tools/timing_tls.cee, built with the package's sources.
+TLS_PROGRAM = ROOT / "timing" / "out" / "timing_tls"
+TLS_TARGETS = ["record-open-tag", "record-padding", "finished", "binder", "ticket-open"]
 TARGETS = ["x25519", "p256-ecdh", "p256-sign", "p256-public", "aead-seal", "aead-open-tag", "poly1305", "hmac384",
-           "sha384", "hkdf384", "control"]
+           "sha384", "hkdf384"] + TLS_TARGETS + ["control"]
 # The positive control leaks on purpose (some 80 ns on a secret bit); the test must find it, or it finds nothing.
 LEAKY = {"control"}
 # Fewer samples for the slow targets.
@@ -61,7 +65,8 @@ def main():
     failed = 0
     for target in args.targets:
         n = args.samples // SLOW.get(target, 1)
-        run = subprocess.run([str(PROGRAM), target, str(n)], capture_output=True, text=True, check=True)
+        program = TLS_PROGRAM if target in TLS_TARGETS else PROGRAM
+        run = subprocess.run([str(program), target, str(n)], capture_output=True, text=True, check=True)
         samples = [tuple(map(int, line.split())) for line in run.stdout.splitlines()]
         medians = []
         for c in (0, 1):
