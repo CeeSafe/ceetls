@@ -313,3 +313,10 @@ signing carry the risk.
   - Wycheproof's 1 574 P-384 cases pass (ECDH, and ECDSA as DER and raw).
   - The assembly scan finds no new branch.
   - The timing test passes (max |t| 2.31 on arm64, 10 000 samples).
+- 2026-12-07: RSA verification (§2.4): PKCS#1 v1.5 and PSS, with SHA-256, SHA-384 and SHA-512, for 2048 to 8192
+  bits.
+  - Wycheproof's 4 172 cases pass: 3 107 PKCS#1 v1.5 cases in twelve sets, and 1 065 PSS cases in eight. Each
+    PKCS#1 set's one acceptable case, a DigestInfo without its NULL, is refused.
+  - A 2049-bit key, made for the test and signed by OpenSSL, covers PSS's encoding one byte shorter than the
+    modulus.
+  - The key is built from its modulus and exponent. Reading it from DER comes with the X.509 reader.

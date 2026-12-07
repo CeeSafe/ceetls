@@ -180,9 +180,51 @@ def p384():
     (TESTS / "wycheproof_p384.cee").write_text(header(sources) + "".join(text))
 
 
+RSA_BITS = (2048, 3072, 4096, 8192)
+RSA_PSS = ["rsa_pss_2048_sha256_mgf1_0_test.json", "rsa_pss_2048_sha256_mgf1_32_test.json",
+           "rsa_pss_2048_sha384_mgf1_48_test.json", "rsa_pss_3072_sha256_mgf1_32_test.json",
+           "rsa_pss_4096_sha256_mgf1_32_test.json", "rsa_pss_4096_sha384_mgf1_48_test.json",
+           "rsa_pss_4096_sha512_mgf1_32_test.json", "rsa_pss_4096_sha512_mgf1_64_test.json"]
+
+
+def rsa(names, pss, out_name, prefix):
+    """One constant per key, then the cases: rsaPkcs1Case or rsaPssCase."""
+    consts = []
+    calls = []
+    codes = {"valid": 0, "acceptable": 1, "invalid": 2}
+    for f, name in enumerate(names):
+        data = json.loads((VECTORS / name).read_text())
+        count = 0
+        for g, group in enumerate(data["testGroups"]):
+            sha = {"SHA-256": 256, "SHA-384": 384, "SHA-512": 512}[group["sha"]]
+            if pss:
+                assert group["mgf"] == "MGF1" and group["mgfSha"] == group["sha"], group
+            key = group["publicKey"]
+            n = key["modulus"]
+            e = key["publicExponent"]
+            assert int(e, 16) < 2**64 and int(e, 16) % 2 == 1, e
+            assert 2048 <= int(n, 16).bit_length() <= 8192, name
+            const = "%s_KEY_%d_%d" % (out_name[len("wycheproof_"):-len(".cee")].upper(), f, g)
+            consts.append('const %s_N: StringView = "%s";\nconst %s_E: StringView = "%s";\n' % (const, n, const, e))
+            for t in group["tests"]:
+                if pss:
+                    expr = 'rsaPssCase(%s_N, %s_E, %d, "%s", "%s", %d, %d)' % (
+                        const, const, sha, t["msg"], t["sig"], group["sLen"], codes[t["result"]])
+                else:
+                    expr = 'rsaPkcs1Case(%s_N, %s_E, %d, "%s", "%s", %d)' % (
+                        const, const, sha, t["msg"], t["sig"], codes[t["result"]])
+                # tcIds restart in each file: number the cases across files to keep the test names apart.
+                calls.append((10000 * (f + 1) + t["tcId"], expr))
+                count += 1
+        assert count == data["numberOfTests"], name
+    note = ("// Case numbers are 10000 × (the file's place in the list above, from 1) + its tcId.\n")
+    (TESTS / out_name).write_text(header(names) + note + "\n" + "".join(consts) + tests_of(prefix, calls, 10))
+
+
 GENERATED = ["tests/wycheproof_hkdf.cee", "tests/wycheproof_hmac_sha384.cee", "tests/wycheproof_chacha20_poly1305.cee",
              "tests/wycheproof_x25519.cee", "tests/wycheproof_p256.cee",
-             "tests/wycheproof_p384.cee"]
+             "tests/wycheproof_p384.cee", "tests/wycheproof_rsa_pss.cee"] + [
+             "tests/wycheproof_rsa_pkcs1_%d.cee" % bits for bits in RSA_BITS]
 
 if __name__ == "__main__":
     hkdf()
@@ -191,4 +233,9 @@ if __name__ == "__main__":
     x25519()
     p256()
     p384()
+    # One file per key size: `ceesafec fmt` takes time that grows faster than a file's size.
+    for bits in RSA_BITS:
+        rsa(["rsa_signature_%d_sha%d_test.json" % (bits, sha) for sha in (256, 384, 512)], False,
+            "wycheproof_rsa_pkcs1_%d.cee" % bits, "wycheproofRsaPkcs1Rsa%dCases" % bits)
+    rsa(RSA_PSS, True, "wycheproof_rsa_pss.cee", "wycheproofRsaPssCases")
     subprocess.run(["ceesafec", "fmt"] + GENERATED, cwd=ROOT, check=True)
