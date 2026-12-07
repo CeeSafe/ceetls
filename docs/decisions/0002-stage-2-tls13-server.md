@@ -411,3 +411,14 @@ The risk is in interop: what real clients send that the RFC allows and the trace
   - The Finished and binder comparisons are `ConstantTime.equal`, and ticket opening is the AEAD's open: both
     were scanned already.
   - Left of stage 2: Chrome and Firefox by hand.
+- 2026-12-07: Chrome and Firefox by hand, on macOS, against `web/examples/https`. A temporary build, never
+  committed, logged each handshake and the ticket the client offered.
+  - Chrome loaded the page over HTTP/2. A 16 MiB body and 50 bodies in parallel arrived intact, checked byte for
+    byte.
+  - Chrome resumed with a ticket once it trusted the key (`--ignore-certificate-errors-spki-list`, in a separate
+    profile). After a certificate warning is bypassed, Chrome offers no ticket.
+  - Firefox loaded the page, and a 16 MiB download arrived intact. It resumed with a ticket once it trusted a
+    throwaway authority for the certificate.
+  - Firefox keeps an HTTP/2 connection open with PINGs, so the resumption was tested over HTTP/1.1, which the
+    server closes when idle. Going offline empties Firefox's session cache.
+  - Stage 2 is complete.
