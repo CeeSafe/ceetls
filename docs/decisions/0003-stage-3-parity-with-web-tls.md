@@ -1,6 +1,6 @@
 # ADR 0003 — Stage 3: parity with `web_tls`
 
-**Status:** proposed 2026-12-07. **Builds on:** ADR 0001 (the plan; stage 1's cryptography, merged in #1) and ADR
+**Status:** accepted 2026-12-07 (the owner: "I accept ADR as written"): §4's five answers as recommended. Proposed the same day. **Builds on:** ADR 0001 (the plan; stage 1's cryptography, merged in #1) and ADR
 0002 (stage 2's TLS 1.3 server and `ceetls_web`, merged in #2). **Scope:** this repository. CeeSafe.Web does not
 change in this stage (§2.1).
 
@@ -301,4 +301,9 @@ signing carry the risk.
 
 ## 6. Progress
 
-Nothing yet: the ADR is proposed.
+- 2026-12-07: accepted.
+  - The licence is now Apache 2.0 or MIT, at the user's option: `LICENSE-APACHE` and `LICENSE-MIT` replace
+    `COPYING`.
+  - The DER reader taken from cee-proxy's `cp_tls` in stage 2 is the owner's own code, and comes under the same
+    licence.
+  - Next: 3a, starting with SHA-512, P-384 and RSA verification (§2.4).

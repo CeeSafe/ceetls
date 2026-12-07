@@ -56,3 +56,9 @@ In a server of your own, pass `CeeTlsAcceptor.create(CeeTlsConfig.server(chainPe
 of `PlainAcceptor {}`. The interop run of ADR 0002 §3 is `tools/interop.sh` (OpenSSL 3, curl and h2load).
 
 `ceesafec` 0.95.59 or later.
+
+## Licence
+
+ceetls is licensed under either of the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT
+licence ([LICENSE-MIT](LICENSE-MIT)), at your option. Unless you state otherwise, a contribution you submit for
+inclusion is licensed as above, without any additional terms. ADR 0003 §4 records the decision.
