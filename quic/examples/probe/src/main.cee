@@ -1,0 +1,340 @@
+// A QUIC client probe for ceetls_quic's interop (ADR 0004 §3, tools/quic_interop.py): it connects to a public
+// HTTP/3 server, an independent QUIC stack, and reports what the handshake did. Arguments: the server's name (its
+// SNI, and the name its certificate is verified against, with the system's roots), its IPv4 address, and its UDP
+// port (default 443). It offers ALPN h3.
+//
+// Two connections, one after the other: a full handshake that waits for the server's ticket, then one that resumes
+// with it and offers 0-RTT (it sends no early data: the server's acceptance is what is reported). It prints
+// `probe: <what> <value>` lines and `probe: ok`, or `probe: failed: <why>`.
+import web_core;
+import ceetls_web;
+import ceetls_quic;
+
+/// How long a connection may take to reach where it is going, in milliseconds.
+const PATIENCE_MS: u64 = 5000;
+
+/// After the handshake, how long the first connection waits for the server's ticket, in milliseconds.
+const TICKET_MS: u64 = 2000;
+
+enum Failure {
+    Usage,
+    Setting,
+    Socket,
+    Memory,
+    Quic(QuicError),
+    TimedOut,
+}
+
+fn quic<T>(r: Result<T, QuicError>) -> Result<T, Failure> => match (r) {
+    Ok(v) => Ok(v),
+    Err(e) => Err(Failure.Quic(e)),
+};
+
+/// What the probe found.
+struct Report {
+    handshake: bool;
+    alpn: Alpn;
+    retried: bool;
+    ticket: bool;
+    offered: bool;
+    resumed: bool;
+    accepted: bool;
+}
+
+/// Where `turn` is going.
+enum Goal {
+    /// The handshake's end.
+    Handshake,
+    /// The handshake's end and a ticket, whose length goes in the ticket's last two bytes.
+    Ticket,
+}
+
+fn say(what: StringView, value: StringView) {
+    Console.write("probe: ");
+    Console.write(what);
+    Console.write(" ");
+    Console.writeLine(value);
+}
+
+fn yes(b: bool) -> StringView => if (b) "yes" else "no";
+
+fn protocolName(a: Alpn) -> StringView => match (a) {
+    Alpn.Http3 => "h3",
+    Alpn.HqInterop => "hq-interop",
+    Alpn.None => "none",
+    _ => "other",
+};
+
+/// The dotted IPv4 address `text`, or null.
+fn ipv4(text: StringView) -> [u8; 4]? {
+    var out = [0u8; 4];
+    var part: usize = 0;
+    var value: u32 = 0;
+    var digits: u32 = 0;
+    for (b in text.bytes()) {
+        if (b == 46) {
+            if (digits == 0 || part == 3) {
+                return null;
+            }
+            out[part] = truncate<u8>(value);
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else if (b >= 48 && b <= 57) {
+            value = value * 10 + ((b - 48) as u32);
+            digits += 1;
+            if (value > 255 || digits > 3) {
+                return null;
+            }
+        } else {
+            return null;
+        }
+    }
+    if (part != 3 || digits == 0) {
+        return null;
+    }
+    out[3] = truncate<u8>(value);
+    return Some(out);
+}
+
+fn portOf(text: StringView) -> u16? {
+    var value: u32 = 0;
+    if (text.length == 0 || text.length > 5) {
+        return null;
+    }
+    for (b in text.bytes()) {
+        if (b < 48 || b > 57) {
+            return null;
+        }
+        value = value * 10 + ((b - 48) as u32);
+    }
+    return checkedTruncate<u16>(value);
+}
+
+/// Sends every datagram the connection has now.
+async fn flush(
+    socket: borrow AsyncUdpSocket,
+    conn: borrow mut QuicConnection,
+    server: SocketAddress,
+    out: SliceMut<u8>,
+) -> Result<void, Failure> {
+    loop {
+        let d = match (quic(conn.datagram(out, Clock.monotonicNanos()))?) {
+            Some(d) => d,
+            null => { return Ok(); }
+        };
+        match (await socket.sendTo(out[0..d.length], server)) {
+            Ok() => {}
+            Err(_) => {} // a datagram lost: QUIC recovers
+        }
+    }
+}
+
+/// Turns the connection until `done` says so or `limitMs` passes: sends, waits for a datagram or the next timer,
+/// feeds it, and empties the event queue.
+async fn turn(
+    socket: borrow AsyncUdpSocket,
+    conn: borrow mut QuicConnection,
+    server: SocketAddress,
+    limitMs: u64,
+    goal: Goal,
+    ticket: borrow mut [u8; 4096],
+) -> Result<bool, Failure> {
+    var out = Vector<u8>.create();
+    var buffer = Vector<u8>.create();
+    var events = Vector<u8>.create();
+    if (out.resize(quicDatagramSize(), 0).isErr() || buffer.resize(2048, 0).isErr() ||
+        events.resize(quicEventBufferSize(), 0).isErr()) {
+        return Err(Failure.Memory);
+    }
+    let end = Clock.monotonicNanos() + limitMs * 1000000;
+    loop {
+        await flush(socket, conn, server, out.viewMut())?;
+        let done = match (goal) {
+            Goal.Handshake => conn.handshakeDone(),
+            Goal.Ticket => ticketed(conn, ticket),
+        };
+        if (done) {
+            return Ok(true);
+        }
+        let now = Clock.monotonicNanos();
+        if (now >= end) {
+            return Ok(false);
+        }
+        var until = end;
+        match (conn.nextTimeout()) {
+            Some(t) => {
+                if (t < until) {
+                    until = t;
+                }
+            }
+            null => {}
+        }
+        let waitMs = if (until > now) (until - now) / 1000000 + 1 else 0;
+        let raced: Result<Raced<Datagram?>, AsyncError> = await Async.race(
+            async () => {
+                let d = await socket.recvFrom(buffer.viewMut())?;
+                return Ok(Some(d));
+            },
+            async () => {
+                await Timer.sleep(waitMs)?;
+                return Ok(null);
+            },
+        );
+        let won = match (raced) {
+            Ok(w) => w,
+            Err(_) => { return Err(Failure.Socket); }
+        };
+        let got: Datagram? = if (won.winner == 0) won.value else match (won.other) {
+            Some(d) => d,
+            null => won.value,
+        };
+        let at = Clock.monotonicNanos();
+        match (got) {
+            Some(d) => {
+                if (!d.truncated) {
+                    quic(conn.feed(QuicAddress.of(d.from), 0, buffer.view()[0..d.length], at))?;
+                }
+            }
+            null => { quic(conn.onTimeout(at))?; }
+        }
+        loop {
+            match (quic(conn.nextEvent(events.viewMut()))?) {
+                Some(_) => {}
+                null => { break; }
+            }
+        }
+    }
+}
+
+/// Whether the handshake is done and a ticket has come (`Goal.Ticket`).
+fn ticketed(conn: borrow QuicConnection, ticket: borrow mut [u8; 4096]) -> bool {
+    if (!conn.handshakeDone()) {
+        return false;
+    }
+    let n = conn.ticket(mut ticket[0..4094]);
+    if (n == 0) {
+        return false;
+    }
+    ticket[4094] = truncate<u8>(n >> 8);
+    ticket[4095] = truncate<u8>(n);
+    return true;
+}
+
+async fn closeAndSend(socket: borrow AsyncUdpSocket, conn: borrow mut QuicConnection, server: SocketAddress) {
+    var out = [0u8; 1500];
+    match (conn.closeDatagram(null, mut out[..], Clock.monotonicNanos())) {
+        Ok(n) => {
+            if (n > 0) {
+                let _ = await socket.sendTo(out[0..n], server);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+async fn probe(tls: QuicTls, host: StringView, server: SocketAddress) -> Result<Report, Failure> {
+    var report = Report {
+        handshake: false,
+        alpn: Alpn.None,
+        retried: false,
+        ticket: false,
+        offered: false,
+        resumed: false,
+        accepted: false,
+    };
+    let remote = QuicAddress.of(server);
+    var ticket = [0u8; 4096];
+
+    // The first connection: a full handshake, then the ticket.
+    let socket = match (AsyncUdpSocket.bind(SocketAddress.V4([0u8, 0, 0, 0], 0), UdpOptions.defaults())) {
+        Ok(s) => s,
+        Err(_) => { return Err(Failure.Socket); }
+    };
+    let local = match (socket.localAddress()) {
+        Ok(a) => QuicAddress.of(a),
+        Err(_) => { return Err(Failure.Socket); }
+    };
+    var first = quic(QuicConnection.client(tls, host, local, remote, quic(QuicIds.random())?, Clock.monotonicNanos()))?;
+    if (!(await turn(socket, mut first, server, PATIENCE_MS, Goal.Handshake, mut ticket))?) {
+        return Err(Failure.TimedOut);
+    }
+    report.handshake = true;
+    report.alpn = first.alpn();
+    report.retried = first.retried();
+    report.ticket = (await turn(socket, mut first, server, TICKET_MS, Goal.Ticket, mut ticket))?;
+    await closeAndSend(socket, mut first, server);
+    if (!report.ticket) {
+        return Ok(report);
+    }
+    let length = ((ticket[4094] as usize) << 8) | (ticket[4095] as usize);
+
+    // The second: resumed with the ticket, offering 0-RTT where the ticket allows it.
+    let again = match (AsyncUdpSocket.bind(SocketAddress.V4([0u8, 0, 0, 0], 0), UdpOptions.defaults())) {
+        Ok(s) => s,
+        Err(_) => { return Err(Failure.Socket); }
+    };
+    let local2 = match (again.localAddress()) {
+        Ok(a) => QuicAddress.of(a),
+        Err(_) => { return Err(Failure.Socket); }
+    };
+    var second = quic(
+        QuicConnection.client(tls, host, local2, remote, quic(QuicIds.random())?, Clock.monotonicNanos()),
+    )?;
+    report.offered = quic(second.resume(ticket[0..length]))?;
+    if (!(await turn(again, mut second, server, PATIENCE_MS, Goal.Handshake, mut ticket))?) {
+        return Err(Failure.TimedOut);
+    }
+    report.resumed = second.resumed();
+    report.accepted = second.earlyDataAccepted();
+    await closeAndSend(again, mut second, server);
+    return Ok(report);
+}
+
+/// The client's context: the system's roots, ALPN h3. Reading the roots blocks, so it is done before `Async.run`.
+fn context() -> Result<QuicTls, Failure> {
+    if (!QuicLibrary.initialise()) {
+        return Err(Failure.Setting);
+    }
+    var config = match (TlsConfig.client()) {
+        Ok(c) => c,
+        Err(_) => { return Err(Failure.Memory); }
+    };
+    let protocols = [Alpn.Http3];
+    if (config.trustSystem().isErr() || config.setAlpn(protocols[..]).isErr()) {
+        return Err(Failure.Setting);
+    }
+    return quic(QuicTls.of(config));
+}
+
+fn run() -> Result<Report, Failure> {
+    let host = Process.argument(1) ?? { return Err(Failure.Usage); };
+    let address = ipv4(Process.argument(2) ?? { return Err(Failure.Usage); }) ?? { return Err(Failure.Usage); };
+    let port = match (Process.argument(3)) {
+        Some(p) => portOf(p) ?? { return Err(Failure.Usage); },
+        null => 443u16,
+    };
+    let tls = context()?;
+    return Async.run(probe(tls, host, SocketAddress.V4(address, port)));
+}
+
+fn main() {
+    match (run()) {
+        Ok(r) => {
+            say("handshake", yes(r.handshake));
+            say("alpn", protocolName(r.alpn));
+            say("retried", yes(r.retried));
+            say("ticket", yes(r.ticket));
+            say("0-rtt offered", yes(r.offered));
+            say("resumed", yes(r.resumed));
+            say("0-rtt accepted", yes(r.accepted));
+            Console.writeLine("probe: ok");
+        }
+        Err(Failure.Usage) => { Console.writeLine("probe: failed: usage: probe <name> <IPv4 address> [port]"); }
+        Err(Failure.Setting) => { Console.writeLine("probe: failed: the TLS setup"); }
+        Err(Failure.Socket) => { Console.writeLine("probe: failed: the UDP socket"); }
+        Err(Failure.Memory) => { Console.writeLine("probe: failed: out of memory"); }
+        Err(Failure.Quic(_)) => { Console.writeLine("probe: failed: QUIC"); }
+        Err(Failure.TimedOut) => { Console.writeLine("probe: failed: timed out"); }
+    }
+}

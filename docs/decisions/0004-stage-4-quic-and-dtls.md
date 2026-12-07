@@ -329,3 +329,21 @@ On TLS 1.2's handshake, which PR #4 adds:
     - the version test;
     - the tests of a ClientHello in two datagrams. These use a client whose ALPN list is long, standing in for
       OpenSSL's X25519MLKEM768 key share.
+- 2026-12-08: 4b's interop (§3), with `tools/quic_interop.py`:
+  - **`h3`:** curl 8.19's HTTP/3 against CeeSafe.Web's examples/h3 on ceetls_quic, with Homebrew's curl over
+    ngtcp2 1.25 and OpenSSL 3.6. The script copies ceetls_web and ceetls_quic as web_tls and web_quic, builds the
+    example with a `[patch]` naming them (CeeSafe ADR 0174), and runs CeeSafe.Web's `tests/interop/curl_h3.py`.
+    It passed **10 of 10**: GET, 8 MiB, three requests on one connection, four in parallel, a 3 MB echo, 405,
+    HEAD, and 50 connections in turn, with the certificate verified against the test CA. CeeSafe.Web is only
+    read.
+  - **`probe`:** ceetls_quic's client (`quic/examples/probe`) against public HTTP/3 servers, verified with the
+    system's roots: a full handshake and a ticket, then a resumption offering 0-RTT where the ticket allows it.
+    **5 of 5** passed:
+    - Cloudflare (quiche), Google and Meta (mvfst) resumed and accepted 0-RTT;
+    - nginx and LiteSpeed resumed. Their tickets allow no early data, so it was not offered.
+  - **Retries:** Cloudflare, and Google once in six, sometimes answer a resumption with a full handshake. Their
+    anycast can send the second connection to a machine that cannot open the ticket. A wrong binder would fail the
+    handshake instead, so each server gets three tries.
+  - **Not done:** ngtcp2's own example client and server, and the quic-interop-runner. Both need sources or
+    images that are not on this machine or hanan, and so a download.
+  - **Test count:** web_quic now has 26 tests, not 27. ceetls_quic runs 25, without the OpenSSL version test.
