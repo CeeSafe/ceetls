@@ -1,0 +1,238 @@
+// The X.509 reader (src/x509): web_tls's test certificates (P-256, and ISRG Root X2 on P-384), an RSA CA with a
+// 3072-bit leaf signed with RSA-PSS over SHA-384 (OpenSSL 3), and DER changed so that it must be refused. The
+// certificates are in x509_certs.cee.
+
+/// The DER of the first CERTIFICATE block of `pem`.
+fn certificateDerOf(pem: StringView) -> Vector<u8> {
+    var blocks = Vector<Vector<u8>>.create();
+    let ok = pemBlocks(pem.bytes(), "CERTIFICATE", mut blocks)!;
+    if (!ok || blocks.length == 0) {
+        panic("no certificate");
+    }
+    return blocks.remove(0);
+}
+
+/// The certificate of `pem`: out of memory as an `AllocError`, for the allocation sweep (a test's `!` stops on it);
+/// the test panics if it is refused.
+fn parsedCertificate(pem: StringView) -> Result<Certificate, AllocError> {
+    let der = certificateDerOf(pem);
+    return match (Certificate.parse(der.view())) {
+        Ok(c) => Ok(c),
+        Err(CertificateError.OutOfMemory) => Err(AllocError.OutOfMemory),
+        Err(e) => {
+            panic("refused");
+        }
+    };
+}
+
+@test
+fn x509ReadsWebTlsCertificates() -> Result<void, TestFailure> {
+    let all = [
+        webApiPem(), webBadsigPem(), webCaPem(), webClientPem(), webExpiredPem(), webFuturePem(), webIsrgRootX2Pem(),
+        webOtherCaPem(), webServerPem(), webStrangerPem(), webWildPem(), webWronghostPem(), rsaCaPem(),
+        rsaPssLeafPem(),
+    ];
+    for (i in 0..all.length) {
+        let der = certificateDerOf(all[i]);
+        if (Certificate.parse(der.view()).isErr()) {
+            return Check.fail("a certificate is refused");
+        }
+    }
+    return Ok();
+}
+
+@test
+fn x509Fields() -> Result<void, TestFailure> {
+    let ca = parsedCertificate(webCaPem())!;
+    let server = parsedCertificate(webServerPem())!;
+    if (!ca.f.ca || ca.f.version != 3 || !ca.f.hasKeyUsage || (ca.f.keyUsage & KEY_USAGE_KEY_CERT_SIGN) == 0) {
+        return Check.fail("the CA's constraints");
+    }
+    if (server.f.ca || !server.f.serverAuth || server.f.clientAuth || server.keyKind() != CertificateKeyKind.P256) {
+        return Check.fail("the server's constraints");
+    }
+    // 2026-01-01 (UTCTime) to 2126-01-01 (GeneralizedTime).
+    if (server.notBefore() != 1767225600 || server.notAfter() != 4922899200) {
+        return Check.fail("the server's validity");
+    }
+    let expired = parsedCertificate(webExpiredPem())!;
+    if (expired.notBefore() != 1577836800) {
+        return Check.fail("the expired certificate's validity");
+    }
+    if (server.issuerDer() != ca.subjectDer() || server.f.authorityKeyId.isEmpty()) {
+        return Check.fail("the issuer");
+    }
+    let x2 = parsedCertificate(webIsrgRootX2Pem())!;
+    if (x2.keyKind() != CertificateKeyKind.P384) {
+        return Check.fail("ISRG Root X2's key");
+    }
+    let rsa = parsedCertificate(rsaPssLeafPem())!;
+    if (rsa.keyKind() != CertificateKeyKind.Rsa || rsa.f.signatureAlgorithm.kind != SignatureKind.RsaPss ||
+        rsa.f.signatureAlgorithm.salt != 48) {
+        return Check.fail("the RSA leaf");
+    }
+    return Ok();
+}
+
+@test
+fn x509Names() -> Result<void, TestFailure> {
+    let server = parsedCertificate(webServerPem())!;
+    let v4 = [127u8, 0, 0, 1];
+    var v6 = [0u8; 16];
+    v6[15] = 1;
+    let other = [127u8, 0, 0, 2];
+    if (!server.matchesHost("localhost") || !server.matchesHost("LocalHost.") || server.matchesHost("example.com") ||
+        !server.matchesIp(v4[..]) || !server.matchesIp(v6[..]) || server.matchesIp(other[..])) {
+        return Check.fail("the server's names");
+    }
+    // Its subject's CN is localhost too, but only the SAN counts: wronghost's SAN is example.com.
+    let wrong = parsedCertificate(webWronghostPem())!;
+    if (wrong.matchesHost("localhost") || !wrong.matchesHost("example.com")) {
+        return Check.fail("wronghost's names");
+    }
+    let wild = parsedCertificate(webWildPem())!;
+    if (!wild.matchesHost("a.wild.test") || !wild.matchesHost("A.WILD.TEST") || wild.matchesHost("wild.test") ||
+        wild.matchesHost("a.b.wild.test") || wild.matchesHost(".wild.test")) {
+        return Check.fail("the wildcard");
+    }
+    return Ok();
+}
+
+@test
+fn x509Signatures() -> Result<void, TestFailure> {
+    let ca = parsedCertificate(webCaPem())!;
+    let otherCa = parsedCertificate(webOtherCaPem())!;
+    if (!parsedCertificate(webServerPem())!.isSignedBy(ca) || !ca.isSignedBy(ca)) {
+        return Check.fail("the P-256 chain");
+    }
+    if (parsedCertificate(webBadsigPem())!.isSignedBy(ca)) {
+        return Check.fail("a bad signature is accepted");
+    }
+    let stranger = parsedCertificate(webStrangerPem())!;
+    if (stranger.isSignedBy(ca) || !stranger.isSignedBy(otherCa)) {
+        return Check.fail("the stranger");
+    }
+    let x2 = parsedCertificate(webIsrgRootX2Pem())!;
+    if (!x2.isSignedBy(x2)) {
+        return Check.fail("ISRG Root X2's own signature (P-384, SHA-384)");
+    }
+    let rsaCa = parsedCertificate(rsaCaPem())!;
+    if (!rsaCa.isSignedBy(rsaCa) || !parsedCertificate(rsaPssLeafPem())!.isSignedBy(rsaCa)) {
+        return Check.fail("the RSA chain (PKCS#1 v1.5, then PSS)");
+    }
+    if (parsedCertificate(rsaPssLeafPem())!.isSignedBy(ca)) {
+        return Check.fail("an RSA signature accepted under an EC key");
+    }
+    return Ok();
+}
+
+/// Whether `der` is refused with `reason`.
+fn refusedAs(der: Slice<u8>, reason: CertificateError) -> bool => match (Certificate.parse(der)) {
+    Ok(c) => false,
+    Err(e) => e == reason,
+};
+
+@test
+fn x509RefusesWhatIsNotDer() -> Result<void, TestFailure> {
+    let der = certificateDerOf(webServerPem());
+    let d = der.view();
+    // Cut short, and with a byte after the end.
+    if (!refusedAs(d[..d.length - 1], CertificateError.Malformed)) {
+        return Check.fail("a short certificate");
+    }
+    var longer = Vector<u8>.withCapacity(d.length + 1)!;
+    longer.extend(d)!;
+    longer.push(0)!;
+    if (!refusedAs(longer.view(), CertificateError.Malformed)) {
+        return Check.fail("a byte after the end");
+    }
+    // The outer length in a needlessly long form: 30 82 01 cd becomes 30 83 00 01 cd.
+    if (d[0] != 0x30 || d[1] != 0x82) {
+        return Check.fail("the fixture's shape");
+    }
+    var wide = Vector<u8>.withCapacity(d.length + 1)!;
+    wide.push(0x30)!;
+    wide.push(0x83)!;
+    wide.push(0x00)!;
+    wide.extend(d[2..])!;
+    if (!refusedAs(wide.view(), CertificateError.Malformed)) {
+        return Check.fail("a length with a leading zero");
+    }
+    // The signature changed into SHA-1's ECDSA OID (1.2.840.10045.4.1) in both copies: the last byte 0x02 of
+    // ecdsa-with-SHA256 (2a 86 48 ce 3d 04 03 02) cannot become it with the same length, so the 0x03 0x02 is turned
+    // into 0x03 0x05 (an unknown algorithm), which is refused as unsupported.
+    var changed = Vector<u8>.withCapacity(d.length)!;
+    changed.extend(d)!;
+    var replaced: usize = 0;
+    for (i in 0..d.length - 8) {
+        if (d[i] == 0x2a && d[i + 1] == 0x86 && d[i + 4] == 0x3d && d[i + 5] == 0x04 && d[i + 6] == 0x03) {
+            changed[i + 7] = 0x05;
+            replaced += 1;
+        }
+    }
+    if (replaced != 2 || !refusedAs(changed.view(), CertificateError.UnsupportedSignature)) {
+        return Check.fail("an unknown signature algorithm");
+    }
+    return Ok();
+}
+
+@test
+fn x509RefusesUnknownCriticalExtensions() -> Result<void, TestFailure> {
+    // The server's extendedKeyUsage (06 03 55 1d 25, not critical) renamed to id-ce 63, unknown: accepted; then the
+    // basicConstraints (06 03 55 1d 13 01 01 ff, critical) renamed to id-ce 62: refused.
+    let der = certificateDerOf(webServerPem());
+    let d = der.view();
+    var changed = Vector<u8>.withCapacity(d.length)!;
+    changed.extend(d)!;
+    for (i in 0..d.length - 5) {
+        if (d[i] == 0x06 && d[i + 1] == 0x03 && d[i + 2] == 0x55 && d[i + 3] == 0x1d && d[i + 4] == 0x25) {
+            changed[i + 4] = 63;
+        }
+    }
+    if (Certificate.parse(changed.view()).isErr()) {
+        return Check.fail("an unknown extension that is not critical is refused");
+    }
+    for (i in 0..d.length - 5) {
+        if (d[i] == 0x06 && d[i + 1] == 0x03 && d[i + 2] == 0x55 && d[i + 3] == 0x1d && d[i + 4] == 0x13) {
+            changed[i + 4] = 62;
+        }
+    }
+    if (!refusedAs(changed.view(), CertificateError.UnknownCriticalExtension)) {
+        return Check.fail("an unknown critical extension is accepted");
+    }
+    // Two keyUsage extensions: the extendedKeyUsage (id-ce 37), which comes after it, renamed to 15.
+    var twice = Vector<u8>.withCapacity(d.length)!;
+    twice.extend(d)!;
+    for (i in 0..d.length - 5) {
+        if (d[i] == 0x06 && d[i + 1] == 0x03 && d[i + 2] == 0x55 && d[i + 3] == 0x1d && d[i + 4] == 0x25) {
+            twice[i + 4] = 0x0f;
+        }
+    }
+    if (!refusedAs(twice.view(), CertificateError.DuplicateExtension)) {
+        return Check.fail("an extension twice");
+    }
+    return Ok();
+}
+
+@test
+fn x509Times() -> Result<void, TestFailure> {
+    // derTime directly: a leap day, its absence, a time without seconds, and UTCTime's century.
+    let cases: [StringView; 6] = [
+        "170d3234303232393132333435355a",     // UTCTime 240229123455Z
+        "170d3233303232393132333435355a",     // 230229: no 29th
+        "170b323430323239313233345a",         // no seconds
+        "170d3439313233313233353935395a",     // 491231235959Z: 2049
+        "170d3530303130313030303030305a",     // 500101000000Z: 1950
+        "180f32303234303232393132333435355a", // GeneralizedTime 20240229123455Z
+    ];
+    let expected: [i64; 6] = [1709210095, -1, -1, 2524607999, -631152000, 1709210095];
+    for (i in 0..6usize) {
+        let b = unhex(cases[i]);
+        let e = derRead(b.view(), 0, b.length) ?? { return Check.fail("the element"); };
+        let t = derTime(b.view(), e);
+        if ((expected[i] == -1 && t.isSome()) || (expected[i] != -1 && t != Some(expected[i]))) {
+            return Check.fail("a time");
+        }
+    }
+    return Ok();
+}

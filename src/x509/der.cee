@@ -1,0 +1,192 @@
+// A strict DER reader (X.690 §10), for certificates (ADR 0003 §2.3). Unlike pem.cee's lenient reader, taken from
+// cp_tls, it refuses every encoding DER does not allow: an indefinite length, a long form where the short one fits,
+// a length with leading zero bytes, a multi-byte tag. Nothing allocates.
+
+const DER_BOOLEAN: u8 = 0x01;
+const DER_INTEGER: u8 = 0x02;
+const DER_BIT_STRING: u8 = 0x03;
+const DER_OCTET_STRING: u8 = 0x04;
+const DER_NULL: u8 = 0x05;
+const DER_OID: u8 = 0x06;
+const DER_UTF8_STRING: u8 = 0x0c;
+const DER_PRINTABLE_STRING: u8 = 0x13;
+const DER_T61_STRING: u8 = 0x14;
+const DER_IA5_STRING: u8 = 0x16;
+const DER_UTC_TIME: u8 = 0x17;
+const DER_GENERALIZED_TIME: u8 = 0x18;
+const DER_UNIVERSAL_STRING: u8 = 0x1c;
+const DER_BMP_STRING: u8 = 0x1e;
+const DER_SEQUENCE: u8 = 0x30;
+const DER_SET: u8 = 0x31;
+
+/// Where an element lies within a buffer: its tag, its content `start..end`, and `next`, just past it. `at` is where
+/// its tag is, so `at..next` is the whole element.
+struct DerElement {
+    tag: u8;
+    at: usize;
+    start: usize;
+    end: usize;
+    next: usize;
+}
+
+/// The element at `at` within `der[..limit]`; null when it is not DER or runs past the limit.
+fn derRead(der: Slice<u8>, at: usize, limit: usize) -> DerElement? {
+    if (limit > der.length || at >= limit || limit - at < 2) {
+        return null;
+    }
+    let tag = der[at];
+    if ((tag & 0x1f) == 0x1f) {
+        return null; // a tag number of 31 or more: none in X.509
+    }
+    let first = der[at + 1];
+    var length: usize = 0;
+    var start = at + 2;
+    if (first < 0x80) {
+        length = first as usize;
+    } else {
+        let count = (first & 0x7f) as usize;
+        // 0x80 is BER's indefinite length; more than 4 bytes of length is past anything here.
+        if (count == 0 || count > 4 || count > limit - start || der[start] == 0) {
+            return null;
+        }
+        for (i in 0..count) {
+            length = (length << 8) | der[start + i] as usize;
+        }
+        if (length < 0x80) {
+            return null; // the short form fits
+        }
+        start += count;
+    }
+    if (length > limit - start) {
+        return null;
+    }
+    return DerElement { tag: tag, at: at, start: start, end: start + length, next: start + length };
+}
+
+/// The element at `at` within `der[..limit]` if it has tag `tag`; else null.
+fn derExpect(der: Slice<u8>, at: usize, limit: usize, tag: u8) -> DerElement? {
+    let e = derRead(der, at, limit) ?? { return null; };
+    if (e.tag != tag) {
+        return null;
+    }
+    return e;
+}
+
+/// Whether the element's content is the `oid`'s encoded content (without tag and length).
+fn derIsOid(der: Slice<u8>, e: borrow DerElement, oid: Slice<u8>) -> bool {
+    return e.tag == DER_OID && e.end - e.start == oid.length && der[e.start..e.end] == oid;
+}
+
+/// The value of a DER BOOLEAN: 0x00 or 0xff only. Null for anything else.
+fn derBoolean(der: Slice<u8>, e: borrow DerElement) -> bool? {
+    if (e.tag != DER_BOOLEAN || e.end - e.start != 1) {
+        return null;
+    }
+    let v = der[e.start];
+    if (v == 0) {
+        return false;
+    }
+    if (v == 0xff) {
+        return true;
+    }
+    return null;
+}
+
+/// Whether an INTEGER's content is minimal: not empty, and no leading byte that only repeats the next one's sign.
+fn derIntegerIsMinimal(der: Slice<u8>, e: borrow DerElement) -> bool {
+    let n = e.end - e.start;
+    if (e.tag != DER_INTEGER || n == 0) {
+        return false;
+    }
+    if (n > 1) {
+        let a = der[e.start];
+        let b = der[e.start + 1];
+        if ((a == 0 && b < 0x80) || (a == 0xff && b >= 0x80)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// A small non-negative INTEGER's value (below 2^31); null when it is not minimal, negative or larger.
+fn derSmallInteger(der: Slice<u8>, e: borrow DerElement) -> i64? {
+    if (!derIntegerIsMinimal(der, e) || der[e.start] >= 0x80 || e.end - e.start > 4) {
+        return null;
+    }
+    var v: i64 = 0;
+    for (i in e.start..e.end) {
+        v = v * 256 + der[i] as i64;
+    }
+    return v;
+}
+
+/// A BIT STRING's bytes, when its count of unused bits is 0: where they start (after that count). Null otherwise.
+fn derBitStringBytes(der: Slice<u8>, e: borrow DerElement) -> usize? {
+    if (e.tag != DER_BIT_STRING || e.end - e.start < 1 || der[e.start] != 0) {
+        return null;
+    }
+    return e.start + 1;
+}
+
+/// `count` decimal digits at `at`, as a number; null if any is not a digit.
+fn derDigits(der: Slice<u8>, at: usize, count: usize) -> i64? {
+    var v: i64 = 0;
+    for (i in 0..count) {
+        let c = der[at + i];
+        if (c < 0x30 || c > 0x39) {
+            return null;
+        }
+        v = v * 10 + (c - 0x30) as i64;
+    }
+    return v;
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar (Hinnant's days_from_civil).
+fn daysFromCivil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if (month <= 2) year - 1 else year;
+    let era = (if (y >= 0) y else y - 399) / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// Whether `year` is a leap year.
+fn isLeapYear(year: i64) -> bool => (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+
+/// A time of RFC 5280 §4.1.2.5, as seconds since 1970-01-01 UTC: UTCTime `YYMMDDHHMMSSZ` (years 1950 to 2049) or
+/// GeneralizedTime `YYYYMMDDHHMMSSZ`, with seconds and `Z` and no fraction, as DER requires. Null for anything else,
+/// or a date that does not exist.
+fn derTime(der: Slice<u8>, e: borrow DerElement) -> i64? {
+    let n = e.end - e.start;
+    var at = e.start;
+    var year: i64 = 0;
+    if (e.tag == DER_UTC_TIME && n == 13) {
+        let yy = derDigits(der, at, 2) ?? { return null; };
+        year = if (yy >= 50) 1900 + yy else 2000 + yy;
+        at += 2;
+    } else if (e.tag == DER_GENERALIZED_TIME && n == 15) {
+        year = derDigits(der, at, 4) ?? { return null; };
+        at += 4;
+    } else {
+        return null;
+    }
+    let month = derDigits(der, at, 2) ?? { return null; };
+    let day = derDigits(der, at + 2, 2) ?? { return null; };
+    let hour = derDigits(der, at + 4, 2) ?? { return null; };
+    let minute = derDigits(der, at + 6, 2) ?? { return null; };
+    let second = derDigits(der, at + 8, 2) ?? { return null; };
+    if (der[at + 10] != 0x5a) {
+        return null; // 'Z'
+    }
+    let monthDays = [31i64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) {
+        return null;
+    }
+    let most = if (month == 2 && isLeapYear(year)) 29 else monthDays[truncate<usize>(month - 1)];
+    if (day > most) {
+        return null;
+    }
+    return daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
+}

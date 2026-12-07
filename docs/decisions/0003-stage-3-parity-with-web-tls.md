@@ -320,3 +320,8 @@ signing carry the risk.
   - A 2049-bit key, made for the test and signed by OpenSSL, covers PSS's encoding one byte shorter than the
     modulus.
   - The key is built from its modulus and exponent. Reading it from DER comes with the X.509 reader.
+- 2026-12-07: the X.509 reader (§2.3): `src/x509/der.cee`, a strict DER reader, and `src/x509/certificate.cee`.
+  - Its fields, signature verification by an issuer, and the name checks (one leading wildcard label; IP addresses
+    only against the SAN's).
+  - Tested on web_tls's certificates, an RSA CA with an RSA-PSS leaf, and altered DER. The path builder and the
+    chain checks (§2.3) come next.

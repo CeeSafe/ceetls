@@ -70,3 +70,15 @@ Made for these tests with OpenSSL (LibreSSL 3.3.6); `tools/pem_to_cee.py` turns 
 - P-256 keys a, b and c (a in both SEC 1 and PKCS#8);
 - self-signed certificates for `localhost` (key a), `www.example.com` (key b) and `*.example.com` (key c);
 - keys the server refuses: P-256 with explicit curve parameters, P-384, and RSA.
+
+## X.509 certificates
+
+`x509/*.pem`, embedded in `tests/x509_certs.cee` by `tools/x509_certs_to_cee.py`, and read by `tests/x509_tests.cee`:
+
+- `web-*.pem`: web_tls's test certificates, unchanged, from CeeSafe.Web at `ceb684c`, `packages/web_tls/tests/certs/`.
+  They are P-256, except `web-isrg-root-x2.pem`, Let's Encrypt's ISRG Root X2 (P-384, ecdsa-with-SHA384).
+- `rsa-ca.pem`: a 2048-bit RSA CA, self-signed with sha256WithRSAEncryption; `rsa-pss-leaf.pem`: a 3072-bit leaf for
+  `rsa.test` that it signed with RSASSA-PSS over SHA-384 (MGF1 with SHA-384, a 48-byte salt). Both were made with
+  OpenSSL 3.6 (`openssl req -x509`, then `openssl x509 -req -sigopt rsa_padding_mode:pss`); their keys were not
+  kept.
+
