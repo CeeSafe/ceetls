@@ -26,7 +26,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Stage 3's tests made the allocation sweep longer than 30 minutes on Ubuntu's runners.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
