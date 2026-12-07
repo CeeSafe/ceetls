@@ -1,0 +1,58 @@
+// The X.509 writer (src/x509/write.cee): a self-signed P-256 certificate that ceetls's own reader takes, whose
+// signature its own key verifies, and whose times and name come back as written.
+
+fn writerKey() -> P256PrivateKey {
+    var d = [0u8; 32];
+    for (i in 0..32) {
+        d[i] = truncate<u8>(i * 7 + 1);
+    }
+    return P256PrivateKey.fromBytes(d[..]) ?? { panic("the test key"); };
+}
+
+@test
+fn selfSignedCertificateReadsBack() -> Result<void, TestFailure> {
+    let key = writerKey();
+    // 2026-12-06 00:00:00 to 2027-01-05 00:00:00, and a serial with its top bit set (a leading zero byte).
+    let from: i64 = 1796515200;
+    let until: i64 = from + 30 * 86400;
+    let der = selfSignedP256(borrow key, "ceesafe", from, until, 0x80000001)!;
+    let c = match (Certificate.parse(der.view())) {
+        Ok(c) => c,
+        Err(_) => { return Check.fail("ceetls refused its own certificate"); },
+    };
+    Check.isTrue(c.notBefore() == from, "notBefore")?;
+    Check.isTrue(c.notAfter() == until, "notAfter")?;
+    Check.isTrue(c.keyKind() == CertificateKeyKind.P256, "a P-256 key")?;
+    Check.isTrue(c.isSignedBy(borrow c), "signed by its own key")?;
+    var subject = Vector<u8>.create();
+    c.subjectText(mut subject)!;
+    Check.isTrue(subject.view() == "CN=ceesafe".bytes(), "the common name")?;
+    // Another key's certificate is not signed by this one.
+    var other = [0u8; 32];
+    other[31] = 5;
+    let otherKey = P256PrivateKey.fromBytes(other[..]) ?? { return Check.fail("the other key"); };
+    let otherDer = selfSignedP256(borrow otherKey, "ceesafe", from, until, 1)!;
+    let o = Certificate.parse(otherDer.view()).ok() ?? { return Check.fail("the other certificate"); };
+    return Check.isFalse(c.isSignedBy(borrow o), "not signed by another key");
+}
+
+@test
+fn certificateTimesCrossTheCenturies() -> Result<void, TestFailure> {
+    let key = writerKey();
+    // UTCTime ends with 2049; 2050 is GeneralizedTime (RFC 5280 §4.1.2.5).
+    let late: i64 = 2524608000; // 2050-01-01
+    let der = selfSignedP256(borrow key, "x", late - 1, late, 7)!;
+    let c = Certificate.parse(der.view()).ok() ?? { return Check.fail("the certificate"); };
+    Check.isTrue(c.notBefore() == (late - 1), "notBefore")?;
+    Check.isTrue(c.notAfter() == late, "notAfter")?;
+    // The date conversion is the reader's inverse on every day from 1950 to 2100.
+    var day: i64 = -7305;
+    while (day < 47482) {
+        let (y, m, d) = civilFromDays(day);
+        if (daysFromCivil(y, m, d) != day) {
+            return Check.fail("civilFromDays");
+        }
+        day += 1;
+    }
+    return Ok();
+}

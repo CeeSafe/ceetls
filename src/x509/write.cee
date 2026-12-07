@@ -1,0 +1,155 @@
+// A self-signed X.509 certificate for a P-256 key (RFC 5280), the kind WebRTC's DTLS presents (RFC 8827 §6.5) and
+// ADR 0004 §2.6 asks for: version 3, a serial, one common name as both issuer and subject, a validity, the key, and
+// an ECDSA signature with SHA-256. No extensions: the peer checks the certificate's fingerprint, not its fields.
+
+/// ecdsa-with-SHA256 (1.2.840.10045.4.3.2), as an AlgorithmIdentifier.
+const ECDSA_WITH_SHA256_ID: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+/// id-ecPublicKey (1.2.840.10045.2.1) with prime256v1 (1.2.840.10045.3.1.7), as an AlgorithmIdentifier.
+const P256_KEY_ID: [u8; 21] = [
+    0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
+    0x01, 0x07,
+];
+/// id-at-commonName (2.5.4.3).
+const COMMON_NAME_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+
+/// The DER of a self-signed certificate for `key`, naming `commonName` (at most 64 bytes, RFC 5280's ub-common-name),
+/// valid from `notBefore` to `notAfter` (seconds since 1970, from 1950 to 9999), with `serial` as its serial number.
+/// An AllocError when memory runs out; a name or time outside those bounds is the caller's error, and panics.
+public fn selfSignedP256(
+    key: borrow P256PrivateKey,
+    commonName: StringView,
+    notBefore: i64,
+    notAfter: i64,
+    serial: u64,
+) -> Result<Vector<u8>, AllocError> {
+    if (commonName.length == 0 || commonName.length > 64) {
+        panic("selfSignedP256: a common name of 1 to 64 bytes");
+    }
+    var tbs = Vector<u8>.create();
+    // version [0] EXPLICIT v3
+    tbs.extend([0xa0u8, 0x03, 0x02, 0x01, 0x02][..])?;
+    derWriteUnsigned(mut tbs, serial)?;
+    tbs.extend(ECDSA_WITH_SHA256_ID[..])?;
+    var name = Vector<u8>.create();
+    derWriteName(mut name, commonName.bytes())?;
+    tbs.extend(name.view())?;
+    var validity = Vector<u8>.create();
+    derWriteTime(mut validity, notBefore)?;
+    derWriteTime(mut validity, notAfter)?;
+    derWrap(mut tbs, DER_SEQUENCE, validity.view())?;
+    tbs.extend(name.view())?;
+    var spki = Vector<u8>.create();
+    spki.extend(P256_KEY_ID[..])?;
+    let point = key.publicKey().toBytes();
+    var bits = Vector<u8>.withCapacity(66)?;
+    bits.push(0)?; // no unused bits
+    bits.extend(point[..])?;
+    derWrap(mut spki, DER_BIT_STRING, bits.view())?;
+    derWrap(mut tbs, DER_SEQUENCE, spki.view())?;
+
+    var body = Vector<u8>.create();
+    derWrap(mut body, DER_SEQUENCE, tbs.view())?;
+    let raw = key.signSha256(Sha256.of(body.view()));
+    var signature = [0u8; 72];
+    let length = P256.signatureToDer(raw[..], mut signature[..]) ?? { panic("an ECDSA signature is 64 bytes"); };
+    body.extend(ECDSA_WITH_SHA256_ID[..])?;
+    var signatureBits = Vector<u8>.withCapacity(length + 1)?;
+    signatureBits.push(0)?;
+    signatureBits.extend(signature[..length])?;
+    derWrap(mut body, DER_BIT_STRING, signatureBits.view())?;
+    var out = Vector<u8>.create();
+    derWrap(mut out, DER_SEQUENCE, body.view())?;
+    return Ok(out);
+}
+
+/// Appends a DER length.
+fn derWriteLength(out: borrow mut Vector<u8>, length: usize) -> Result<void, AllocError> {
+    if (length < 0x80) {
+        out.push(truncate<u8>(length))?;
+    } else if (length < 0x100) {
+        out.push(0x81)?;
+        out.push(truncate<u8>(length))?;
+    } else {
+        out.push(0x82)?; // a certificate here is far below 64 KiB
+        out.push(truncate<u8>(length >> 8))?;
+        out.push(truncate<u8>(length))?;
+    }
+    return Ok();
+}
+
+/// Appends `tag`, the length of `content`, and `content`.
+fn derWrap(out: borrow mut Vector<u8>, tag: u8, content: Slice<u8>) -> Result<void, AllocError> {
+    out.push(tag)?;
+    derWriteLength(mut out, content.length)?;
+    out.extend(content)?;
+    return Ok();
+}
+
+/// Appends a positive INTEGER, minimal: no leading zero byte unless the next byte's top bit is set.
+fn derWriteUnsigned(out: borrow mut Vector<u8>, value: u64) -> Result<void, AllocError> {
+    var bytes = [0u8; 9];
+    bytes[1..].writeBE(0, value);
+    var at: usize = 0;
+    while (at < 8 && bytes[at] == 0 && bytes[at + 1] < 0x80) {
+        at += 1;
+    }
+    return derWrap(mut out, DER_INTEGER, bytes[at..]);
+}
+
+/// Appends a Name of one RDN, the common name, as a UTF8String.
+fn derWriteName(out: borrow mut Vector<u8>, commonName: Slice<u8>) -> Result<void, AllocError> {
+    var attribute = Vector<u8>.create();
+    attribute.extend(COMMON_NAME_OID[..])?;
+    derWrap(mut attribute, DER_UTF8_STRING, commonName)?;
+    var pair = Vector<u8>.create();
+    derWrap(mut pair, DER_SEQUENCE, attribute.view())?;
+    var set = Vector<u8>.create();
+    derWrap(mut set, DER_SET, pair.view())?;
+    return derWrap(mut out, DER_SEQUENCE, set.view());
+}
+
+/// Appends a time as RFC 5280 §4.1.2.5 requires: UTCTime through 2049, GeneralizedTime from 2050.
+fn derWriteTime(out: borrow mut Vector<u8>, seconds: i64) -> Result<void, AllocError> {
+    let days = (if (seconds >= 0) seconds else seconds - 86399) / 86400;
+    let inDay = seconds - days * 86400;
+    let (year, month, day) = civilFromDays(days);
+    if (year < 1950 || year > 9999) {
+        panic("derWriteTime: a year from 1950 to 9999");
+    }
+    var text = Vector<u8>.withCapacity(15)?;
+    let utc = year < 2050;
+    if (utc) {
+        derDigitsOut(mut text, year % 100)?;
+    } else {
+        derDigitsOut(mut text, year / 100)?;
+        derDigitsOut(mut text, year % 100)?;
+    }
+    derDigitsOut(mut text, month)?;
+    derDigitsOut(mut text, day)?;
+    derDigitsOut(mut text, inDay / 3600)?;
+    derDigitsOut(mut text, inDay % 3600 / 60)?;
+    derDigitsOut(mut text, inDay % 60)?;
+    text.push(0x5a)?; // Z
+    return derWrap(mut out, if (utc) DER_UTC_TIME else DER_GENERALIZED_TIME, text.view());
+}
+
+/// Appends two decimal digits of `n` (0 to 99).
+fn derDigitsOut(out: borrow mut Vector<u8>, n: i64) -> Result<void, AllocError> {
+    out.push(truncate<u8>(0x30 + n / 10))?;
+    out.push(truncate<u8>(0x30 + n % 10))?;
+    return Ok();
+}
+
+/// The date of a day counted from 1970-01-01 (Hinnant's civil_from_days, the inverse of `daysFromCivil`).
+fn civilFromDays(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = (if (z >= 0) z else z - 146096) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if (mp < 10) mp + 3 else mp - 9;
+    let year = yoe + era * 400 + (if (month <= 2) 1 else 0);
+    return (year, month, day);
+}
