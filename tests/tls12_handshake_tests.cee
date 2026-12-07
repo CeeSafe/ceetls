@@ -212,11 +212,18 @@ fn replayEntropy12(tag: u8) -> Vector<u8> {
     return bytes;
 }
 
+/// web_tls's P-256 server certificate: running out of memory as an AllocError, for the allocation sweep.
+fn webServerConfig() -> Result<ServerConfig, AllocError> {
+    return match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(c) => Ok(c),
+        Err(TlsSetupError.OutOfMemory) => Err(AllocError.OutOfMemory),
+        Err(_) => panic("the server's certificate"),
+    };
+}
+
 /// The P-256 server with replayed randomness, ALPN and a fixed clock.
 fn replayed12Server() -> ServerConfig {
-    var s = ServerConfig.create(webServerPem().bytes(), webServerKey().bytes()).ok() ?? {
-        panic("the server's certificate");
-    };
+    var s = webServerConfig()!;
     s.replayEntropy = replayEntropy12(0x5a);
     s.clockMillis = 1800000000000;
     if (!s.setAlpn(["http/1.1"][..])!) {
