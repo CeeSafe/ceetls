@@ -1,0 +1,112 @@
+// RSA verification beyond Wycheproof's sets (wycheproof_rsa_*.cee): a 2049-bit modulus, whose PSS encoding is one
+// byte shorter than the modulus (RFC 8017 §9.1.2: emLen = ⌈(modBits - 1) / 8⌉), with signatures made by OpenSSL 3
+// (`openssl dgst -sign`, PSS with a 32-byte salt over SHA-256, and PKCS#1 v1.5 over SHA-384) of "ceetls"; and keys and
+// signatures that are refused.
+
+const RSA_2049_N: StringView =
+    "01812368b9ce35d64e3190b0dee35028aee78578f4b3773f79b05f084e4c96770cd665e3ddd65406629a9f48e7185b4086d950d0d1b675c589b3f7a5b4d686f1fae0f5e3e2e82fe2b14bfcff4c15c1cb73025a6aafc395449f169c6188fbff27f82c0f8f05e3397fbceb60a852fa1fb73c0785185c1d90d6a77f10f0816e5a02c2a9f03af7ce5766f4bd5ea78c7cf168c24c2731020a7df0227f6116fc0c6f57191b4a2047135e1dd382a03e76f85cd6e6dbac7d51f474fbccac0c60008c4f731a5b41ce0d97e4cfcb65a9eb7c0e84c545303bd9a357de22355e0d9e179a6068f9b414f3aecd0b396d660806f6a0a29e9f26e45510039518afda5bcd181b98ae49";
+
+fn rsa2049() -> RsaPublicKey {
+    let n = unhex(RSA_2049_N);
+    let e = unhex("010001");
+    return RsaPublicKey.fromComponents(n.view(), e.view()) ?? { panic("the key"); };
+}
+
+@test
+fn rsaPssWithAShortEncoding() -> Result<void, TestFailure> {
+    let key = rsa2049();
+    if (key.modulusBits() != 2049 || key.modulusLength() != 257) {
+        return Check.fail("the modulus's size");
+    }
+    let digest = Sha256.of("ceetls".bytes());
+    var sig = unhex(
+        "00b92730e2e7693b6c8bc8c2cd5f7fe3a9956dddfe07ec638a49ec22e1d08135546b6b6be578658fe1569fcabfde70df6ef570724d1017c97f5711bcbd07c49227e4ca66d79e8c7dc28a4f877ec4f064d76b296aa3b699c2bea8d5267241b8f9ec81932e3d35f5c28ad4fb09a3aaf0d533b6a3941f5960604ab7f8b786d64fd6cf4b012d07f79d9686f035465e7470f487afb282451804305648a4b82daec50be5ffde5f602f2cb5517dce57440956494cd6835cfcab6c352073a58d1a30fe5db9b63735024e9d8c9165f6a133d96004d86da3b92174b6fd1c5b3faf8fced73f07160af0c7127ff7d0501205cea2f7d7dcd98554c589971096f688641e9affc066",
+    );
+    if (!key.verifyPss(RsaHash.Sha256, digest[..], sig.view(), 32)) {
+        return Check.fail("OpenSSL's PSS signature is refused");
+    }
+    if (key.verifyPss(RsaHash.Sha256, digest[..], sig.view(), 31)) {
+        return Check.fail("accepted with another salt length");
+    }
+    let other = Sha256.of("ceetlS".bytes());
+    if (key.verifyPss(RsaHash.Sha256, other[..], sig.view(), 32)) {
+        return Check.fail("accepted for another message");
+    }
+    sig[100] = sig[100] ^ 1;
+    if (key.verifyPss(RsaHash.Sha256, digest[..], sig.view(), 32)) {
+        return Check.fail("a changed signature is accepted");
+    }
+    return Ok();
+}
+
+@test
+fn rsaPkcs1WithAnOddModulus() -> Result<void, TestFailure> {
+    let key = rsa2049();
+    let digest = Sha384.of("ceetls".bytes());
+    var sig = unhex(
+        "000d67aa188ea24b37a32ba02037bf70c335d7b0e85f6a2e235dcc19492fb777c2bf24b03101f30bff5939374253ab5de8ae6631dbbbc8cb99bc8c2c831ebe8724a927f1d677c2dcdcaa43531d153aec0774da21dbab2fe0c525bb66dd35afcd68745720be571ed9d909db9d48915150c9d806d89408805a675c4b1140cc38a4d82db87a0db34cc3050503ecca01aa553090a373cac5ff197225af810f84c287d63c1cd74ce1f7ed2017924c6b5dbe6f9fe4debce588956b6c90ffd6eaf60b52c1b5d29fcf3756028d7cf59e108e054bbe92266ea662d9bfbf8a696c74a865e4b1944475108327aabcdf40d0b6d4714be4e2c744f3e8086259b63d33afb10194b7",
+    );
+    if (!key.verifyPkcs1(RsaHash.Sha384, digest[..], sig.view())) {
+        return Check.fail("OpenSSL's PKCS#1 v1.5 signature is refused");
+    }
+    let wrong = Sha256.of("ceetls".bytes());
+    if (key.verifyPkcs1(RsaHash.Sha256, wrong[..], sig.view())) {
+        return Check.fail("accepted under another hash");
+    }
+    // One byte short, and one byte longer with a leading zero: a signature is exactly k bytes.
+    if (key.verifyPkcs1(RsaHash.Sha384, digest[..], sig.view()[1..])) {
+        return Check.fail("a short signature is accepted");
+    }
+    var longer = Vector<u8>.withCapacity(sig.length + 1)!;
+    longer.push(0)!;
+    longer.extend(sig.view())!;
+    if (key.verifyPkcs1(RsaHash.Sha384, digest[..], longer.view())) {
+        return Check.fail("a long signature is accepted");
+    }
+    return Ok();
+}
+
+@test
+fn rsaRefusesBadKeys() -> Result<void, TestFailure> {
+    let n = unhex(RSA_2049_N);
+    let e = unhex("010001");
+    // An even modulus, a modulus below 2048 bits, and over 8192.
+    var even = unhex(RSA_2049_N);
+    even[even.length - 1] = even[even.length - 1] ^ 1;
+    if (RsaPublicKey.fromComponents(even.view(), e.view()).isSome()) {
+        return Check.fail("an even modulus is accepted");
+    }
+    if (RsaPublicKey.fromComponents(n.view()[2..], e.view()).isSome()) {
+        return Check.fail("a modulus of 2040 bits is accepted");
+    }
+    let big = repeated(0xff, 1025);
+    if (RsaPublicKey.fromComponents(big.view(), e.view()).isSome()) {
+        return Check.fail("a modulus of 8200 bits is accepted");
+    }
+    // Exponents: 1, even, and wider than 64 bits.
+    let one = unhex("01");
+    let even2 = unhex("010000");
+    let wide = unhex("010000000000000001");
+    if (RsaPublicKey.fromComponents(n.view(), one.view()).isSome() ||
+        RsaPublicKey.fromComponents(n.view(), even2.view()).isSome() ||
+        RsaPublicKey.fromComponents(n.view(), wide.view()).isSome()) {
+        return Check.fail("a bad exponent is accepted");
+    }
+    // Leading zeros are allowed.
+    let padded = unhex("0000010001");
+    if (RsaPublicKey.fromComponents(n.view(), padded.view()).isNull()) {
+        return Check.fail("an exponent with leading zeros is refused");
+    }
+    return Ok();
+}
+
+@test
+fn rsaRefusesASignatureNotBelowN() -> Result<void, TestFailure> {
+    let key = rsa2049();
+    let n = unhex(RSA_2049_N);
+    let digest = Sha256.of("ceetls".bytes());
+    if (key.verifyPss(RsaHash.Sha256, digest[..], n.view(), 32)) {
+        return Check.fail("n as a signature is accepted");
+    }
+    return Ok();
+}

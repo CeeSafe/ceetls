@@ -31,7 +31,8 @@ public enum TlsSetupError {
     UnsupportedKey,
     /// The leaf is malformed, its key is not P-256, or it is not the key's public key.
     BadCertificate,
-    /// The name is empty, too long, or a wildcard other than a leading "*.".
+    /// The name is empty, too long, or not a host name: letters, digits, hyphens and dots, after one leading "*." at
+    /// most.
     BadName,
     OutOfMemory,
 }
@@ -121,6 +122,8 @@ public struct ServerConfig {
     /// The SNI table: exact names, then `*.` ones; an unknown name gets `certificate`.
     names: Vector<NamedKey>;
     alpn: Vector<Vector<u8>>;
+    /// With no protocol in common, go on without ALPN instead of refusing with no_application_protocol.
+    alpnFallback: bool;
     suites: Vector<CipherSuite>;
     /// The key exchange groups, the server's preference first: x25519, then secp256r1.
     groups: Vector<u16>;
@@ -142,6 +145,16 @@ public struct ServerConfig {
     replayCookie: Vector<u8>;
     /// What the replayed ticket stands for, when a client offers it back (RFC 8448 §4 offers §3's).
     replayTicketState: TicketState?;
+    /// Client certificates (ADR 0003 §2.6): CLIENT_AUTH_NONE, _REQUEST or _REQUIRE, and the roots a client's chain
+    /// must reach.
+    clientAuth: u8;
+    /// Connections keep their secrets as key log lines (`ServerConnection.takeKeyLog`).
+    keyLogging: bool;
+    clientRoots: TrustStore;
+    /// The trace tests: the client's RSA key (modulus, exponent) in place of a chain, and the signature schemes of
+    /// the CertificateRequest (RFC 8448 §6 lists fifteen).
+    replayClientKey: Vector<Vector<u8>>;
+    replayRequestSchemes: Vector<u16>;
 
     /// A server with a P-256 key and its certificate chain (DER, the leaf first).
     public fn withP256(chain: Slice<Vector<u8>>, key: P256PrivateKey) -> Result<ServerConfig, AllocError> {
@@ -183,8 +196,15 @@ public struct ServerConfig {
         let bytes = name.bytes();
         let wildcard = bytes.length > 2 && bytes[0] == 0x2a && bytes[1] == 0x2e;
         let host = if (wildcard) bytes[2..] else bytes;
-        if (host.length == 0 || host.length > 253 || host.indexOf("*".bytes()).isSome()) {
+        if (host.length == 0 || host.length > 253) {
             return Err(TlsSetupError.BadName);
+        }
+        // A host name's characters only: letters, digits, hyphens and dots.
+        for (b in host) {
+            let letter = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a);
+            if (!letter && !(b >= 0x30 && b <= 0x39) && b != 0x2d && b != 0x2e) {
+                return Err(TlsSetupError.BadName);
+            }
         }
         let certified = certifiedFromPem(chainPem, keyPem)?;
         let lowered = setupMemory(lowerName(host))?;
@@ -244,6 +264,7 @@ public struct ServerConfig {
             certificate: certificate,
             names: Vector<NamedKey>.create(),
             alpn: Vector<Vector<u8>>.create(),
+            alpnFallback: false,
             suites: suites,
             groups: preference,
             advertisedGroups: groups,
@@ -257,7 +278,34 @@ public struct ServerConfig {
             replayTicket: Vector<u8>.create(),
             replayCookie: Vector<u8>.create(),
             replayTicketState: null,
+            clientAuth: CLIENT_AUTH_NONE,
+            keyLogging: false,
+            clientRoots: TrustStore.create(),
+            replayClientKey: Vector<Vector<u8>>.create(),
+            replayRequestSchemes: Vector<u16>.create(),
         });
+    }
+
+    /// Asks every client for a certificate whose chain reaches one of the roots in `rootsPem` (those ceetls cannot
+    /// use are skipped), with clientAuth when it has extendedKeyUsage; a client without one is refused with
+    /// certificate_required. How many roots were added; an error, and nothing changed, for none.
+    public fn requireClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<usize, CertificateError> =>
+        this.askClientCertificates(rootsPem, CLIENT_AUTH_REQUIRE);
+
+    /// As `requireClientCertificates`, except that a client without a certificate goes on anonymously. One that
+    /// sends a chain that does not verify is still refused.
+    public fn requestClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<usize, CertificateError> =>
+        this.askClientCertificates(rootsPem, CLIENT_AUTH_REQUEST);
+
+    fn askClientCertificates(borrow mut this, rootsPem: Slice<u8>, mode: u8) -> Result<usize, CertificateError> {
+        var roots = TrustStore.create();
+        let n = roots.addPem(rootsPem, true)?;
+        if (n == 0) {
+            return Err(CertificateError.Malformed);
+        }
+        this.clientRoots = roots;
+        this.clientAuth = mode;
+        return Ok(n);
     }
 
     /// A new ticket key; tickets sealed under the one before still open until the next rotation.
@@ -295,6 +343,7 @@ public struct ServerConfig {
             certificate: this.certificate.copy()?,
             names: names,
             alpn: copyAll(this.alpn.view())?,
+            alpnFallback: this.alpnFallback,
             suites: suites,
             groups: copyU16(this.groups.view())?,
             advertisedGroups: copyU16(this.advertisedGroups.view())?,
@@ -308,6 +357,11 @@ public struct ServerConfig {
             replayTicket: copyBytes(this.replayTicket.view())?,
             replayCookie: copyBytes(this.replayCookie.view())?,
             replayTicketState: ticketState,
+            clientAuth: this.clientAuth,
+            keyLogging: this.keyLogging,
+            clientRoots: this.clientRoots.copy().ok() ?? { return Err(AllocError.OutOfMemory); },
+            replayClientKey: copyAll(this.replayClientKey.view())?,
+            replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
         });
     }
 
@@ -315,22 +369,7 @@ public struct ServerConfig {
     /// ("TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"). False, and nothing changed, for a name it does not
     /// have, a repeated one, or none.
     public fn setCipherSuites13(borrow mut this, names: StringView) -> Result<bool, AllocError> {
-        var chosen = Vector<CipherSuite>.create();
-        for (name in names.split(":")) {
-            let suite = if (name == "TLS_AES_128_GCM_SHA256") CipherSuite.Aes128GcmSha256
-                else if (name == "TLS_AES_256_GCM_SHA384") CipherSuite.Aes256GcmSha384
-                else if (name == "TLS_CHACHA20_POLY1305_SHA256") CipherSuite.ChaCha20Poly1305Sha256
-                else { return Ok(false); };
-            for (c in chosen.view()) {
-                if (suiteCode(c) == suiteCode(suite)) {
-                    return Ok(false);
-                }
-            }
-            chosen.push(suite)?;
-        }
-        if (chosen.length == 0) {
-            return Ok(false);
-        }
+        let chosen = suitesNamed(names)? ?? { return Ok(false); };
         this.suites = chosen;
         return Ok(true);
     }
@@ -345,6 +384,19 @@ public struct ServerConfig {
             return this.clockMillis;
         }
         return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+
+    /// Whether connections keep their TLS secrets as key log lines (NSS's format), for `takeKeyLog`: for tests and
+    /// debugging only, since the lines decrypt the connection.
+    public fn setKeyLogging(borrow mut this, on: bool) {
+        this.keyLogging = on;
+    }
+
+    /// Whether a client that offers ALPN but none of the server's protocols is let in without one, as servers on
+    /// OpenSSL do (web_tls among them), rather than refused with no_application_protocol as RFC 7301 §3.2 says.
+    /// Off at first.
+    public fn setAlpnFallback(borrow mut this, on: bool) {
+        this.alpnFallback = on;
     }
 
     /// The application protocols the server speaks, its preference first ("h2", "http/1.1"): it chooses the first
@@ -365,6 +417,33 @@ public struct ServerConfig {
         return Ok(true);
     }
 }
+
+/// The TLS 1.3 suites named in `names`, OpenSSL's names separated by colons; null for a name it does not have, a
+/// repeated one, or none.
+fn suitesNamed(names: StringView) -> Result<Vector<CipherSuite>?, AllocError> {
+    var chosen = Vector<CipherSuite>.create();
+    for (name in names.split(":")) {
+        let suite = if (name == "TLS_AES_128_GCM_SHA256") CipherSuite.Aes128GcmSha256
+            else if (name == "TLS_AES_256_GCM_SHA384") CipherSuite.Aes256GcmSha384
+            else if (name == "TLS_CHACHA20_POLY1305_SHA256") CipherSuite.ChaCha20Poly1305Sha256
+            else { return Ok(null); };
+        for (c in chosen.view()) {
+            if (suiteCode(c) == suiteCode(suite)) {
+                return Ok(null);
+            }
+        }
+        chosen.push(suite)?;
+    }
+    if (chosen.length == 0) {
+        return Ok(null);
+    }
+    return Ok(chosen);
+}
+
+/// ServerConfig.clientAuth's values.
+const CLIENT_AUTH_NONE: u8 = 0;
+const CLIENT_AUTH_REQUEST: u8 = 1;
+const CLIENT_AUTH_REQUIRE: u8 = 2;
 
 fn freshTicketKey() -> [u8; 32] {
     var key = [0u8; 32];

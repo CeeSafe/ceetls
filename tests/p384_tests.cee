@@ -1,0 +1,107 @@
+// P-384: RFC 6979 §A.2.6's key and its deterministic SHA-384 signatures of "sample" and "test"; verification of
+// them and of changed ones; the DER encoding both ways; ECDH agreeing from both sides. Wycheproof's P-384 sets are
+// in wycheproof_p384.cee.
+
+/// RFC 6979 §A.2.6's private key.
+fn p384Rfc6979Key() -> P384PrivateKey {
+    let x = unhex(
+        "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5",
+    );
+    return P384PrivateKey.fromBytes(x.view()) ?? { panic("the key"); };
+}
+
+@test
+fn p384Rfc6979PublicKey() -> Result<void, TestFailure> {
+    let key = p384Rfc6979Key();
+    let pub = key.publicKey().toBytes();
+    return expectHex(
+        pub[..],
+        "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720",
+    );
+}
+
+/// The signature of SHA-384(`message`) under RFC 6979's key is `hex`, and the public key accepts it, raw and as
+/// DER, and refuses it with a bit changed.
+fn p384SignsAs(message: StringView, hex: StringView) -> Result<void, TestFailure> {
+    let key = p384Rfc6979Key();
+    let digest = Sha384.of(message.bytes());
+    var signature = key.signSha384(digest);
+    expectHex(signature[..], hex)?;
+    let pub = key.publicKey();
+    if (!pub.verify(digest[..], signature[..])) {
+        return Check.fail("the signature is refused");
+    }
+    var der = [0u8; 104];
+    let length = P384.signatureToDer(signature[..], mut der[..]) ?? {
+        return Check.fail("no DER");
+    };
+    if (!pub.verifyDer(digest[..], der[..length])) {
+        return Check.fail("the DER signature is refused");
+    }
+    let back = P384.signatureFromDer(der[..length]) ?? { return Check.fail("DER not read back"); };
+    expectHex(back[..], hex)?;
+    signature[95] = signature[95] ^ 1;
+    if (pub.verify(digest[..], signature[..])) {
+        return Check.fail("a changed signature is accepted");
+    }
+    let other = Sha384.of("other".bytes());
+    signature[95] = signature[95] ^ 1;
+    if (pub.verify(other[..], signature[..])) {
+        return Check.fail("the signature is accepted for another message");
+    }
+    return Ok();
+}
+
+@test
+fn p384Rfc6979Sample() -> Result<void, TestFailure> {
+    return p384SignsAs(
+        "sample",
+        "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8",
+    );
+}
+
+@test
+fn p384Rfc6979Test() -> Result<void, TestFailure> {
+    return p384SignsAs(
+        "test",
+        "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023dbddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5",
+    );
+}
+
+@test
+fn p384EcdhAgrees() -> Result<void, TestFailure> {
+    let a = P384PrivateKey.generate() ?? { return Check.fail("no random source"); };
+    let b = P384PrivateKey.generate() ?? { return Check.fail("no random source"); };
+    let aPub = a.publicKey().toBytes();
+    let bPub = b.publicKey().toBytes();
+    let aPeer = P384PublicKey.fromBytes(bPub[..]) ?? { return Check.fail("b's key refused"); };
+    let bPeer = P384PublicKey.fromBytes(aPub[..]) ?? { return Check.fail("a's key refused"); };
+    let s1 = a.sharedSecret(aPeer);
+    let s2 = b.sharedSecret(bPeer);
+    if (!ConstantTime.equal(s1[..], s2[..])) {
+        return Check.fail("the secrets differ");
+    }
+    return Ok();
+}
+
+@test
+fn p384RefusesBadKeys() -> Result<void, TestFailure> {
+    let zero = [0u8; 48];
+    if (P384PrivateKey.fromBytes(zero[..]).isSome()) {
+        return Check.fail("a zero scalar is accepted");
+    }
+    // n itself.
+    let n = unhex(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    );
+    if (P384PrivateKey.fromBytes(n.view()).isSome()) {
+        return Check.fail("n is accepted");
+    }
+    let key = p384Rfc6979Key();
+    var pub = key.publicKey().toBytes();
+    pub[96] = pub[96] ^ 1; // off the curve
+    if (P384PublicKey.fromBytes(pub[..]).isSome()) {
+        return Check.fail("a point off the curve is accepted");
+    }
+    return Ok();
+}

@@ -36,6 +36,8 @@ public enum TlsError {
     /// The peer sent this alert (its code).
     PeerAlert(u8),
     OutOfMemory,
+    /// The peer's certificate chain was refused, for this reason; the alert for it was sent.
+    PeerCertificate(ChainError),
     /// The connection is closed: by an error before, or by `close`.
     Closed,
 }
@@ -50,6 +52,8 @@ public enum TlsEvent {
 enum ServerState {
     ExpectClientHello,
     ExpectSecondClientHello,
+    ExpectClientCertificate,
+    ExpectClientCertificateVerify,
     ExpectFinished,
     Connected,
     Closed,
@@ -95,6 +99,11 @@ public struct ServerConnection {
     earlySkipped: usize;
     retryPrefix: Vector<u8>; // after a HelloRetryRequest: message_hash and the HelloRetryRequest, for binders
     peerClosed: bool;        // the peer sent close_notify: its later input is ignored (§6.1), the server may still write
+    sentClose: bool;         // this side sent close_notify: it writes nothing more, and may still read (§6.1)
+    clientRandom: [u8; 32];  // for the key log
+    keyLog: Vector<u8>;
+    certificateRequested: bool;
+    clientChain: Vector<Vector<u8>>; // the client's certificates (DER, the leaf first); its leaf after a resumption
     failure: TlsError?;
 
     /// A connection that waits for a ClientHello.
@@ -141,6 +150,11 @@ public struct ServerConnection {
             earlySkipped: 0,
             retryPrefix: Vector<u8>.create(),
             peerClosed: false,
+            sentClose: false,
+            clientRandom: [0u8; 32],
+            keyLog: Vector<u8>.create(),
+            certificateRequested: false,
+            clientChain: Vector<Vector<u8>>.create(),
             failure: null,
         };
     }
@@ -201,7 +215,7 @@ public struct ServerConnection {
     /// Seals application data for the peer, in records of at most the peer's limit. Only once the handshake is
     /// done.
     public fn write(borrow mut this, data: Slice<u8>) -> Result<void, TlsError> {
-        if (this.failure.isSome() || this.isClosed()) {
+        if (this.failure.isSome() || this.isClosed() || this.sentClose) {
             return Err(TlsError.Closed);
         }
         match (this.state) {
@@ -219,10 +233,24 @@ public struct ServerConnection {
 
     /// Sends close_notify; the connection takes no more data either way.
     public fn close(borrow mut this) {
-        if (!this.isClosed() && this.failure.isNull()) {
+        if (!this.isClosed() && this.failure.isNull() && !this.sentClose) {
             let _ = this.sendAlert(AlertDescription.CloseNotify);
         }
-        this.state = ServerState.Closed;
+        this.sentClose = true;
+        // Connected, only the writing ends: the peer's records still read, until its own close_notify (§6.1). During
+        // the handshake, the connection ends.
+        match (this.state) {
+            ServerState.Connected => {}
+            _ => { this.state = ServerState.Closed; }
+        }
+    }
+
+    /// Appends the key log lines the connection has made since the last call, when its configuration logs keys
+    /// (`setKeyLogging`): NSS's format, for SSLKEYLOGFILE.
+    public fn takeKeyLog(borrow mut this, into: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        into.extend(this.keyLog.view())?;
+        this.keyLog.clear();
+        return Ok();
     }
 
     public fn isHandshakeDone(borrow this) -> bool => match (this.state) {
@@ -244,6 +272,10 @@ public struct ServerConnection {
     /// Whether the handshake resumed a session with a ticket.
     public fn resumed(borrow this) -> bool => this.pskAccepted;
 
+    /// The client's certificates (DER, the leaf first), verified; none for an anonymous client. After a resumption,
+    /// the leaf of the connection that issued the ticket.
+    public fn peerCertificates(borrow this) -> Slice<Vector<u8>> => this.clientChain.view();
+
     /// The error that closed the connection, if one did.
     public fn error(borrow this) -> TlsError? => match (this.failure) {
         Some(e) => Some(e),
@@ -256,6 +288,7 @@ public struct ServerConnection {
     fn fail(borrow mut this, e: TlsError) -> Result<void, TlsError> {
         match (e) {
             TlsError.Alert(a) => { let _ = this.sendAlert(a); }
+            TlsError.PeerCertificate(c) => { let _ = this.sendAlert(chainAlert(c)); }
             TlsError.OutOfMemory => { let _ = this.sendAlert(AlertDescription.InternalError); }
             _ => {}
         }
@@ -472,6 +505,7 @@ public struct ServerConnection {
             let limit = match (this.state) {
                 ServerState.ExpectClientHello => HANDSHAKE_INPUT_MAX,
                 ServerState.ExpectSecondClientHello => HANDSHAKE_INPUT_MAX,
+                ServerState.ExpectClientCertificate => HANDSHAKE_INPUT_MAX,
                 _ => HANDSHAKE_MESSAGE_MAX,
             };
             if (length > limit) {
@@ -513,6 +547,20 @@ public struct ServerConnection {
                 this.handleClientHello(message)?;
                 Ok(true)
             }
+            ServerState.ExpectClientCertificate => {
+                if (kind != HANDSHAKE_CERTIFICATE) {
+                    return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+                }
+                this.handleClientCertificate(message)?;
+                Ok(false)
+            }
+            ServerState.ExpectClientCertificateVerify => {
+                if (kind != HANDSHAKE_CERTIFICATE_VERIFY) {
+                    return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+                }
+                this.handleClientCertificateVerify(message)?;
+                Ok(false)
+            }
             ServerState.ExpectFinished => {
                 if (kind != HANDSHAKE_FINISHED) {
                     return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
@@ -540,6 +588,7 @@ public struct ServerConnection {
         };
         let config = this.config.clone();
         let c = config.get();
+        this.clientRandom = ch.random;
 
         // The suite: the server's first that the client offers. After a HelloRetryRequest, the same one.
         var chosen: CipherSuite? = null;
@@ -634,13 +683,19 @@ public struct ServerConnection {
                 let state = memory(ticketOf(c, ch.pskIdentities[i].identity.view()))?;
                 match (state) {
                     Some(t) => {
-                        if (ticketUsable(t, suite, ch.serverName.view(), now) &&
+                        // A ticket from an anonymous connection does not resume where a certificate is required.
+                        let identified = c.clientAuth != CLIENT_AUTH_REQUIRE || t.peerCertificate.length > 0;
+                        if (identified && ticketUsable(t, suite, ch.serverName.view(), now) &&
                             binderMatches(
                                 t.psk.view(), this.retryPrefix.view(), message[..ch.bindersAt],
                                 ch.binders[i].view(),
                             )) {
                             psk = t.psk.clone();
                             pskIndex = i;
+                            this.clientChain.clear();
+                            if (t.peerCertificate.length > 0) {
+                                memory(this.clientChain.push(memory(copyBytes(t.peerCertificate.view()))?))?;
+                            }
                         }
                     }
                     null => {}
@@ -650,7 +705,7 @@ public struct ServerConnection {
         }
         this.pskAccepted = psk.isSome();
         let certified = c.certificateFor(ch.serverName.view());
-        let scheme = if (certified.key.isSome()) SCHEME_ECDSA_SECP256R1_SHA256 else certified.replayScheme;
+        let scheme = signingScheme(certified);
         if (!this.pskAccepted) {
             if (!ch.hasSchemes) {
                 return Err(TlsError.Alert(AlertDescription.MissingExtension));
@@ -671,7 +726,7 @@ public struct ServerConnection {
                     }
                 }
             }
-            if (this.chosenAlpn.length == 0) {
+            if (this.chosenAlpn.length == 0 && !c.alpnFallback) {
                 return Err(TlsError.Alert(AlertDescription.NoApplicationProtocol));
             }
         }
@@ -774,6 +829,11 @@ public struct ServerConnection {
         let helloHash = this.transcript.current();
         this.clientHandshakeSecret = this.schedule.derive("c hs traffic", helloHash.view());
         let serverHandshakeSecret = this.schedule.derive("s hs traffic", helloHash.view());
+        if (this.config.get().keyLogging) {
+            let theirs = this.clientRandom;
+            logKey(mut this.keyLog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", theirs[..], this.clientHandshakeSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_HANDSHAKE_TRAFFIC_SECRET", theirs[..], serverHandshakeSecret.view())?;
+        }
         this.writing = RecordProtection.create(suite, serverHandshakeSecret.view());
         this.reading = RecordProtection.create(suite, this.clientHandshakeSecret.view());
 
@@ -816,8 +876,35 @@ public struct ServerConnection {
         let eeEnd = flight.bytes.length;
         this.transcript.update(flight.bytes.view()[..eeEnd]);
 
+        // A CertificateRequest (§4.3.2), in a full handshake, listing the schemes the server verifies.
+        if (!this.pskAccepted && c.clientAuth != CLIENT_AUTH_NONE) {
+            this.certificateRequested = true;
+            memory(flight.u8(HANDSHAKE_CERTIFICATE_REQUEST))?;
+            let crAt = memory(flight.open(3))?;
+            memory(flight.u8(0))?;
+            let crExts = memory(flight.open(2))?;
+            memory(flight.u16(EXT_SIGNATURE_ALGORITHMS))?;
+            let sa = memory(flight.open(2))?;
+            let list = memory(flight.open(2))?;
+            if (c.replayRequestSchemes.length > 0) {
+                for (asked in c.replayRequestSchemes.view()) {
+                    memory(flight.u16(asked))?;
+                }
+            } else {
+                for (asked in VERIFY_SCHEMES) {
+                    memory(flight.u16(asked))?;
+                }
+            }
+            flight.close(list, 2);
+            flight.close(sa, 2);
+            flight.close(crExts, 2);
+            flight.close(crAt, 3);
+            this.transcript.update(flight.bytes.view()[eeEnd..]);
+        }
+
         if (!this.pskAccepted) {
-            this.writeCertificate(mut flight, certified, scheme)?;
+            writeCertificateMessage(mut flight, mut this.transcript, certified.chain.view())?;
+            writeCertificateVerify(mut flight, mut this.transcript, certified, true)?;
         }
         let finishedAt = flight.bytes.length;
 
@@ -833,62 +920,52 @@ public struct ServerConnection {
         let finishedHash = this.transcript.current();
         this.clientTrafficSecret = this.schedule.derive("c ap traffic", finishedHash.view());
         this.serverTrafficSecret = this.schedule.derive("s ap traffic", finishedHash.view());
+        if (this.config.get().keyLogging) {
+            let theirs = this.clientRandom;
+            let exporter = this.schedule.derive("exp master", finishedHash.view());
+            logKey(mut this.keyLog, "CLIENT_TRAFFIC_SECRET_0", theirs[..], this.clientTrafficSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_TRAFFIC_SECRET_0", theirs[..], this.serverTrafficSecret.view())?;
+            logKey(mut this.keyLog, "EXPORTER_SECRET", theirs[..], exporter.view())?;
+        }
         this.writing = RecordProtection.create(suite, this.serverTrafficSecret.view());
-        this.state = ServerState.ExpectFinished;
+        this.state = if (this.certificateRequested) ServerState.ExpectClientCertificate else ServerState.ExpectFinished;
         return Ok();
     }
 
-    /// Appends the Certificate and CertificateVerify to `flight`, and to the transcript.
-    fn writeCertificate(
-        borrow mut this,
-        flight: borrow mut Writer,
-        certified: borrow CertifiedKey,
-        scheme: u16,
-    ) -> Result<void, TlsError> {
-        let start = flight.bytes.length;
-        memory(flight.u8(HANDSHAKE_CERTIFICATE))?;
-        let certAt = memory(flight.open(3))?;
-        memory(flight.u8(0))?; // certificate_request_context
-        let list = memory(flight.open(3))?;
-        for (der in certified.chain.view()) {
-            let entry = memory(flight.open(3))?;
-            memory(flight.put(der.view()))?;
-            flight.close(entry, 3);
-            memory(flight.u16(0))?; // no extensions
-        }
-        flight.close(list, 3);
-        flight.close(certAt, 3);
-        let certEnd = flight.bytes.length;
-        this.transcript.update(flight.bytes.view()[start..certEnd]);
-
-        // CertificateVerify signs 64 spaces, the context string, a zero byte and the transcript hash (§4.4.3).
-        let certHash = this.transcript.current();
-        var content = memory(Vector<u8>.withCapacity(64 + 34 + 48))?;
-        for (i in 0..64) {
-            memory(content.push(0x20))?;
-        }
-        memory(content.extend("TLS 1.3, server CertificateVerify".bytes()))?;
-        memory(content.push(0))?;
-        memory(content.extend(certHash.view()))?;
-        memory(flight.u8(HANDSHAKE_CERTIFICATE_VERIFY))?;
-        let cvAt = memory(flight.open(3))?;
-        memory(flight.u16(scheme))?;
-        let sig = memory(flight.open(2))?;
-        match (borrow certified.key) {
-            Some(k) => {
-                let raw = k.signSha256(Sha256.of(content.view()));
-                var der = [0u8; 72];
-                let n = P256.signatureToDer(raw[..], mut der[..]) ?? {
-                    return Err(TlsError.Alert(AlertDescription.InternalError));
-                };
-                memory(flight.put(der[..n]))?;
+    /// The client's Certificate: none (refused when one is required), or a chain that must reach a client root.
+    fn handleClientCertificate(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        readCertificateList(message, mut this.clientChain)?;
+        let config = this.config.clone();
+        let c = config.get();
+        if (this.clientChain.length == 0) {
+            if (c.clientAuth == CLIENT_AUTH_REQUIRE) {
+                return Err(TlsError.Alert(AlertDescription.CertificateRequired)); // §4.4.2.4
             }
-            null => { memory(flight.put(certified.replaySignature.view()))?; }
+            this.transcript.update(message);
+            this.state = ServerState.ExpectFinished;
+            return Ok();
         }
-        flight.close(sig, 2);
-        flight.close(cvAt, 3);
-        let cvEnd = flight.bytes.length;
-        this.transcript.update(flight.bytes.view()[certEnd..cvEnd]);
+        if (c.replayClientKey.length == 0) {
+            let now = truncate<i64>(c.now() / 1000);
+            match (c.clientRoots.verify(this.clientChain.view(), now, ChainPurpose.ClientAuth, "")) {
+                Ok(_) => {}
+                Err(ChainError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+                Err(e) => { return Err(TlsError.PeerCertificate(e)); }
+            }
+        }
+        this.transcript.update(message);
+        this.state = ServerState.ExpectClientCertificateVerify;
+        return Ok();
+    }
+
+    fn handleClientCertificateVerify(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        let config = this.config.clone();
+        let hash = this.transcript.current();
+        checkCertificateVerify(
+            message, hash.view(), false, this.clientChain[0].view(), config.get().replayClientKey.view(),
+        )?;
+        this.transcript.update(message);
+        this.state = ServerState.ExpectFinished;
         return Ok();
     }
 
@@ -1000,6 +1077,8 @@ public struct ServerConnection {
                     lifetime: c.ticketLifetime,
                     alpn: alpn,
                     serverName: name,
+                    peerCertificate: if (this.clientChain.length > 0) memory(copyBytes(this.clientChain[0].view()))?
+                        else Vector<u8>.create(),
                 };
                 var sealNonce = [0u8; 12];
                 if (!this.entropy.fill(mut sealNonce[..])) {
@@ -1035,7 +1114,7 @@ public struct ServerConnection {
         }
         this.clientTrafficSecret = nextTrafficSecret(this.sha384, this.clientTrafficSecret.view());
         this.reading = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
-        if (message[4] == 1) {
+        if (message[4] == 1 && !this.sentClose) {
             this.updateWriteKeys(false)?;
         }
         return Ok();

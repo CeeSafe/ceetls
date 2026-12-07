@@ -140,3 +140,101 @@ fn p256EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: b
     let accepted = if (der) key.verifyDer(digest[..], s.view()) else key.verify(digest[..], s.view());
     return accepted == valid;
 }
+
+/// A Wycheproof ECDH case on P-384: `result` 0 (valid) gives `shared`; 2 (invalid) is refused; 1 (acceptable) may
+/// be either.
+fn p384EcdhCase(publicKey: StringView, privateKey: StringView, shared: StringView, result: i32) -> bool {
+    let pub = unhex(publicKey);
+    let privBytes = unhex(privateKey);
+    var priv = [0u8; 48];
+    if (privBytes.length >= 48) {
+        priv[..].copyFrom(privBytes.view()[privBytes.length - 48..]);
+    } else {
+        priv[48 - privBytes.length..].copyFrom(privBytes.view());
+    }
+    let key = P384PrivateKey.fromBytes(priv[..]) ?? { return false; };
+    let peerOrNull = P384PublicKey.fromBytes(pub.view());
+    if (result == 2) {
+        return peerOrNull.isNull();
+    }
+    if (result == 1 && peerOrNull.isNull()) {
+        return true;
+    }
+    let peer = peerOrNull ?? { return false; };
+    let secret = key.sharedSecret(peer);
+    let expected = unhex(shared);
+    return ConstantTime.equal(expected.view(), secret[..]);
+}
+
+/// A Wycheproof ECDSA case on P-384 with SHA-384: the signature, DER or raw r ‖ s, is accepted exactly when
+/// `valid`.
+fn p384EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: bool, valid: bool) -> bool {
+    let pub = unhex(publicKey);
+    let key = P384PublicKey.fromBytes(pub.view()) ?? { return false; };
+    let m = unhex(msg);
+    let s = unhex(sig);
+    let digest = Sha384.of(m.view());
+    let accepted = if (der) key.verifyDer(digest[..], s.view()) else key.verify(digest[..], s.view());
+    return accepted == valid;
+}
+
+/// The RsaHash of a SHA-2 digest's size in bits: 256, 384 or 512.
+fn rsaHashOfBits(bits: i32) -> RsaHash =>
+    if (bits == 256) RsaHash.Sha256 else if (bits == 384) RsaHash.Sha384 else RsaHash.Sha512;
+
+/// The digest of `m` by `hash`, into `out`; its length.
+fn rsaDigest(hash: RsaHash, m: Slice<u8>, out: SliceMut<u8>) -> usize {
+    match (hash) {
+        RsaHash.Sha256 => {
+            let d = Sha256.of(m);
+            out[..32].copyFrom(d[..]);
+            return 32;
+        }
+        RsaHash.Sha384 => {
+            let d = Sha384.of(m);
+            out[..48].copyFrom(d[..]);
+            return 48;
+        }
+        RsaHash.Sha512 => {
+            let d = Sha512.of(m);
+            out[..64].copyFrom(d[..]);
+            return 64;
+        }
+    }
+}
+
+/// A Wycheproof RSASSA-PKCS1-v1_5 case: `result` 0 (valid) is accepted, 2 (invalid) refused, 1 (acceptable) either.
+fn rsaPkcs1Case(n: StringView, e: StringView, bits: i32, msg: StringView, sig: StringView, result: i32) -> bool {
+    let nBytes = unhex(n);
+    let eBytes = unhex(e);
+    let key = RsaPublicKey.fromComponents(nBytes.view(), eBytes.view()) ?? { return false; };
+    let hash = rsaHashOfBits(bits);
+    let m = unhex(msg);
+    var digest = [0u8; 64];
+    let length = rsaDigest(hash, m.view(), mut digest[..]);
+    let s = unhex(sig);
+    let accepted = key.verifyPkcs1(hash, digest[..length], s.view());
+    return result == 1 || accepted == (result == 0);
+}
+
+/// A Wycheproof RSASSA-PSS case, MGF1 over the same hash, a salt of `saltLength` bytes.
+fn rsaPssCase(
+    n: StringView,
+    e: StringView,
+    bits: i32,
+    msg: StringView,
+    sig: StringView,
+    saltLength: usize,
+    result: i32,
+) -> bool {
+    let nBytes = unhex(n);
+    let eBytes = unhex(e);
+    let key = RsaPublicKey.fromComponents(nBytes.view(), eBytes.view()) ?? { return false; };
+    let hash = rsaHashOfBits(bits);
+    let m = unhex(msg);
+    var digest = [0u8; 64];
+    let length = rsaDigest(hash, m.view(), mut digest[..]);
+    let s = unhex(sig);
+    let accepted = key.verifyPss(hash, digest[..length], s.view(), saltLength);
+    return result == 1 || accepted == (result == 0);
+}

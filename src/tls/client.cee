@@ -1,0 +1,1547 @@
+// A TLS 1.3 client connection, without I/O (ADR 0003 §2.5), shaped as the server is: the peer's bytes go in
+// through `feed`, the bytes for the peer come out through `takeOutput`, and the application's data through `read`
+// and `write`. It offers x25519 and secp256r1 key shares and also secp384r1, takes a HelloRetryRequest and
+// middlebox compatibility mode (§D.4), checks the server's chain with a TrustStore and its CertificateVerify, and
+// resumes with a TlsSession, each used once (§C.4).
+
+const HANDSHAKE_CERTIFICATE_REQUEST: u8 = 13;
+const GROUP_SECP384R1: u16 = 0x0018;
+
+const SCHEME_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+const SCHEME_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+const SCHEME_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+const SCHEME_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
+/// The signature schemes the client offers: those it verifies in a CertificateVerify, then PKCS#1 v1.5, which
+/// certificates are signed with and a CertificateVerify may not use (RFC 8446 §4.2.3).
+const CLIENT_SCHEMES: [u16; 8] = [0x0403, 0x0804, 0x0503, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601];
+
+/// The most handshake input before the handshake is done (a long chain is the most of it), and in one message.
+const CLIENT_HANDSHAKE_INPUT_MAX: usize = 262144;
+const CLIENT_HANDSHAKE_MESSAGE_MAX: usize = 131072;
+/// How many tickets a connection keeps.
+const CLIENT_SESSIONS_MAX: usize = 4;
+
+/// A ticket the server issued, and what resuming with it needs (RFC 8446 §4.6.1). It is consumed by the connection
+/// that offers it, so that it is used once (§C.4).
+public struct TlsSession {
+    suite: CipherSuite;
+    psk: HashValue;
+    ticket: Vector<u8>;
+    ageAdd: u32;
+    receivedMillis: u64;
+    lifetime: u32;
+    serverName: Vector<u8>;
+    protocol: Vector<u8>;
+
+    /// The protocol ALPN chose on the connection that received it, empty for none.
+    public fn alpn(borrow this) -> Slice<u8> => this.protocol.view();
+
+    /// A copy, to resume more than one connection from (a server may accept a ticket more than once).
+    public fn copy(borrow this) -> Result<TlsSession, AllocError> {
+        var ticket = Vector<u8>.create();
+        ticket.extend(this.ticket.view())?;
+        var serverName = Vector<u8>.create();
+        serverName.extend(this.serverName.view())?;
+        var protocol = Vector<u8>.create();
+        protocol.extend(this.protocol.view())?;
+        return Ok(TlsSession {
+            suite: this.suite,
+            psk: HashValue.of(this.psk.view()),
+            ticket: ticket,
+            ageAdd: this.ageAdd,
+            receivedMillis: this.receivedMillis,
+            lifetime: this.lifetime,
+            serverName: serverName,
+            protocol: protocol,
+        });
+    }
+
+    /// Whether it may still be offered at `nowMillis`.
+    fn usable(borrow this, nowMillis: u64) -> bool {
+        if (nowMillis < this.receivedMillis) {
+            return false;
+        }
+        return nowMillis - this.receivedMillis < (this.lifetime as u64) * 1000;
+    }
+}
+
+/// A TLS 1.3 client's settings, shared by its connections.
+public struct ClientConfig {
+    roots: TrustStore;
+    alpn: Vector<Vector<u8>>;
+    suites: Vector<CipherSuite>;
+    /// The groups given a key share in the ClientHello, and those listed in supported_groups.
+    shareGroups: Vector<u16>;
+    offeredGroups: Vector<u16>;
+    /// Middlebox compatibility mode (§D.4): a session ID, and a ChangeCipherSpec before the second flight.
+    compatibility: bool;
+    /// Connections keep their secrets as key log lines (`ClientConnection.takeKeyLog`).
+    keyLogging: bool;
+    /// The time in Unix milliseconds, fixed by the trace tests; 0 reads the clock.
+    clockMillis: u64;
+    // The trace tests' replays: the bytes the randomness gives out; the ClientHellos sent in place of the client's
+    // own (its PSK binder is still computed); and an RSA key (modulus, exponent) that signs for the server in place
+    // of a chain, for RFC 8448's 1024-bit certificate.
+    replayEntropy: Vector<u8>;
+    replayHellos: Vector<Vector<u8>>;
+    replayServerKey: Vector<Vector<u8>>;
+    /// The certificate and key sent when a server asks for one (ADR 0003 §2.6); in the trace tests, a recorded
+    /// signature in place of the key.
+    certificate: CertifiedKey?;
+
+    /// A configuration that trusts no root yet: add some with `trustPem` or `trustDer`.
+    public fn create() -> Result<ClientConfig, AllocError> {
+        var suites = Vector<CipherSuite>.create();
+        suites.push(CipherSuite.Aes128GcmSha256)?;
+        suites.push(CipherSuite.ChaCha20Poly1305Sha256)?;
+        suites.push(CipherSuite.Aes256GcmSha384)?;
+        var shares = Vector<u16>.create();
+        shares.push(GROUP_X25519)?;
+        shares.push(GROUP_SECP256R1)?;
+        var groups = Vector<u16>.create();
+        groups.push(GROUP_X25519)?;
+        groups.push(GROUP_SECP256R1)?;
+        groups.push(GROUP_SECP384R1)?;
+        return Ok(ClientConfig {
+            roots: TrustStore.create(),
+            alpn: Vector<Vector<u8>>.create(),
+            suites: suites,
+            shareGroups: shares,
+            offeredGroups: groups,
+            compatibility: true,
+            keyLogging: false,
+            clockMillis: 0,
+            replayEntropy: Vector<u8>.create(),
+            replayHellos: Vector<Vector<u8>>.create(),
+            replayServerKey: Vector<Vector<u8>>.create(),
+            certificate: null,
+        });
+    }
+
+    /// The certificate chain (PEM, the leaf first) and its P-256 key (PKCS#8 or SEC 1 PEM) to answer a server's
+    /// CertificateRequest with. Without one, the client answers with no certificate.
+    public fn setCertificate(borrow mut this, chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<void, TlsSetupError> {
+        this.certificate = certifiedFromPem(chainPem, keyPem)?;
+        return Ok();
+    }
+
+    /// Trusts the certificates of `pem` as roots, skipping those ceetls cannot use: how many were added.
+    public fn trustPem(borrow mut this, pem: Slice<u8>) -> Result<usize, CertificateError> =>
+        this.roots.addPem(pem, true);
+
+    /// Trusts the platform's roots and Mozilla's list built in (ADR 0003 §2.7), as web_tls's `trustSystem` does:
+    /// how many roots were added (a root in both counts once).
+    public fn trustSystem(borrow mut this) -> Result<usize, CertificateError> {
+        let before = this.roots.length();
+        let _ = this.roots.addSystem()?;
+        let _ = this.roots.addMozilla()?;
+        return Ok(this.roots.length() - before);
+    }
+
+    /// Trusts one certificate (DER) as a root.
+    public fn trustDer(borrow mut this, der: Slice<u8>) -> Result<void, CertificateError> => this.roots.addDer(der);
+
+    /// How many roots it trusts.
+    public fn rootCount(borrow this) -> usize => this.roots.length();
+
+    /// The application protocols to offer, the client's preference first. False, and none set, when a name is
+    /// empty or longer than 255 bytes.
+    public fn setAlpn(borrow mut this, protocols: Slice<StringView>) -> Result<bool, AllocError> {
+        this.alpn.clear();
+        for (p in protocols) {
+            if (p.length == 0 || p.length > 255) {
+                return Ok(false);
+            }
+        }
+        for (p in protocols) {
+            var v = Vector<u8>.create();
+            v.extend(p.bytes())?;
+            this.alpn.push(v)?;
+        }
+        return Ok(true);
+    }
+
+    /// The TLS 1.3 suites to offer, by OpenSSL's names separated by colons. False, and nothing changed, for a name
+    /// it does not have, a repeated one, or none.
+    public fn setCipherSuites13(borrow mut this, names: StringView) -> Result<bool, AllocError> {
+        let chosen = suitesNamed(names)? ?? { return Ok(false); };
+        this.suites = chosen;
+        return Ok(true);
+    }
+
+    /// The groups to send key shares for (x25519 0x001d, secp256r1 0x0017, secp384r1 0x0018), each listed in
+    /// supported_groups; the others the server may ask for with a HelloRetryRequest. False, and nothing changed,
+    /// for an empty list, a repeated group or one ceetls does not have.
+    public fn setKeyShares(borrow mut this, groups: Slice<u16>) -> bool {
+        if (groups.length == 0) {
+            return false;
+        }
+        for (i in 0..groups.length) {
+            let g = groups[i];
+            if (g != GROUP_X25519 && g != GROUP_SECP256R1 && g != GROUP_SECP384R1) {
+                return false;
+            }
+            for (j in 0..i) {
+                if (groups[j] == g) {
+                    return false;
+                }
+            }
+        }
+        this.shareGroups.clear();
+        for (g in groups) {
+            if (this.shareGroups.push(g).isErr()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Whether connections keep their TLS secrets as key log lines (NSS's format), for `takeKeyLog`: for tests and
+    /// debugging only, since the lines decrypt the connection.
+    public fn setKeyLogging(borrow mut this, on: bool) {
+        this.keyLogging = on;
+    }
+
+    /// Turns middlebox compatibility mode (RFC 8446 §D.4) on, the default, or off.
+    public fn setCompatibilityMode(borrow mut this, on: bool) {
+        this.compatibility = on;
+    }
+
+    fn now(borrow this) -> u64 {
+        if (this.clockMillis != 0) {
+            return this.clockMillis;
+        }
+        return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+}
+
+enum ClientState {
+    ExpectServerHello,
+    ExpectEncryptedExtensions,
+    ExpectCertificate, // or a CertificateRequest
+    ExpectCertificateVerify,
+    ExpectFinished,
+    Connected,
+    Closed,
+}
+
+/// The ephemeral keys of the key shares offered.
+struct ClientShares {
+    x25519: X25519PrivateKey?;
+    p256: P256PrivateKey?;
+    p384: P384PrivateKey?;
+}
+
+/// What a ServerHello or HelloRetryRequest says.
+struct ServerHelloFields {
+    retry: bool;
+    suite: CipherSuite;
+    group: u16;
+    share: Vector<u8>;
+    hasPsk: bool;
+    pskIndex: u16;
+    cookie: Vector<u8>;
+}
+
+/// A TLS 1.3 client connection.
+public struct ClientConnection {
+    config: Arc<ClientConfig>;
+    state: ClientState;
+    entropy: Entropy;
+    host: Vector<u8>;
+    input: Vector<u8>;
+    handshake: Vector<u8>;
+    handshakeTotal: usize;
+    output: Vector<u8>;
+    plaintext: Vector<u8>;
+    plaintextAt: usize;
+    events: Vector<TlsEvent>;
+    suite: CipherSuite;
+    sha384: bool;
+    transcript: Transcript;
+    schedule: KeySchedule;
+    clientHandshakeSecret: HashValue;
+    serverHandshakeSecret: HashValue;
+    clientTrafficSecret: HashValue;
+    serverTrafficSecret: HashValue;
+    resumptionSecret: HashValue;
+    reading: RecordProtection?;
+    writing: RecordProtection?;
+    shares: ClientShares;
+    sessionId: Vector<u8>;
+    hello: Vector<u8>;    // the ClientHello sent last, for the transcript
+    offered: Vector<u16>; // the extensions it carried
+    retried: bool;
+    session: TlsSession?; // the session offered
+    pskAccepted: bool;
+    certificateRequested: bool;
+    requestedSchemes: Vector<u16>; // the CertificateRequest's signature_algorithms
+    certificateSent: bool;
+    chosenAlpn: Vector<u8>;
+    peerChain: Vector<Vector<u8>>;
+    sessions: Vector<TlsSession>; // the tickets received
+    recordLimit: usize;
+    sentChangeCipherSpec: bool;
+    sawChangeCipherSpec: bool;
+    peerClosed: bool;
+    sentClose: bool;        // this side sent close_notify: it writes nothing more, and may still read (§6.1)
+    clientRandom: [u8; 32]; // for the key log
+    keyLog: Vector<u8>;
+    failure: TlsError?;
+
+    /// A connection to `host` (a DNS name, sent as SNI, or an IP address), with its ClientHello waiting in the
+    /// output. The server's certificate must name `host`; an empty `host` checks no name. `session`, when it is
+    /// for the same host and still valid, is offered for resumption, and used up either way.
+    public fn create(
+        config: Arc<ClientConfig>,
+        host: StringView,
+        session: TlsSession?,
+    ) -> Result<ClientConnection, TlsError> {
+        var entropy = Entropy.system();
+        let c = config.get();
+        if (c.replayEntropy.length > 0) {
+            entropy.replaying = true;
+            if (entropy.replay.extend(c.replayEntropy.view()).isErr()) {
+                return Err(TlsError.OutOfMemory);
+            }
+        }
+        let now = c.now();
+        var offer: TlsSession? = null;
+        match (session) {
+            Some(s) => {
+                var known = false;
+                for (suite in c.suites.view()) {
+                    known = known || suiteCode(suite) == suiteCode(s.suite);
+                }
+                if (known && s.usable(now) && s.serverName.view() == host.bytes()) {
+                    offer = s;
+                }
+            }
+            null => {}
+        }
+        var conn = ClientConnection {
+            config: config.clone(),
+            state: ClientState.ExpectServerHello,
+            entropy: entropy,
+            host: memory(copyBytes(host.bytes()))?,
+            input: Vector<u8>.create(),
+            handshake: Vector<u8>.create(),
+            handshakeTotal: 0,
+            output: Vector<u8>.create(),
+            plaintext: Vector<u8>.create(),
+            plaintextAt: 0,
+            events: Vector<TlsEvent>.create(),
+            suite: CipherSuite.Aes128GcmSha256,
+            sha384: false,
+            transcript: Transcript.create(false),
+            schedule: KeySchedule.create(false, []),
+            clientHandshakeSecret: HashValue.empty(0),
+            serverHandshakeSecret: HashValue.empty(0),
+            clientTrafficSecret: HashValue.empty(0),
+            serverTrafficSecret: HashValue.empty(0),
+            resumptionSecret: HashValue.empty(0),
+            reading: null,
+            writing: null,
+            shares: ClientShares { x25519: null, p256: null, p384: null },
+            sessionId: Vector<u8>.create(),
+            hello: Vector<u8>.create(),
+            offered: Vector<u16>.create(),
+            retried: false,
+            session: offer,
+            pskAccepted: false,
+            certificateRequested: false,
+            requestedSchemes: Vector<u16>.create(),
+            certificateSent: false,
+            chosenAlpn: Vector<u8>.create(),
+            peerChain: Vector<Vector<u8>>.create(),
+            sessions: Vector<TlsSession>.create(),
+            recordLimit: RECORD_PLAINTEXT_MAX,
+            sentChangeCipherSpec: false,
+            sawChangeCipherSpec: false,
+            peerClosed: false,
+            sentClose: false,
+            clientRandom: [0u8; 32],
+            keyLog: Vector<u8>.create(),
+            failure: null,
+        };
+        var random = [0u8; 32];
+        if (!conn.entropy.fill(mut random[..])) {
+            return Err(TlsError.Alert(AlertDescription.InternalError));
+        }
+        if (c.compatibility) {
+            var id = [0u8; 32];
+            if (!conn.entropy.fill(mut id[..])) {
+                return Err(TlsError.Alert(AlertDescription.InternalError));
+            }
+            memory(conn.sessionId.extend(id[..]))?;
+        }
+        for (group in c.shareGroups.view()) {
+            conn.makeShare(group)?;
+        }
+        conn.clientRandom = random;
+        conn.sendHello(random, [])?;
+        return Ok(conn);
+    }
+
+    // ---- The caller's side ----
+
+    /// Takes bytes from the peer. On an error the alert to send is already in the output, and every later call
+    /// gives `Closed`.
+    public fn feed(borrow mut this, bytes: Slice<u8>) -> Result<void, TlsError> {
+        if (this.failure.isSome() || this.isClosed()) {
+            return Err(TlsError.Closed);
+        }
+        if (this.peerClosed) {
+            return Ok();
+        }
+        if (this.input.extend(bytes).isErr()) {
+            return this.fail(TlsError.OutOfMemory);
+        }
+        return match (this.processRecords()) {
+            Ok(_) => Ok(),
+            Err(e) => this.fail(e),
+        };
+    }
+
+    /// How many bytes wait to be sent to the peer.
+    public fn pendingOutput(borrow this) -> usize => this.output.length;
+
+    /// Moves up to `into.length` of the bytes for the peer into `into`: how many.
+    public fn takeOutput(borrow mut this, into: SliceMut<u8>) -> usize {
+        let n = if (into.length < this.output.length) into.length else this.output.length;
+        into[..n].copyFrom(this.output.view()[..n]);
+        removePrefix(mut this.output, n);
+        return n;
+    }
+
+    /// The next event, or null.
+    public fn next(borrow mut this) -> TlsEvent? {
+        if (this.events.length == 0) {
+            return null;
+        }
+        return this.events.remove(0);
+    }
+
+    /// Moves up to `into.length` bytes of the peer's application data into `into`: how many.
+    public fn read(borrow mut this, into: SliceMut<u8>) -> usize {
+        let available = this.plaintext.length - this.plaintextAt;
+        let n = if (into.length < available) into.length else available;
+        into[..n].copyFrom(this.plaintext.view()[this.plaintextAt..this.plaintextAt + n]);
+        this.plaintextAt += n;
+        if (this.plaintextAt == this.plaintext.length) {
+            this.plaintext.clear();
+            this.plaintextAt = 0;
+        }
+        return n;
+    }
+
+    /// Seals application data for the peer. Only once the handshake is done.
+    public fn write(borrow mut this, data: Slice<u8>) -> Result<void, TlsError> {
+        if (this.failure.isSome() || !this.isHandshakeDone() || this.sentClose) {
+            return Err(TlsError.Closed);
+        }
+        var at: usize = 0;
+        while (at < data.length) {
+            let n = if (data.length - at < this.recordLimit) data.length - at else this.recordLimit;
+            this.sealRecord(CONTENT_APPLICATION_DATA, data[at..at + n])?;
+            at += n;
+        }
+        return Ok();
+    }
+
+    /// Sends close_notify; the connection takes no more data either way.
+    public fn close(borrow mut this) {
+        if (!this.isClosed() && this.failure.isNull() && !this.sentClose) {
+            let _ = this.sendAlert(AlertDescription.CloseNotify);
+        }
+        this.sentClose = true;
+        // Connected, only the writing ends: the peer's records still read, until its own close_notify (§6.1). During
+        // the handshake, the connection ends.
+        match (this.state) {
+            ClientState.Connected => {}
+            _ => { this.state = ClientState.Closed; }
+        }
+    }
+
+    /// Appends the key log lines the connection has made since the last call, when its configuration logs keys
+    /// (`setKeyLogging`): NSS's format, for SSLKEYLOGFILE.
+    public fn takeKeyLog(borrow mut this, into: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        into.extend(this.keyLog.view())?;
+        this.keyLog.clear();
+        return Ok();
+    }
+
+    public fn isHandshakeDone(borrow this) -> bool => match (this.state) {
+        ClientState.Connected => true,
+        _ => false,
+    };
+
+    public fn isClosed(borrow this) -> bool => match (this.state) {
+        ClientState.Closed => true,
+        _ => false,
+    };
+
+    /// The protocol ALPN chose, empty for none.
+    public fn alpn(borrow this) -> Slice<u8> => this.chosenAlpn.view();
+
+    /// Whether the handshake resumed a session.
+    public fn resumed(borrow this) -> bool => this.pskAccepted;
+
+    /// Whether the client sent its certificate, the server having asked for one.
+    public fn sentCertificate(borrow this) -> bool => this.certificateSent;
+
+    /// The suite the server chose (valid once the handshake is done).
+    public fn cipherSuite(borrow this) -> CipherSuite => this.suite;
+
+    /// The server's certificates (DER, the leaf first); none after a resumption.
+    public fn peerCertificates(borrow this) -> Slice<Vector<u8>> => this.peerChain.view();
+
+    /// A session to resume a later connection to the same host with, from the tickets the server sent after the
+    /// handshake (read from the connection first); null when there is none left.
+    public fn takeSession(borrow mut this) -> TlsSession? {
+        if (this.sessions.length == 0) {
+            return null;
+        }
+        return this.sessions.remove(0);
+    }
+
+    /// The error that closed the connection, if one did.
+    public fn error(borrow this) -> TlsError? => match (this.failure) {
+        Some(e) => Some(e),
+        null => null,
+    };
+
+    // ---- Failing ----
+
+    fn fail(borrow mut this, e: TlsError) -> Result<void, TlsError> {
+        match (e) {
+            TlsError.Alert(a) => { let _ = this.sendAlert(a); }
+            TlsError.PeerCertificate(c) => { let _ = this.sendAlert(chainAlert(c)); }
+            TlsError.OutOfMemory => { let _ = this.sendAlert(AlertDescription.InternalError); }
+            _ => {}
+        }
+        this.failure = e;
+        this.state = ClientState.Closed;
+        return Err(e);
+    }
+
+    fn sendAlert(borrow mut this, a: AlertDescription) -> Result<void, TlsError> {
+        let level: u8 = if (alertCode(a) == 0) 1 else 2;
+        let body = [level, alertCode(a)];
+        if (this.writing.isSome()) {
+            return this.sealRecord(CONTENT_ALERT, body[..]);
+        }
+        return this.plainRecord(CONTENT_ALERT, body[..]);
+    }
+
+    // ---- Records ----
+
+    fn plainRecord(borrow mut this, contentType: u8, body: Slice<u8>) -> Result<void, TlsError> {
+        var at: usize = 0;
+        while (at < body.length || at == 0) {
+            let n = if (body.length - at < RECORD_PLAINTEXT_MAX) body.length - at else RECORD_PLAINTEXT_MAX;
+            // The first ClientHello's record says TLS 1.0, as RFC 8446 §5.1 allows and middleboxes expect.
+            let minor: u8 = if (contentType == CONTENT_HANDSHAKE && !this.retried) 1 else 3;
+            memory(this.output.push(contentType))?;
+            memory(this.output.push(3))?;
+            memory(this.output.push(minor))?;
+            memory(this.output.push(truncate<u8>(n >> 8)))?;
+            memory(this.output.push(truncate<u8>(n)))?;
+            memory(this.output.extend(body[at..at + n]))?;
+            at += n;
+            if (body.length == 0) {
+                break;
+            }
+        }
+        return Ok();
+    }
+
+    fn sealRecord(borrow mut this, contentType: u8, body: Slice<u8>) -> Result<void, TlsError> {
+        let due = match (borrow this.writing) {
+            Some(w) => w.sequence >= KEY_UPDATE_AFTER,
+            null => false,
+        };
+        if (due && contentType == CONTENT_APPLICATION_DATA) {
+            this.updateWriteKeys(false)?;
+        }
+        return match (borrow mut this.writing) {
+            Some(w) => {
+                if (w.exhausted()) {
+                    return Err(TlsError.Closed);
+                }
+                memory(w.seal(contentType, body, 0, mut this.output))
+            }
+            null => Err(TlsError.Alert(AlertDescription.InternalError)),
+        };
+    }
+
+    fn sealHandshake(borrow mut this, messages: Slice<u8>) -> Result<void, TlsError> {
+        var at: usize = 0;
+        while (at < messages.length) {
+            let n = if (messages.length - at < this.recordLimit) messages.length - at else this.recordLimit;
+            this.sealRecord(CONTENT_HANDSHAKE, messages[at..at + n])?;
+            at += n;
+        }
+        return Ok();
+    }
+
+    /// The ChangeCipherSpec of compatibility mode, once, before the client's first protected record (§D.4).
+    fn sendChangeCipherSpec(borrow mut this) -> Result<void, TlsError> {
+        if (this.sessionId.length > 0 && !this.sentChangeCipherSpec) {
+            this.sentChangeCipherSpec = true;
+            return this.plainRecord(CONTENT_CHANGE_CIPHER_SPEC, [1u8][..]);
+        }
+        return Ok();
+    }
+
+    fn processRecords(borrow mut this) -> Result<void, TlsError> {
+        while (this.input.length >= RECORD_HEADER && !this.isClosed() && !this.peerClosed) {
+            let contentType = this.input[0];
+            let length = (this.input.view().readBE<u16>(3)) as usize;
+            if (this.input[1] != 3) {
+                return Err(TlsError.Alert(AlertDescription.DecodeError));
+            }
+            let protected = this.reading.isSome() && contentType == CONTENT_APPLICATION_DATA;
+            let limit = if (protected) RECORD_CIPHERTEXT_MAX else RECORD_PLAINTEXT_MAX;
+            if (length > limit) {
+                return Err(TlsError.Alert(AlertDescription.RecordOverflow));
+            }
+            if (this.input.length < RECORD_HEADER + length) {
+                return Ok();
+            }
+            var record = memory(Vector<u8>.withCapacity(RECORD_HEADER + length))?;
+            memory(record.extend(this.input.view()[..RECORD_HEADER + length]))?;
+            removePrefix(mut this.input, RECORD_HEADER + length);
+            this.processRecord(mut record)?;
+        }
+        return Ok();
+    }
+
+    fn processRecord(borrow mut this, record: borrow mut Vector<u8>) -> Result<void, TlsError> {
+        let contentType = record[0];
+        if (contentType == CONTENT_CHANGE_CIPHER_SPEC) {
+            // Compatibility mode: one byte, 1, once, before the server's Finished (§5).
+            let waiting = match (this.state) {
+                ClientState.Connected => false,
+                ClientState.Closed => false,
+                _ => true,
+            };
+            if (!waiting || this.sawChangeCipherSpec || record.length != RECORD_HEADER + 1 ||
+                record[RECORD_HEADER] != 1) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            this.sawChangeCipherSpec = true;
+            return Ok();
+        }
+        if (this.reading.isNull() || (contentType == CONTENT_ALERT && !this.isHandshakeDone())) {
+            // Before the server's handshake keys: plaintext handshake records and alerts. A server that fails on
+            // the client's second flight may send its alert in the clear.
+            if (contentType == CONTENT_APPLICATION_DATA || record.length == RECORD_HEADER ||
+                (this.reading.isSome() && contentType != CONTENT_ALERT)) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            var copy = memory(Vector<u8>.withCapacity(record.length))?;
+            memory(copy.extend(record.view()[RECORD_HEADER..]))?;
+            return this.processPlaintext(contentType, copy.view());
+        }
+        if (contentType != CONTENT_APPLICATION_DATA) {
+            return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+        }
+        if (record.length - RECORD_HEADER > RECORD_PLAINTEXT_MAX + 1 + TAG_LENGTH) {
+            return Err(TlsError.Alert(AlertDescription.RecordOverflow));
+        }
+        var header = [0u8; 5];
+        header[..].copyFrom(record.view()[..RECORD_HEADER]);
+        let body = record.viewMut();
+        let opened = match (borrow mut this.reading) {
+            Some(r) => r.open(header[..], mut body[RECORD_HEADER..]),
+            null => null,
+        };
+        let (inner, length) = opened ?? { return Err(TlsError.Alert(AlertDescription.BadRecordMac)); };
+        if (length > RECORD_PLAINTEXT_MAX) {
+            return Err(TlsError.Alert(AlertDescription.RecordOverflow));
+        }
+        var copy = memory(Vector<u8>.withCapacity(length))?;
+        memory(copy.extend(record.view()[RECORD_HEADER..RECORD_HEADER + length]))?;
+        return this.processPlaintext(inner, copy.view());
+    }
+
+    fn processPlaintext(borrow mut this, contentType: u8, body: Slice<u8>) -> Result<void, TlsError> {
+        if (contentType == CONTENT_HANDSHAKE) {
+            if (body.length == 0) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            this.handshakeTotal += body.length;
+            if (!this.isHandshakeDone() && this.handshakeTotal > CLIENT_HANDSHAKE_INPUT_MAX) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            memory(this.handshake.extend(body))?;
+            return this.processHandshake();
+        }
+        if (contentType == CONTENT_ALERT) {
+            if (body.length == 0) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            if (body.length != 2) {
+                return Err(TlsError.Alert(AlertDescription.DecodeError));
+            }
+            if (body[1] == 0) {
+                memory(this.events.push(TlsEvent.PeerClosed))?;
+                this.peerClosed = true;
+                this.input.clear();
+                return Ok();
+            }
+            return Err(TlsError.PeerAlert(body[1]));
+        }
+        if (contentType == CONTENT_APPLICATION_DATA) {
+            if (!this.isHandshakeDone() || this.handshake.length > 0) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            return memory(this.plaintext.extend(body));
+        }
+        return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+    }
+
+    // ---- Handshake messages ----
+
+    fn processHandshake(borrow mut this) -> Result<void, TlsError> {
+        while (this.handshake.length >= 4) {
+            let length = ((this.handshake[1] as usize) << 16) | ((this.handshake[2] as usize) << 8) |
+                (this.handshake[3] as usize);
+            let limit = if (this.isHandshakeDone()) HANDSHAKE_MESSAGE_MAX else CLIENT_HANDSHAKE_MESSAGE_MAX;
+            if (length > limit) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            if (this.handshake.length < 4 + length) {
+                return Ok();
+            }
+            var message = memory(Vector<u8>.withCapacity(4 + length))?;
+            memory(message.extend(this.handshake.view()[..4 + length]))?;
+            removePrefix(mut this.handshake, 4 + length);
+            let keysChange = this.handleMessage(message.view())?;
+            if (keysChange && this.handshake.length > 0) {
+                // A message that changes the keys must end its record (§5.1).
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
+            if (this.isClosed()) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// Handles one handshake message; whether it changes the keys the server sends with.
+    fn handleMessage(borrow mut this, message: Slice<u8>) -> Result<bool, TlsError> {
+        let kind = message[0];
+        let unexpected = TlsError.Alert(AlertDescription.UnexpectedMessage);
+        return match (this.state) {
+            ClientState.ExpectServerHello => {
+                if (kind != HANDSHAKE_SERVER_HELLO) {
+                    return Err(unexpected);
+                }
+                this.handleServerHello(message)?;
+                Ok(true)
+            }
+            ClientState.ExpectEncryptedExtensions => {
+                if (kind != HANDSHAKE_ENCRYPTED_EXTENSIONS) {
+                    return Err(unexpected);
+                }
+                this.handleEncryptedExtensions(message)?;
+                Ok(false)
+            }
+            ClientState.ExpectCertificate => {
+                if (kind == HANDSHAKE_CERTIFICATE_REQUEST && !this.certificateRequested) {
+                    this.handleCertificateRequest(message)?;
+                } else if (kind == HANDSHAKE_CERTIFICATE) {
+                    this.handleCertificate(message)?;
+                } else {
+                    return Err(unexpected);
+                }
+                Ok(false)
+            }
+            ClientState.ExpectCertificateVerify => {
+                if (kind != HANDSHAKE_CERTIFICATE_VERIFY) {
+                    return Err(unexpected);
+                }
+                this.handleCertificateVerify(message)?;
+                Ok(false)
+            }
+            ClientState.ExpectFinished => {
+                if (kind != HANDSHAKE_FINISHED) {
+                    return Err(unexpected);
+                }
+                this.handleFinished(message)?;
+                Ok(true)
+            }
+            ClientState.Connected => {
+                if (kind == HANDSHAKE_NEW_SESSION_TICKET) {
+                    this.handleTicket(message)?;
+                    Ok(false)
+                } else if (kind == HANDSHAKE_KEY_UPDATE) {
+                    this.handleKeyUpdate(message)?;
+                    Ok(true)
+                } else {
+                    Err(unexpected)
+                }
+            }
+            ClientState.Closed => Err(TlsError.Closed),
+        };
+    }
+
+    // ---- The ClientHello ----
+
+    /// Makes an ephemeral key for `group`.
+    fn makeShare(borrow mut this, group: u16) -> Result<void, TlsError> {
+        let broken = TlsError.Alert(AlertDescription.InternalError);
+        if (group == GROUP_X25519) {
+            var secret = [0u8; 32];
+            if (!this.entropy.fill(mut secret[..])) {
+                return Err(broken);
+            }
+            this.shares.x25519 = X25519PrivateKey.fromBytes(secret[..]);
+            Secret.wipe(mut secret);
+            return if (this.shares.x25519.isSome()) Ok() else Err(broken);
+        }
+        if (group == GROUP_SECP256R1) {
+            while (this.shares.p256.isNull()) {
+                var secret = [0u8; 32];
+                if (!this.entropy.fill(mut secret[..])) {
+                    return Err(broken);
+                }
+                this.shares.p256 = P256PrivateKey.fromBytes(secret[..]);
+                Secret.wipe(mut secret);
+            }
+            return Ok();
+        }
+        if (group == GROUP_SECP384R1) {
+            while (this.shares.p384.isNull()) {
+                var secret = [0u8; 48];
+                if (!this.entropy.fill(mut secret[..])) {
+                    return Err(broken);
+                }
+                this.shares.p384 = P384PrivateKey.fromBytes(secret[..]);
+                Secret.wipe(mut secret);
+            }
+            return Ok();
+        }
+        return Err(broken);
+    }
+
+    /// Writes the key_share entry for `group`, whose key was made.
+    fn writeShare(borrow this, w: borrow mut Writer, group: u16) -> Result<void, AllocError> {
+        w.u16(group)?;
+        let key = w.open(2)?;
+        if (group == GROUP_X25519) {
+            match (borrow this.shares.x25519) {
+                Some(k) => { w.put(k.publicKey()[..])?; }
+                null => {}
+            }
+        } else if (group == GROUP_SECP256R1) {
+            match (borrow this.shares.p256) {
+                Some(k) => { w.put(k.publicKey().toBytes()[..])?; }
+                null => {}
+            }
+        } else {
+            match (borrow this.shares.p384) {
+                Some(k) => { w.put(k.publicKey().toBytes()[..])?; }
+                null => {}
+            }
+        }
+        w.close(key, 2);
+        return Ok();
+    }
+
+    /// Builds and sends a ClientHello: the first, or the second after a HelloRetryRequest, which offers only
+    /// `retryGroup`'s share and echoes `cookie`. A replayed ClientHello is sent in its place, with the binder made
+    /// here.
+    fn sendHello(borrow mut this, random: [u8; 32], cookie: Slice<u8>) -> Result<void, TlsError> {
+        let config = this.config.clone();
+        let c = config.get();
+        var w = Writer.create();
+        memory(w.u8(HANDSHAKE_CLIENT_HELLO))?;
+        let bodyAt = memory(w.open(3))?;
+        memory(w.u16(0x0303))?;
+        memory(w.put(random[..]))?;
+        let sid = memory(w.open(1))?;
+        memory(w.put(this.sessionId.view()))?;
+        w.close(sid, 1);
+        let suites = memory(w.open(2))?;
+        for (s in c.suites.view()) {
+            memory(w.u16(suiteCode(s)))?;
+        }
+        w.close(suites, 2);
+        memory(w.u8(1))?;
+        memory(w.u8(0))?;
+        let exts = memory(w.open(2))?;
+        var address = [0u8; 16];
+        if (this.host.length > 0 && parseIpAddress(this.host.view(), mut address[..]) == 0) {
+            memory(w.u16(EXT_SERVER_NAME))?;
+            let sn = memory(w.open(2))?;
+            let list = memory(w.open(2))?;
+            memory(w.u8(0))?;
+            let name = memory(w.open(2))?;
+            memory(w.put(this.host.view()))?;
+            w.close(name, 2);
+            w.close(list, 2);
+            w.close(sn, 2);
+        }
+        memory(w.u16(EXT_SUPPORTED_GROUPS))?;
+        let sg = memory(w.open(2))?;
+        let groups = memory(w.open(2))?;
+        for (g in c.offeredGroups.view()) {
+            memory(w.u16(g))?;
+        }
+        w.close(groups, 2);
+        w.close(sg, 2);
+        memory(w.u16(EXT_KEY_SHARE))?;
+        let ks = memory(w.open(2))?;
+        let entries = memory(w.open(2))?;
+        if (this.retried) {
+            let group = this.retryGroup();
+            memory(this.writeShare(mut w, group))?;
+        } else {
+            for (g in c.shareGroups.view()) {
+                memory(this.writeShare(mut w, g))?;
+            }
+        }
+        w.close(entries, 2);
+        w.close(ks, 2);
+        memory(w.u16(EXT_SUPPORTED_VERSIONS))?;
+        memory(w.u16(3))?;
+        memory(w.u8(2))?;
+        memory(w.u16(TLS13))?;
+        memory(w.u16(EXT_SIGNATURE_ALGORITHMS))?;
+        let sa = memory(w.open(2))?;
+        let schemes = memory(w.open(2))?;
+        for (s in CLIENT_SCHEMES) {
+            memory(w.u16(s))?;
+        }
+        w.close(schemes, 2);
+        w.close(sa, 2);
+        if (cookie.length > 0) {
+            memory(w.u16(EXT_COOKIE))?;
+            let ck = memory(w.open(2))?;
+            let value = memory(w.open(2))?;
+            memory(w.put(cookie))?;
+            w.close(value, 2);
+            w.close(ck, 2);
+        }
+        memory(w.u16(EXT_PSK_KEY_EXCHANGE_MODES))?;
+        memory(w.u16(2))?;
+        memory(w.u8(1))?;
+        memory(w.u8(PSK_DHE_KE))?;
+        if (c.alpn.length > 0) {
+            memory(w.u16(EXT_ALPN))?;
+            let al = memory(w.open(2))?;
+            let list = memory(w.open(2))?;
+            for (p in c.alpn.view()) {
+                let name = memory(w.open(1))?;
+                memory(w.put(p.view()))?;
+                w.close(name, 1);
+            }
+            w.close(list, 2);
+            w.close(al, 2);
+        }
+        // pre_shared_key, last (§4.2.11), with a binder of zeros for now.
+        let hashLength: usize = match (borrow this.session) {
+            Some(s) => if (suiteUsesSha384(s.suite)) 48 else 32,
+            null => 0,
+        };
+        match (borrow this.session) {
+            Some(s) => {
+                let age = truncate<u32>(c.now() - s.receivedMillis) + s.ageAdd; // wraps, as §4.2.11.1 says
+                memory(w.u16(EXT_PRE_SHARED_KEY))?;
+                let psk = memory(w.open(2))?;
+                let identities = memory(w.open(2))?;
+                let identity = memory(w.open(2))?;
+                memory(w.put(s.ticket.view()))?;
+                w.close(identity, 2);
+                memory(w.u32(age))?;
+                w.close(identities, 2);
+                let binders = memory(w.open(2))?;
+                let binder = memory(w.open(1))?;
+                for (i in 0..hashLength) {
+                    memory(w.u8(0))?;
+                }
+                w.close(binder, 1);
+                w.close(binders, 2);
+                w.close(psk, 2);
+            }
+            null => {}
+        }
+        w.close(exts, 2);
+        w.close(bodyAt, 3);
+
+        // A replayed ClientHello in place of this one.
+        let index: usize = if (this.retried) 1 else 0;
+        var hello = w.bytes;
+        if (index < c.replayHellos.length) {
+            hello = memory(copyBytes(c.replayHellos[index].view()))?;
+        }
+        if (hashLength > 0) {
+            let binderAt = hello.length - hashLength;
+            let binder = this.binderOf(hello.view()[..binderAt - 3])?;
+            hello.viewMut()[binderAt..].copyFrom(binder.view());
+        }
+        this.offered.clear();
+        listExtensions(hello.view(), mut this.offered)?;
+        if (this.retried) {
+            this.transcript.update(hello.view());
+            this.sendChangeCipherSpec()?;
+        }
+        this.plainRecord(CONTENT_HANDSHAKE, hello.view())?;
+        this.hello = hello;
+        return Ok();
+    }
+
+    /// The PSK binder of the ClientHello up to its binders (§4.2.11.2), after the HelloRetryRequest's transcript.
+    fn binderOf(borrow this, partialHello: Slice<u8>) -> Result<HashValue, TlsError> {
+        return match (borrow this.session) {
+            Some(s) => {
+                let sha384 = suiteUsesSha384(s.suite);
+                let early = KeySchedule.create(sha384, s.psk.view());
+                let binderKey = early.derive("res binder", hashOf(sha384, []).view());
+                // The transcript so far: empty, or message_hash and the HelloRetryRequest.
+                var transcript = if (this.retried) this.transcript.copy() else Transcript.create(sha384);
+                transcript.update(partialHello);
+                Ok(finishedData(sha384, binderKey.view(), transcript.current().view()))
+            }
+            null => Err(TlsError.Alert(AlertDescription.InternalError)),
+        };
+    }
+
+    /// The group the HelloRetryRequest asked for: the one share made after it.
+    fn retryGroup(borrow this) -> u16 {
+        let config = this.config.clone();
+        let c = config.get();
+        for (g in c.offeredGroups.view()) {
+            var shared = false;
+            for (s in c.shareGroups.view()) {
+                shared = shared || s == g;
+            }
+            let made = if (g == GROUP_X25519) this.shares.x25519.isSome()
+                else if (g == GROUP_SECP256R1) this.shares.p256.isSome()
+                else this.shares.p384.isSome();
+            if (!shared && made) {
+                return g;
+            }
+        }
+        // The group asked for had a share already in the first ClientHello's list, but none was sent: impossible,
+        // since the HelloRetryRequest is refused then.
+        return 0;
+    }
+
+    // ---- The server's messages ----
+
+    fn handleServerHello(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        let sh = parseServerHello(message, this.sessionId.view(), this.offered.view())?;
+        let config = this.config.clone();
+        let c = config.get();
+        var known = false;
+        for (s in c.suites.view()) {
+            known = known || suiteCode(s) == suiteCode(sh.suite);
+        }
+        if (!known) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+        }
+        if (sh.retry) {
+            return this.handleRetry(message, sh);
+        }
+        if (this.retried && suiteCode(sh.suite) != suiteCode(this.suite)) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // §4.1.4
+        }
+        // The PSK: the one identity offered, with a suite of the same hash (§4.2.11).
+        var psk = HashValue.empty(0);
+        if (sh.hasPsk) {
+            match (borrow this.session) {
+                Some(s) => {
+                    if (sh.pskIndex != 0 || suiteUsesSha384(s.suite) != suiteUsesSha384(sh.suite)) {
+                        return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+                    }
+                    psk = s.psk.clone();
+                }
+                null => { return Err(TlsError.Alert(AlertDescription.UnsupportedExtension)); }
+            }
+            this.pskAccepted = true;
+        }
+        if (sh.group == 0) {
+            return Err(TlsError.Alert(AlertDescription.MissingExtension)); // psk_ke is not offered
+        }
+        var shared = memory(Vector<u8>.withCapacity(48))?;
+        let illegal = TlsError.Alert(AlertDescription.IllegalParameter);
+        if (sh.group == GROUP_X25519) {
+            match (borrow this.shares.x25519) {
+                Some(k) => {
+                    let s = k.sharedSecret(sh.share.view()) ?? { return Err(illegal); };
+                    memory(shared.extend(s[..]))?;
+                }
+                null => { return Err(illegal); }
+            }
+        } else if (sh.group == GROUP_SECP256R1) {
+            match (borrow this.shares.p256) {
+                Some(k) => {
+                    let peer = P256PublicKey.fromBytes(sh.share.view()) ?? { return Err(illegal); };
+                    memory(shared.extend(k.sharedSecret(peer)[..]))?;
+                }
+                null => { return Err(illegal); }
+            }
+        } else if (sh.group == GROUP_SECP384R1) {
+            match (borrow this.shares.p384) {
+                Some(k) => {
+                    let peer = P384PublicKey.fromBytes(sh.share.view()) ?? { return Err(illegal); };
+                    memory(shared.extend(k.sharedSecret(peer)[..]))?;
+                }
+                null => { return Err(illegal); }
+            }
+        } else {
+            return Err(illegal);
+        }
+        if (this.retried && sh.group != this.retryGroup()) {
+            return Err(illegal);
+        }
+        if (!this.retried) {
+            this.suite = sh.suite;
+            this.sha384 = suiteUsesSha384(sh.suite);
+            this.transcript = Transcript.create(this.sha384);
+            this.transcript.update(this.hello.view());
+        }
+        this.transcript.update(message);
+        this.schedule = KeySchedule.create(this.sha384, psk.view());
+        this.schedule.advance(shared.view());
+        let wipe = shared.viewMut();
+        Secret.wipe(mut wipe);
+        let helloHash = this.transcript.current();
+        this.clientHandshakeSecret = this.schedule.derive("c hs traffic", helloHash.view());
+        this.serverHandshakeSecret = this.schedule.derive("s hs traffic", helloHash.view());
+        if (this.config.get().keyLogging) {
+            let random = this.clientRandom;
+            logKey(mut this.keyLog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", random[..], this.clientHandshakeSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_HANDSHAKE_TRAFFIC_SECRET", random[..], this.serverHandshakeSecret.view())?;
+        }
+        this.reading = RecordProtection.create(this.suite, this.serverHandshakeSecret.view());
+        this.state = ClientState.ExpectEncryptedExtensions;
+        return Ok();
+    }
+
+    /// A HelloRetryRequest (§4.1.4): the transcript starts again from the first ClientHello's hash, and the second
+    /// ClientHello offers the group asked for.
+    fn handleRetry(borrow mut this, message: Slice<u8>, sh: ServerHelloFields) -> Result<void, TlsError> {
+        let illegal = TlsError.Alert(AlertDescription.IllegalParameter);
+        if (this.retried) {
+            return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+        }
+        let config = this.config.clone();
+        let c = config.get();
+        // The group asked for must be offered, and not one with a share already; a request that changes nothing
+        // is refused.
+        if (sh.group != 0) {
+            var listed = false;
+            for (g in c.offeredGroups.view()) {
+                listed = listed || g == sh.group;
+            }
+            for (g in c.shareGroups.view()) {
+                listed = listed && g != sh.group;
+            }
+            if (!listed) {
+                return Err(illegal);
+            }
+        } else if (sh.cookie.length == 0) {
+            return Err(illegal);
+        }
+        if (sh.group == 0) {
+            // Only a cookie: the same shares again. ceetls's own keys go on; it asks for nothing else.
+            return Err(illegal);
+        }
+        this.retried = true;
+        this.suite = sh.suite;
+        this.sha384 = suiteUsesSha384(sh.suite);
+        let firstHash = hashOf(this.sha384, this.hello.view());
+        this.transcript = Transcript.create(this.sha384);
+        let header = [HANDSHAKE_MESSAGE_HASH, 0, 0, truncate<u8>(firstHash.length)];
+        this.transcript.update(header[..]);
+        this.transcript.update(firstHash.view());
+        this.transcript.update(message);
+        // A session whose hash is not the suite's cannot be offered now (§4.1.4).
+        let keep = match (borrow this.session) {
+            Some(s) => suiteUsesSha384(s.suite) == this.sha384,
+            null => false,
+        };
+        if (!keep) {
+            this.session = null;
+        }
+        this.makeShare(sh.group)?;
+        var random = [0u8; 32];
+        random[..].copyFrom(this.hello.view()[6..38]);
+        this.sendHello(random, sh.cookie.view())?;
+        return Ok();
+    }
+
+    fn handleEncryptedExtensions(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        let decode = TlsError.Alert(AlertDescription.DecodeError);
+        var c = Cursor.over(message);
+        c.at = 4;
+        var exts = c.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+        if (!c.finished()) {
+            return Err(decode);
+        }
+        var seen = Vector<u16>.create();
+        let config = this.config.clone();
+        let cfg = config.get();
+        while (!exts.finished()) {
+            let kind = exts.u16(message) ?? { return Err(decode); };
+            var body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+            for (k in seen.view()) {
+                if (k == kind) {
+                    return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+                }
+            }
+            memory(seen.push(kind))?;
+            var offered = false;
+            for (k in this.offered.view()) {
+                offered = offered || k == kind;
+            }
+            if (!offered || kind == EXT_KEY_SHARE || kind == EXT_PRE_SHARED_KEY || kind == EXT_SUPPORTED_VERSIONS ||
+                kind == EXT_COOKIE || kind == EXT_SIGNATURE_ALGORITHMS || kind == EXT_PSK_KEY_EXCHANGE_MODES) {
+                // Only the responses to what the client sent, and none of these (§4.2).
+                return Err(TlsError.Alert(AlertDescription.UnsupportedExtension));
+            }
+            if (kind == EXT_SERVER_NAME) {
+                if (!body.finished()) {
+                    return Err(decode);
+                }
+            } else if (kind == EXT_ALPN) {
+                var list = body.vector(message, 2, 2, 65535) ?? { return Err(decode); };
+                var name = list.vector(message, 1, 1, 255) ?? { return Err(decode); };
+                if (!list.finished() || !body.finished()) {
+                    return Err(decode);
+                }
+                let chosen = message[name.at..name.end];
+                var known = false;
+                for (p in cfg.alpn.view()) {
+                    known = known || p.view() == chosen;
+                }
+                if (!known) {
+                    return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+                }
+                memory(this.chosenAlpn.extend(chosen))?;
+            } else if (kind == EXT_RECORD_SIZE_LIMIT) {
+                let limit = body.u16(message) ?? { return Err(decode); };
+                if (!body.finished()) {
+                    return Err(decode);
+                }
+                if (limit < 64) {
+                    return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // RFC 8449 §4
+                }
+                let plain = (limit as usize) - 1;
+                this.recordLimit = if (plain < RECORD_PLAINTEXT_MAX) plain else RECORD_PLAINTEXT_MAX;
+            }
+            // supported_groups (the server's preference, §4.2.7) and the rest are only noted.
+        }
+        this.transcript.update(message);
+        this.state = if (this.pskAccepted) ClientState.ExpectFinished else ClientState.ExpectCertificate;
+        return Ok();
+    }
+
+    fn handleCertificateRequest(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        let decode = TlsError.Alert(AlertDescription.DecodeError);
+        var c = Cursor.over(message);
+        c.at = 4;
+        let context = c.vector(message, 1, 0, 255) ?? { return Err(decode); };
+        var exts = c.vector(message, 2, 2, 65535) ?? { return Err(decode); };
+        if (!c.finished()) {
+            return Err(decode);
+        }
+        if (!context.finished()) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // empty in the handshake (§4.3.2)
+        }
+        var schemes = false;
+        while (!exts.finished()) {
+            let kind = exts.u16(message) ?? { return Err(decode); };
+            var body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+            if (kind == EXT_SIGNATURE_ALGORITHMS) {
+                if (schemes) {
+                    return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+                }
+                schemes = true;
+                var list = body.vector(message, 2, 2, 65534) ?? { return Err(decode); };
+                if (!body.finished() || list.remaining() % 2 != 0) {
+                    return Err(decode);
+                }
+                while (!list.finished()) {
+                    memory(this.requestedSchemes.push(list.u16(message) ?? { return Err(decode); }))?;
+                }
+            }
+        }
+        if (!schemes) {
+            return Err(TlsError.Alert(AlertDescription.MissingExtension));
+        }
+        this.certificateRequested = true;
+        this.transcript.update(message);
+        return Ok();
+    }
+
+    fn handleCertificate(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        readCertificateList(message, mut this.peerChain)?;
+        if (this.peerChain.length == 0) {
+            return Err(TlsError.Alert(AlertDescription.DecodeError)); // §4.4.2.4
+        }
+        let config = this.config.clone();
+        let cfg = config.get();
+        if (cfg.replayServerKey.length == 0) {
+            let now = truncate<i64>(cfg.now() / 1000);
+            let host = StringView.fromUtf8(this.host.view()) ?? {
+                return Err(TlsError.Alert(AlertDescription.InternalError));
+            };
+            match (cfg.roots.verify(this.peerChain.view(), now, ChainPurpose.ServerAuth, host)) {
+                Ok(_) => {}
+                Err(ChainError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+                Err(e) => { return Err(TlsError.PeerCertificate(e)); }
+            }
+        }
+        this.transcript.update(message);
+        this.state = ClientState.ExpectCertificateVerify;
+        return Ok();
+    }
+
+    fn handleCertificateVerify(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        let config = this.config.clone();
+        let hash = this.transcript.current();
+        checkCertificateVerify(
+            message, hash.view(), true, this.peerChain[0].view(), config.get().replayServerKey.view(),
+        )?;
+        this.transcript.update(message);
+        this.state = ClientState.ExpectFinished;
+        return Ok();
+    }
+
+    fn handleFinished(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        let expected = finishedData(this.sha384, this.serverHandshakeSecret.view(), this.transcript.current().view());
+        if (message.length != 4 + expected.length) {
+            return Err(TlsError.Alert(AlertDescription.DecodeError));
+        }
+        if (!ConstantTime.equal(message[4..], expected.view())) {
+            return Err(TlsError.Alert(AlertDescription.DecryptError));
+        }
+        this.transcript.update(message);
+        this.schedule.advance([]);
+        let finishedHash = this.transcript.current();
+        this.clientTrafficSecret = this.schedule.derive("c ap traffic", finishedHash.view());
+        this.serverTrafficSecret = this.schedule.derive("s ap traffic", finishedHash.view());
+        if (this.config.get().keyLogging) {
+            let random = this.clientRandom;
+            let exporter = this.schedule.derive("exp master", finishedHash.view());
+            logKey(mut this.keyLog, "CLIENT_TRAFFIC_SECRET_0", random[..], this.clientTrafficSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_TRAFFIC_SECRET_0", random[..], this.serverTrafficSecret.view())?;
+            logKey(mut this.keyLog, "EXPORTER_SECRET", random[..], exporter.view())?;
+        }
+        this.reading = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
+
+        // The client's flight: its Certificate (and CertificateVerify) when one was asked for, then its Finished, under its handshake
+        // keys, after compatibility mode's ChangeCipherSpec.
+        this.sendChangeCipherSpec()?;
+        this.writing = RecordProtection.create(this.suite, this.clientHandshakeSecret.view());
+        var flight = Writer.create();
+        if (this.certificateRequested) {
+            // The certificate, when the client has one whose scheme the server takes; else none (§4.4.2).
+            let config = this.config.clone();
+            match (borrow config.get().certificate) {
+                Some(k) => {
+                    var taken = false;
+                    for (scheme in this.requestedSchemes.view()) {
+                        taken = taken || scheme == signingScheme(k);
+                    }
+                    if (taken) {
+                        writeCertificateMessage(mut flight, mut this.transcript, k.chain.view())?;
+                        writeCertificateVerify(mut flight, mut this.transcript, k, false)?;
+                        this.certificateSent = true;
+                    }
+                }
+                null => {}
+            }
+            if (!this.certificateSent) {
+                let none: Slice<Vector<u8>> = [];
+                writeCertificateMessage(mut flight, mut this.transcript, none)?;
+            }
+        }
+        let finishedAt = flight.bytes.length;
+        let verify = finishedData(this.sha384, this.clientHandshakeSecret.view(), this.transcript.current().view());
+        memory(flight.u8(HANDSHAKE_FINISHED))?;
+        memory(flight.u24(verify.length))?;
+        memory(flight.put(verify.view()))?;
+        this.transcript.update(flight.bytes.view()[finishedAt..]);
+        this.sealHandshake(flight.bytes.view())?;
+        this.resumptionSecret = this.schedule.derive("res master", this.transcript.current().view());
+        this.writing = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
+        this.state = ClientState.Connected;
+        this.handshakeTotal = 0;
+        memory(this.events.push(TlsEvent.HandshakeDone))?;
+        return Ok();
+    }
+
+    /// A NewSessionTicket (§4.6.1): kept, up to CLIENT_SESSIONS_MAX, as a session for `takeSession`.
+    fn handleTicket(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        let decode = TlsError.Alert(AlertDescription.DecodeError);
+        var c = Cursor.over(message);
+        c.at = 4;
+        let lifetime = c.u32(message) ?? { return Err(decode); };
+        let ageAdd = c.u32(message) ?? { return Err(decode); };
+        let nonce = c.vector(message, 1, 0, 255) ?? { return Err(decode); };
+        let ticket = c.vector(message, 2, 1, 65535) ?? { return Err(decode); };
+        var exts = c.vector(message, 2, 0, 65534) ?? { return Err(decode); };
+        if (!c.finished()) {
+            return Err(decode);
+        }
+        while (!exts.finished()) {
+            let _ = exts.u16(message) ?? { return Err(decode); };
+            let _ = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+        }
+        if (lifetime > TICKET_LIFETIME_MAX) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+        }
+        if (lifetime == 0 || this.sessions.length == CLIENT_SESSIONS_MAX) {
+            return Ok();
+        }
+        let config = this.config.clone();
+        let session = TlsSession {
+            suite: this.suite,
+            psk: expandLabel(this.sha384, this.resumptionSecret.view(), "resumption", message[nonce.at..nonce.end]),
+            ticket: memory(copyBytes(message[ticket.at..ticket.end]))?,
+            ageAdd: ageAdd,
+            receivedMillis: config.get().now(),
+            lifetime: lifetime,
+            serverName: memory(copyBytes(this.host.view()))?,
+            protocol: memory(copyBytes(this.chosenAlpn.view()))?,
+        };
+        return memory(this.sessions.push(session));
+    }
+
+    fn handleKeyUpdate(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
+        if (message.length != 5) {
+            return Err(TlsError.Alert(AlertDescription.DecodeError));
+        }
+        if (message[4] > 1) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+        }
+        this.serverTrafficSecret = nextTrafficSecret(this.sha384, this.serverTrafficSecret.view());
+        this.reading = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
+        if (message[4] == 1 && !this.sentClose) {
+            this.updateWriteKeys(false)?;
+        }
+        return Ok();
+    }
+
+    fn updateWriteKeys(borrow mut this, requestUpdate: bool) -> Result<void, TlsError> {
+        let request: u8 = if (requestUpdate) 1 else 0;
+        let message = [HANDSHAKE_KEY_UPDATE, 0, 0, 1, request];
+        match (borrow mut this.writing) {
+            Some(w) => { memory(w.seal(CONTENT_HANDSHAKE, message[..], 0, mut this.output))?; }
+            null => { return Err(TlsError.Alert(AlertDescription.InternalError)); }
+        }
+        this.clientTrafficSecret = nextTrafficSecret(this.sha384, this.clientTrafficSecret.view());
+        this.writing = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
+        return Ok();
+    }
+}
+
+/// The extension types of a ClientHello this client built or replays.
+fn listExtensions(hello: Slice<u8>, into: borrow mut Vector<u16>) -> Result<void, TlsError> {
+    let broken = TlsError.Alert(AlertDescription.InternalError);
+    var c = Cursor.over(hello);
+    c.at = 4 + 2 + 32;
+    let _ = c.vector(hello, 1, 0, 32) ?? { return Err(broken); };
+    let _ = c.vector(hello, 2, 2, 65534) ?? { return Err(broken); };
+    let _ = c.vector(hello, 1, 1, 255) ?? { return Err(broken); };
+    var exts = c.vector(hello, 2, 0, 65535) ?? { return Err(broken); };
+    while (!exts.finished()) {
+        let kind = exts.u16(hello) ?? { return Err(broken); };
+        let _ = exts.vector(hello, 2, 0, 65535) ?? { return Err(broken); };
+        memory(into.push(kind))?;
+    }
+    return Ok();
+}
+
+/// A ServerHello or HelloRetryRequest (§4.1.3, §4.1.4), checked against what the client sent: its session ID and
+/// extensions.
+fn parseServerHello(
+    message: Slice<u8>,
+    sessionId: Slice<u8>,
+    offered: Slice<u16>,
+) -> Result<ServerHelloFields, TlsError> {
+    let decode = TlsError.Alert(AlertDescription.DecodeError);
+    let illegal = TlsError.Alert(AlertDescription.IllegalParameter);
+    var c = Cursor.over(message);
+    c.at = 4;
+    let version = c.u16(message) ?? { return Err(decode); };
+    let random = c.take(32) ?? { return Err(decode); };
+    let echo = c.vector(message, 1, 0, 32) ?? { return Err(decode); };
+    let code = c.u16(message) ?? { return Err(decode); };
+    let compression = c.u8(message) ?? { return Err(decode); };
+    var exts = c.vector(message, 2, 6, 65535) ?? { return Err(decode); };
+    if (!c.finished()) {
+        return Err(decode);
+    }
+    if (version != 0x0303) {
+        return Err(TlsError.Alert(AlertDescription.ProtocolVersion));
+    }
+    if (message[echo.at..echo.end] != sessionId || compression != 0) {
+        return Err(illegal);
+    }
+    let suite = suiteOf(code) ?? { return Err(illegal); };
+    var sh = ServerHelloFields {
+        retry: message[random.at..random.end] == RETRY_RANDOM[..],
+        suite: suite,
+        group: 0,
+        share: Vector<u8>.create(),
+        hasPsk: false,
+        pskIndex: 0,
+        cookie: Vector<u8>.create(),
+    };
+    var seen = Vector<u16>.create();
+    var tls13 = false;
+    while (!exts.finished()) {
+        let kind = exts.u16(message) ?? { return Err(decode); };
+        var body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+        for (k in seen.view()) {
+            if (k == kind) {
+                return Err(illegal);
+            }
+        }
+        memory(seen.push(kind))?;
+        var sent = false;
+        for (k in offered) {
+            sent = sent || k == kind;
+        }
+        if (!sent && !(sh.retry && kind == EXT_COOKIE)) {
+            return Err(TlsError.Alert(AlertDescription.UnsupportedExtension));
+        }
+        if (kind == EXT_SUPPORTED_VERSIONS) {
+            let v = body.u16(message) ?? { return Err(decode); };
+            if (v != TLS13) {
+                return Err(illegal);
+            }
+            tls13 = true;
+        } else if (kind == EXT_KEY_SHARE) {
+            sh.group = body.u16(message) ?? { return Err(decode); };
+            if (!sh.retry) {
+                let key = body.vector(message, 2, 1, 65535) ?? { return Err(decode); };
+                memory(sh.share.extend(message[key.at..key.end]))?;
+            }
+        } else if (kind == EXT_PRE_SHARED_KEY && !sh.retry) {
+            sh.hasPsk = true;
+            sh.pskIndex = body.u16(message) ?? { return Err(decode); };
+        } else if (kind == EXT_COOKIE && sh.retry) {
+            let value = body.vector(message, 2, 1, 65535) ?? { return Err(decode); };
+            memory(sh.cookie.extend(message[value.at..value.end]))?;
+        } else {
+            return Err(illegal); // no other extension belongs in a ServerHello (§4.2)
+        }
+        if (!body.finished()) {
+            return Err(decode);
+        }
+    }
+    if (!tls13) {
+        // A TLS 1.2 server: this client speaks only 1.3 (TLS 1.2 is stage 3b).
+        return Err(TlsError.Alert(AlertDescription.ProtocolVersion));
+    }
+    return Ok(sh);
+}

@@ -1,0 +1,171 @@
+// The X.509 reader and the chain checker fuzzed (ADR 0003 §3), with the TLS fuzzers' generator (FuzzRandom). The
+// seeds are chains that verify: web_tls's server and client certificates under its CA, a leaf through an
+// intermediate, and an RSA-PSS leaf under an RSA root; each input mutates the bytes of one or more of a chain's
+// certificates.
+//
+// The invariants:
+//   - no panic, and none from running out of memory (the allocation sweep runs this test too);
+//   - a certificate that reads gives its subject and names as text, and answers a host and an address;
+//   - a chain whose bytes changed never verifies: every byte of a certificate is under its signature, or is the
+//     signature, or must match what is (the outer signatureAlgorithm, the DER around them), so a change that still
+//     verifies is a certificate accepted with bytes its issuer did not sign.
+//
+// CEETLS_FUZZ_INPUTS and CEETLS_FUZZ_SEED as for the TLS fuzzers'. A long run:
+//   CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=7 ceesafec test --filter fuzzX509 --timeout 3600 --show-output
+
+/// A chain that verifies, with what it verifies against.
+struct ChainSeed {
+    chain: Vector<Vector<u8>>;
+    roots: TrustStore;
+    /// 0: localhost, 1: leaf.chain.test, 2: rsa.test, 3: none (a client's certificate).
+    host: u8;
+    purpose: ChainPurpose;
+}
+
+fn seedHost(host: u8) -> StringView => match (host) {
+    0 => "localhost",
+    1 => "leaf.chain.test",
+    2 => "rsa.test",
+    _ => "",
+};
+
+fn chainSeed(chain: Slice<StringView>, root: StringView, host: u8, purpose: ChainPurpose) -> ChainSeed =>
+    ChainSeed { chain: chainOf(chain)!, roots: storeOf([root][..])!, host: host, purpose: purpose };
+
+fn chainSeeds() -> Vector<ChainSeed> {
+    var all = Vector<ChainSeed>.create();
+    all.push(chainSeed([webServerPem()][..], webCaPem(), 0, ChainPurpose.ServerAuth))!;
+    all.push(chainSeed([chainLeafPem(), chainIntPem()][..], chainRootPem(), 1, ChainPurpose.ServerAuth))!;
+    all.push(chainSeed([rsaPssLeafPem()][..], rsaCaPem(), 2, ChainPurpose.ServerAuth))!;
+    all.push(chainSeed([webClientPem()][..], webCaPem(), 3, ChainPurpose.ClientAuth))!;
+    return all;
+}
+
+/// One mutation of `der`: a bit, a byte, an interesting byte, a nudged byte (a length, often), a range deleted or
+/// repeated, random bytes inserted, or the end cut off.
+fn mutateDer(r: borrow mut FuzzRandom, der: borrow mut Vector<u8>) {
+    let n = der.length;
+    if (n == 0) {
+        der.push(0x30)!;
+        return;
+    }
+    let kind = r.below(8);
+    let at = r.below(n);
+    if (kind == 0) {
+        der[at] = der[at] ^ truncate<u8>(1u32 << truncate<u32>(r.below(8)));
+    } else if (kind == 1) {
+        der[at] = truncate<u8>(r.next());
+    } else if (kind == 2) {
+        der[at] = INTERESTING[r.below(8)];
+    } else if (kind == 3) {
+        der[at] = der[at].wrappingAdd(truncate<u8>(r.below(5))).wrappingSub(2);
+    } else if (kind == 4) {
+        let count = 1 + r.below(if (n - at < 32) n - at else 32);
+        let cut = joined(der.view()[..at], der.view()[at + count..]);
+        der.clear();
+        der.extend(cut.view())!;
+    } else if (kind == 5) {
+        let count = 1 + r.below(if (n - at < 32) n - at else 32);
+        let piece = joined(der.view()[at..at + count], []);
+        var grown = joined(der.view()[..at + count], piece.view());
+        grown.extend(der.view()[at + count..])!;
+        der.clear();
+        der.extend(grown.view())!;
+    } else if (kind == 6) {
+        var grown = joined(der.view()[..at], []);
+        for (k in 0..1 + r.below(8)) {
+            grown.push(truncate<u8>(r.next()))!;
+        }
+        grown.extend(der.view()[at..])!;
+        der.clear();
+        der.extend(grown.view())!;
+    } else {
+        der.truncate(at);
+    }
+}
+
+/// The reader's invariants on `der`: nothing panics. 0, or a code for `x509BrokenText`.
+fn readOne(der: Slice<u8>) -> u8 {
+    let c = match (Certificate.parse(der)) {
+        Ok(c) => c,
+        Err(_) => { return 0; }
+    };
+    var text = Vector<u8>.create();
+    if (c.subjectText(mut text).isErr() || c.namesText(mut text).isErr()) {
+        return 0; // out of memory, under the sweep
+    }
+    let _ = c.matchesHost("localhost");
+    let _ = c.matchesHost("a.b.example.com");
+    let _ = c.matchesIp([127u8, 0, 0, 1][..]);
+    let _ = c.notBefore();
+    return 0;
+}
+
+/// Whether every seed verifies as it is (out of memory as an AllocError, for the sweep).
+fn seedsVerify(seeds: borrow Vector<ChainSeed>) -> Result<bool, AllocError> {
+    for (s in seeds.view()) {
+        match (s.roots.verify(s.chain.view(), CHAIN_NOW, s.purpose, seedHost(s.host))) {
+            Ok(_) => {}
+            Err(ChainError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+            Err(_) => { return Ok(false); }
+        }
+    }
+    return Ok(true);
+}
+
+fn x509BrokenText(code: u8) -> StringView => match (code) {
+    1 => "a seed chain did not verify",
+    2 => "a chain with changed bytes verified",
+    _ => "an unknown failure",
+};
+
+@test
+fn fuzzX509() -> Result<void, TestFailure> {
+    let inputs = settingOf("CEETLS_FUZZ_INPUTS", 40);
+    let seed = settingOf("CEETLS_FUZZ_SEED", 1);
+    var r = FuzzRandom.seeded(seed);
+    let seeds = chainSeeds();
+    // The seeds verify as they are.
+    if (!seedsVerify(seeds)!) {
+        return Check.fail(x509BrokenText(1));
+    }
+    var verified: u64 = 0;
+    var read: u64 = 0;
+    for (n in 0..inputs) {
+        let s = r.below(seeds.length);
+        var chain = Vector<Vector<u8>>.create();
+        for (der in seeds[s].chain.view()) {
+            chain.push(joined(der.view(), []))!;
+        }
+        for (k in 0..1 + r.below(3)) {
+            let i = r.below(chain.length);
+            mutateDer(mut r, mut chain[i]);
+        }
+        var changed = false;
+        for (i in 0..chain.length) {
+            if (chain[i].view() != seeds[s].chain[i].view()) {
+                changed = true;
+            }
+            let _ = readOne(chain[i].view());
+            if (Certificate.parse(chain[i].view()).isOk()) {
+                read += 1;
+            }
+        }
+        match (seeds[s].roots.verify(chain.view(), CHAIN_NOW, seeds[s].purpose, seedHost(seeds[s].host))) {
+            Ok(_) => {
+                verified += 1;
+                if (changed) {
+                    printCount("fuzz: seed ", seed);
+                    printCount("fuzz: failing input ", n);
+                    return Check.fail(x509BrokenText(2));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    printCount("fuzz: seed ", seed);
+    printCount("fuzz: inputs ", inputs);
+    printCount("fuzz: certificates still read ", read);
+    printCount("fuzz: chains unchanged and verified ", verified);
+    return Ok();
+}

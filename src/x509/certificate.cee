@@ -1,0 +1,829 @@
+// An X.509 certificate (RFC 5280), read strictly (ADR 0003 §2.3): the fields the chain checker and TLS need, as
+// spans into the certificate's own DER, which it owns. Refused: anything that is not DER; a version other than 3
+// (or 1, which only a trust anchor may have: the chain checker decides); a signature algorithm other than ECDSA
+// with SHA-256 or SHA-384, or RSA PKCS#1 v1.5 or PSS with SHA-256, SHA-384 or SHA-512; a public key other than
+// P-256, P-384, or RSA of 2048 to 8192 bits; an extension twice; an unknown critical extension.
+
+/// Why a certificate was refused.
+public enum CertificateError {
+    /// Not DER, or not the structure of RFC 5280 §4.1.
+    Malformed,
+    /// A version other than 1 or 3.
+    UnsupportedVersion,
+    /// A signature algorithm ceetls does not verify (SHA-1 and MD5 among them).
+    UnsupportedSignature,
+    /// A public key ceetls does not use.
+    UnsupportedKey,
+    /// An extension marked critical that ceetls does not know.
+    UnknownCriticalExtension,
+    /// The same extension twice.
+    DuplicateExtension,
+    /// No memory for the certificate's copy.
+    OutOfMemory,
+}
+
+/// A range of a certificate's DER.
+struct Span {
+    start: usize;
+    end: usize;
+
+    fn empty() -> Span => Span { start: 0, end: 0 };
+
+    fn isEmpty(borrow this) -> bool => this.start == this.end;
+}
+
+/// The kind of a certificate's public key.
+public enum CertificateKeyKind {
+    P256,
+    P384,
+    Rsa,
+}
+
+/// The kind of a certificate's signature.
+enum SignatureKind {
+    Ecdsa,
+    RsaPkcs1,
+    RsaPss,
+    /// One ceetls does not verify, kept only on a trust anchor, whose own signature is never checked.
+    Unsupported,
+}
+
+/// A signature algorithm: ECDSA or RSA, its hash, and PSS's salt length.
+struct SignatureAlgorithm {
+    kind: SignatureKind;
+    hash: RsaHash;
+    salt: usize;
+}
+
+// The OIDs' contents (without tag and length).
+const OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_SHA384: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_RSA_SHA256: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_RSA_SHA384: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const OID_RSA_SHA512: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+const OID_RSA_PSS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const OID_MGF1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+const OID_RSA_ENCRYPTION: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const OID_SHA512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+const OID_SECP384R1: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_CLIENT_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+const OID_ANY_EKU: [u8; 4] = [0x55, 0x1d, 0x25, 0x00];
+
+// The extensions under id-ce (2.5.29): the OID's last byte.
+const CE_SUBJECT_KEY_ID: u8 = 14;
+const CE_KEY_USAGE: u8 = 15;
+const CE_SUBJECT_ALT_NAME: u8 = 17;
+const CE_BASIC_CONSTRAINTS: u8 = 19;
+const CE_NAME_CONSTRAINTS: u8 = 30;
+const CE_CRL_DISTRIBUTION: u8 = 31;
+const CE_POLICIES: u8 = 32;
+const CE_AUTHORITY_KEY_ID: u8 = 35;
+const CE_EXT_KEY_USAGE: u8 = 37;
+
+/// keyUsage's bits (RFC 5280 §4.2.1.3), as bit `n` of a mask.
+public const KEY_USAGE_DIGITAL_SIGNATURE: u16 = 0x0001;
+public const KEY_USAGE_KEY_CERT_SIGN: u16 = 0x0020;
+
+// GeneralName's tags (RFC 5280 §4.2.1.6).
+const NAME_DNS: u8 = 0x82;
+const NAME_IP: u8 = 0x87;
+const NAME_EMAIL: u8 = 0x81;
+const NAME_URI: u8 = 0x86;
+
+/// A hash's AlgorithmIdentifier within `e` (a SEQUENCE): SHA-256, SHA-384 or SHA-512, with NULL parameters or none.
+fn readHashAlgorithm(der: Slice<u8>, e: borrow DerElement) -> RsaHash? {
+    if (e.tag != DER_SEQUENCE) {
+        return null;
+    }
+    let oid = derExpect(der, e.start, e.end, DER_OID) ?? { return null; };
+    if (oid.next != e.end) {
+        let p = derExpect(der, oid.next, e.end, DER_NULL) ?? { return null; };
+        if (p.start != p.end || p.next != e.end) {
+            return null;
+        }
+    }
+    if (derIsOid(der, oid, OID_SHA256[..])) {
+        return RsaHash.Sha256;
+    }
+    if (derIsOid(der, oid, OID_SHA384[..])) {
+        return RsaHash.Sha384;
+    }
+    if (derIsOid(der, oid, OID_SHA512[..])) {
+        return RsaHash.Sha512;
+    }
+    return null;
+}
+
+/// RSASSA-PSS-params (RFC 4055 §3.1) within `e`: the hash (required: its default, SHA-1, is refused), MGF1 with the
+/// same hash, the salt length (default 20), and the trailer field, which must be 1 if present.
+fn readPssParameters(der: Slice<u8>, e: borrow DerElement) -> SignatureAlgorithm? {
+    if (e.tag != DER_SEQUENCE) {
+        return null;
+    }
+    var at = e.start;
+    let h = derExpect(der, at, e.end, 0xa0) ?? { return null; };
+    let hashAlgorithm = derRead(der, h.start, h.end) ?? { return null; };
+    if (hashAlgorithm.next != h.end) {
+        return null;
+    }
+    let hash = readHashAlgorithm(der, hashAlgorithm) ?? { return null; };
+    at = h.next;
+    let m = derExpect(der, at, e.end, 0xa1) ?? { return null; };
+    let mgf = derExpect(der, m.start, m.end, DER_SEQUENCE) ?? { return null; };
+    if (mgf.next != m.end) {
+        return null;
+    }
+    let mgfOid = derExpect(der, mgf.start, mgf.end, DER_OID) ?? { return null; };
+    if (!derIsOid(der, mgfOid, OID_MGF1[..])) {
+        return null;
+    }
+    let mgfHash = derRead(der, mgfOid.next, mgf.end) ?? { return null; };
+    if (mgfHash.next != mgf.end) {
+        return null;
+    }
+    let mHash = readHashAlgorithm(der, mgfHash) ?? { return null; };
+    if (mHash != hash) {
+        return null;
+    }
+    at = m.next;
+    var salt: i64 = 20;
+    if (at < e.end && der[at] == 0xa2) {
+        let s = derExpect(der, at, e.end, 0xa2) ?? { return null; };
+        let v = derExpect(der, s.start, s.end, DER_INTEGER) ?? { return null; };
+        if (v.next != s.end) {
+            return null;
+        }
+        salt = derSmallInteger(der, v) ?? { return null; };
+        at = s.next;
+    }
+    if (at < e.end && der[at] == 0xa3) {
+        let t = derExpect(der, at, e.end, 0xa3) ?? { return null; };
+        let v = derExpect(der, t.start, t.end, DER_INTEGER) ?? { return null; };
+        if (v.next != t.end || derSmallInteger(der, v) != Some(1)) {
+            return null;
+        }
+        at = t.next;
+    }
+    if (at != e.end || salt > 1024) {
+        return null;
+    }
+    return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: hash, salt: truncate<usize>(salt) };
+}
+
+/// A signature AlgorithmIdentifier (`e`, a SEQUENCE) of the kinds ceetls verifies. ECDSA's has no parameters
+/// (RFC 5758 §3.2); PKCS#1 v1.5's has NULL or none (RFC 4055 §5).
+fn readSignatureAlgorithm(der: Slice<u8>, e: borrow DerElement) -> SignatureAlgorithm? {
+    if (e.tag != DER_SEQUENCE) {
+        return null;
+    }
+    let oid = derExpect(der, e.start, e.end, DER_OID) ?? { return null; };
+    let hasParameters = oid.next != e.end;
+    if (derIsOid(der, oid, OID_ECDSA_SHA256[..]) || derIsOid(der, oid, OID_ECDSA_SHA384[..])) {
+        if (hasParameters) {
+            return null;
+        }
+        let hash = if (derIsOid(der, oid, OID_ECDSA_SHA256[..])) RsaHash.Sha256 else RsaHash.Sha384;
+        return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: hash, salt: 0 };
+    }
+    if (derIsOid(der, oid, OID_RSA_PSS[..])) {
+        let p = derRead(der, oid.next, e.end) ?? { return null; };
+        if (p.next != e.end) {
+            return null;
+        }
+        return readPssParameters(der, p);
+    }
+    var hash = RsaHash.Sha256;
+    if (derIsOid(der, oid, OID_RSA_SHA384[..])) {
+        hash = RsaHash.Sha384;
+    } else if (derIsOid(der, oid, OID_RSA_SHA512[..])) {
+        hash = RsaHash.Sha512;
+    } else if (!derIsOid(der, oid, OID_RSA_SHA256[..])) {
+        return null;
+    }
+    if (hasParameters) {
+        let p = derExpect(der, oid.next, e.end, DER_NULL) ?? { return null; };
+        if (p.start != p.end || p.next != e.end) {
+            return null;
+        }
+    }
+    return SignatureAlgorithm { kind: SignatureKind.RsaPkcs1, hash: hash, salt: 0 };
+}
+
+/// Whether `e` is a Name (RFC 5280 §4.1.2.4): a SEQUENCE of SETs, each of one or more SEQUENCEs of an OID and a
+/// value.
+fn isName(der: Slice<u8>, e: borrow DerElement) -> bool {
+    if (e.tag != DER_SEQUENCE) {
+        return false;
+    }
+    var at = e.start;
+    while (at < e.end) {
+        let rdn = derExpect(der, at, e.end, DER_SET) ?? { return false; };
+        if (rdn.start == rdn.end) {
+            return false;
+        }
+        var a = rdn.start;
+        while (a < rdn.end) {
+            let atv = derExpect(der, a, rdn.end, DER_SEQUENCE) ?? { return false; };
+            let attribute = derExpect(der, atv.start, atv.end, DER_OID) ?? { return false; };
+            let value = derRead(der, attribute.next, atv.end) ?? { return false; };
+            if (value.next != atv.end) {
+                return false;
+            }
+            a = atv.next;
+        }
+        at = rdn.next;
+    }
+    return true;
+}
+
+/// Whether `e` is GeneralNames' content `start..end`: one or more GeneralNames, each well formed as far as ceetls
+/// reads them (an IP address of 4 or 16 bytes).
+fn isGeneralNames(der: Slice<u8>, start: usize, end: usize) -> bool {
+    if (start == end) {
+        return false;
+    }
+    var at = start;
+    while (at < end) {
+        let name = derRead(der, at, end) ?? { return false; };
+        if ((name.tag & 0x80) == 0) {
+            return false; // GeneralName's choices are all context-specific
+        }
+        if (name.tag == NAME_IP && name.end - name.start != 4 && name.end - name.start != 16) {
+            return false;
+        }
+        at = name.next;
+    }
+    return true;
+}
+
+/// An ASCII byte in lower case.
+fn asciiLower(c: u8) -> u8 => if (c >= 0x41 && c <= 0x5a) c + 0x20 else c;
+
+/// Whether a and b are the same ASCII text, ignoring case.
+fn asciiEqualIgnoringCase(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (asciiLower(a[i]) != asciiLower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `pattern`, a dNSName of a certificate, names `host` (RFC 6125 §6.4): equal ignoring case, or `*.` and
+/// a name of two or more labels that `host`, less its first label (not empty), equals.
+fn dnsNameMatches(pattern: Slice<u8>, host: Slice<u8>) -> bool {
+    if (pattern.length >= 2 && pattern[0] == 0x2a && pattern[1] == 0x2e) {
+        let rest = pattern[1..]; // ".example.com"
+        var dots: usize = 0;
+        for (i in 0..rest.length) {
+            if (rest[i] == 0x2e) {
+                dots += 1;
+            }
+        }
+        if (dots < 2 || rest[rest.length - 1] == 0x2e) {
+            return false;
+        }
+        var first: usize = 0;
+        while (first < host.length && host[first] != 0x2e) {
+            first += 1;
+        }
+        if (first == 0 || first == host.length) {
+            return false;
+        }
+        return asciiEqualIgnoringCase(rest, host[first..]);
+    }
+    return asciiEqualIgnoringCase(pattern, host);
+}
+
+/// The fields read from a certificate: spans into its DER, and values.
+struct CertificateFields {
+    tbs: Span; // the whole TBSCertificate, which the signature covers
+    signatureAlgorithm: SignatureAlgorithm;
+    signature: Span; // the BIT STRING's bytes
+    version: i64;    // 1 or 3
+    issuer: Span;    // the whole Name, tag included
+    subject: Span;
+    validFrom: i64; // seconds since 1970-01-01 UTC
+    validUntil: i64;
+    kind: CertificateKeyKind;
+    key: Span;      // the EC point, or the RSAPublicKey's modulus
+    exponent: Span; // the RSA exponent
+    subjectKeyId: Span;
+    authorityKeyId: Span;
+    hasBasicConstraints: bool;
+    ca: bool;
+    pathLength: i64; // -1 when there is no limit
+    hasKeyUsage: bool;
+    keyUsage: u16;
+    hasExtendedKeyUsage: bool;
+    serverAuth: bool;
+    clientAuth: bool;
+    anyExtendedKeyUsage: bool;
+    subjectAltName: Span;    // GeneralNames' content
+    permittedSubtrees: Span; // GeneralSubtrees' content
+    excludedSubtrees: Span;
+    hasNameConstraints: bool;
+
+    fn empty() -> CertificateFields => CertificateFields {
+        tbs: Span.empty(),
+        signatureAlgorithm: SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: RsaHash.Sha256, salt: 0 },
+        signature: Span.empty(),
+        version: 1,
+        issuer: Span.empty(),
+        subject: Span.empty(),
+        validFrom: 0,
+        validUntil: 0,
+        kind: CertificateKeyKind.P256,
+        key: Span.empty(),
+        exponent: Span.empty(),
+        subjectKeyId: Span.empty(),
+        authorityKeyId: Span.empty(),
+        hasBasicConstraints: false,
+        ca: false,
+        pathLength: -1,
+        hasKeyUsage: false,
+        keyUsage: 0,
+        hasExtendedKeyUsage: false,
+        serverAuth: false,
+        clientAuth: false,
+        anyExtendedKeyUsage: false,
+        subjectAltName: Span.empty(),
+        permittedSubtrees: Span.empty(),
+        excludedSubtrees: Span.empty(),
+        hasNameConstraints: false,
+    };
+
+    /// Reads the fields from `der`.
+    fn read(borrow mut this, der: Slice<u8>, anchor: bool) -> Result<void, CertificateError> {
+        let bad = CertificateError.Malformed;
+        let cert = derExpect(der, 0, der.length, DER_SEQUENCE) ?? { return Err(bad); };
+        if (cert.next != der.length) {
+            return Err(bad);
+        }
+        let tbs = derExpect(der, cert.start, cert.end, DER_SEQUENCE) ?? { return Err(bad); };
+        let outerAlgorithm = derExpect(der, tbs.next, cert.end, DER_SEQUENCE) ?? { return Err(bad); };
+        let signature = derExpect(der, outerAlgorithm.next, cert.end, DER_BIT_STRING) ?? { return Err(bad); };
+        if (signature.next != cert.end) {
+            return Err(bad);
+        }
+        let signatureStart = derBitStringBytes(der, signature) ?? { return Err(bad); };
+        this.tbs = Span { start: tbs.at, end: tbs.next };
+        this.signature = Span { start: signatureStart, end: signature.end };
+
+        var at = tbs.start;
+        // version [0] EXPLICIT: absent for v1 (DER leaves the default out), else 2 for v3; v2 is not taken.
+        if (at < tbs.end && der[at] == 0xa0) {
+            let v = derExpect(der, at, tbs.end, 0xa0) ?? { return Err(bad); };
+            let n = derExpect(der, v.start, v.end, DER_INTEGER) ?? { return Err(bad); };
+            if (n.next != v.end) {
+                return Err(bad);
+            }
+            let version = derSmallInteger(der, n) ?? { return Err(bad); };
+            if (version != 2) {
+                return Err(if (version == 0) bad else CertificateError.UnsupportedVersion);
+            }
+            this.version = 3;
+            at = v.next;
+        }
+        let serial = derExpect(der, at, tbs.end, DER_INTEGER) ?? { return Err(bad); };
+        if (!derIntegerIsMinimal(der, serial) || serial.end - serial.start > 21) {
+            return Err(bad);
+        }
+        let innerAlgorithm = derExpect(der, serial.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
+        // The two copies of the algorithm must be the same (RFC 5280 §4.1.1.2).
+        if (der[innerAlgorithm.at..innerAlgorithm.next] != der[outerAlgorithm.at..outerAlgorithm.next]) {
+            return Err(bad);
+        }
+        let algorithm = readSignatureAlgorithm(der, outerAlgorithm);
+        if (algorithm.isNull() && !anchor) {
+            return Err(CertificateError.UnsupportedSignature);
+        }
+        this.signatureAlgorithm = algorithm ?? SignatureAlgorithm {
+            kind: SignatureKind.Unsupported,
+            hash: RsaHash.Sha256,
+            salt: 0,
+        };
+        let issuer = derExpect(der, innerAlgorithm.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
+        if (!isName(der, issuer)) {
+            return Err(bad);
+        }
+        this.issuer = Span { start: issuer.at, end: issuer.next };
+        let validity = derExpect(der, issuer.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
+        let notBefore = derRead(der, validity.start, validity.end) ?? { return Err(bad); };
+        let notAfter = derRead(der, notBefore.next, validity.end) ?? { return Err(bad); };
+        if (notAfter.next != validity.end) {
+            return Err(bad);
+        }
+        this.validFrom = derTime(der, notBefore) ?? { return Err(bad); };
+        this.validUntil = derTime(der, notAfter) ?? { return Err(bad); };
+        let subject = derExpect(der, validity.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
+        if (!isName(der, subject)) {
+            return Err(bad);
+        }
+        this.subject = Span { start: subject.at, end: subject.next };
+        let spki = derExpect(der, subject.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
+        this.readPublicKey(der, spki)?;
+        at = spki.next;
+        // issuerUniqueID [1] and subjectUniqueID [2], read past.
+        if (this.version == 3 && at < tbs.end && der[at] == 0x81) {
+            let u = derRead(der, at, tbs.end) ?? { return Err(bad); };
+            at = u.next;
+        }
+        if (this.version == 3 && at < tbs.end && der[at] == 0x82) {
+            let u = derRead(der, at, tbs.end) ?? { return Err(bad); };
+            at = u.next;
+        }
+        if (this.version == 3 && at < tbs.end) {
+            let x = derExpect(der, at, tbs.end, 0xa3) ?? { return Err(bad); };
+            let list = derExpect(der, x.start, x.end, DER_SEQUENCE) ?? { return Err(bad); };
+            if (list.next != x.end || list.start == list.end) {
+                return Err(bad);
+            }
+            this.readExtensions(der, list)?;
+            at = x.next;
+        }
+        if (at != tbs.end) {
+            return Err(bad);
+        }
+        return Ok();
+    }
+
+    /// SubjectPublicKeyInfo: id-ecPublicKey on P-256 or P-384 (an uncompressed point), or rsaEncryption with NULL
+    /// parameters and an RSAPublicKey of 2048 to 8192 bits.
+    fn readPublicKey(borrow mut this, der: Slice<u8>, spki: DerElement) -> Result<void, CertificateError> {
+        let bad = CertificateError.Malformed;
+        let algorithm = derExpect(der, spki.start, spki.end, DER_SEQUENCE) ?? { return Err(bad); };
+        let bits = derExpect(der, algorithm.next, spki.end, DER_BIT_STRING) ?? { return Err(bad); };
+        if (bits.next != spki.end) {
+            return Err(bad);
+        }
+        let keyStart = derBitStringBytes(der, bits) ?? { return Err(bad); };
+        let oid = derExpect(der, algorithm.start, algorithm.end, DER_OID) ?? { return Err(bad); };
+        if (derIsOid(der, oid, OID_EC_PUBLIC_KEY[..])) {
+            let curve = derExpect(der, oid.next, algorithm.end, DER_OID) ?? { return Err(bad); };
+            if (curve.next != algorithm.end) {
+                return Err(bad);
+            }
+            let point = der[keyStart..bits.end];
+            if (derIsOid(der, curve, OID_PRIME256V1[..])) {
+                if (P256PublicKey.fromBytes(point).isNull()) {
+                    return Err(CertificateError.UnsupportedKey);
+                }
+                this.kind = CertificateKeyKind.P256;
+            } else if (derIsOid(der, curve, OID_SECP384R1[..])) {
+                if (P384PublicKey.fromBytes(point).isNull()) {
+                    return Err(CertificateError.UnsupportedKey);
+                }
+                this.kind = CertificateKeyKind.P384;
+            } else {
+                return Err(CertificateError.UnsupportedKey);
+            }
+            this.key = Span { start: keyStart, end: bits.end };
+            return Ok();
+        }
+        if (!derIsOid(der, oid, OID_RSA_ENCRYPTION[..])) {
+            return Err(CertificateError.UnsupportedKey);
+        }
+        let p = derExpect(der, oid.next, algorithm.end, DER_NULL) ?? { return Err(bad); };
+        if (p.start != p.end || p.next != algorithm.end) {
+            return Err(bad);
+        }
+        let rsa = derExpect(der, keyStart, bits.end, DER_SEQUENCE) ?? { return Err(bad); };
+        let n = derExpect(der, rsa.start, rsa.end, DER_INTEGER) ?? { return Err(bad); };
+        let e = derExpect(der, n.next, rsa.end, DER_INTEGER) ?? { return Err(bad); };
+        if (rsa.next != bits.end || e.next != rsa.end || !derIntegerIsMinimal(der, n) || !derIntegerIsMinimal(der, e) ||
+            der[n.start] >= 0x80 || der[e.start] >= 0x80) {
+            return Err(bad);
+        }
+        if (!RsaPublicKey.componentsTaken(der[n.start..n.end], der[e.start..e.end])) {
+            return Err(CertificateError.UnsupportedKey);
+        }
+        this.kind = CertificateKeyKind.Rsa;
+        this.key = Span { start: n.start, end: n.end };
+        this.exponent = Span { start: e.start, end: e.end };
+        return Ok();
+    }
+
+    /// The extensions: each at most once; an unknown one refused when critical.
+    fn readExtensions(borrow mut this, der: Slice<u8>, list: DerElement) -> Result<void, CertificateError> {
+        let bad = CertificateError.Malformed;
+        var seen: u64 = 0; // bit n: id-ce n, for n below 64
+        var at = list.start;
+        while (at < list.end) {
+            let x = derExpect(der, at, list.end, DER_SEQUENCE) ?? { return Err(bad); };
+            let oid = derExpect(der, x.start, x.end, DER_OID) ?? { return Err(bad); };
+            var critical = false;
+            var next = oid.next;
+            if (next < x.end && der[next] == DER_BOOLEAN) {
+                let b = derRead(der, next, x.end) ?? { return Err(bad); };
+                critical = derBoolean(der, b) ?? { return Err(bad); };
+                if (!critical) {
+                    return Err(bad); // DER leaves FALSE, the default, out
+                }
+                next = b.next;
+            }
+            let value = derExpect(der, next, x.end, DER_OCTET_STRING) ?? { return Err(bad); };
+            if (value.next != x.end) {
+                return Err(bad);
+            }
+            let isCe = oid.end - oid.start == 3 && der[oid.start] == 0x55 && der[oid.start + 1] == 0x1d;
+            if (isCe && der[oid.start + 2] < 64) {
+                let n = der[oid.start + 2];
+                let bit = 1u64 << n as u64;
+                if ((seen & bit) != 0) {
+                    return Err(CertificateError.DuplicateExtension);
+                }
+                seen = seen | bit;
+                // The key identifiers must not be critical (RFC 5280 §4.2.1.1, §4.2.1.2).
+                if (critical && (n == CE_AUTHORITY_KEY_ID || n == CE_SUBJECT_KEY_ID)) {
+                    return Err(bad);
+                }
+                let known = this.readExtension(der, n, value.start, value.end)?;
+                if (!known && critical) {
+                    return Err(CertificateError.UnknownCriticalExtension);
+                }
+            } else if (critical) {
+                return Err(CertificateError.UnknownCriticalExtension);
+            }
+            at = x.next;
+        }
+        return Ok();
+    }
+
+    /// One id-ce extension's value, `start..end`; whether ceetls knows it.
+    fn readExtension(
+        borrow mut this,
+        der: Slice<u8>,
+        n: u8,
+        start: usize,
+        end: usize,
+    ) -> Result<bool, CertificateError> {
+        let bad = CertificateError.Malformed;
+        if (n == CE_SUBJECT_KEY_ID) {
+            let id = derExpect(der, start, end, DER_OCTET_STRING) ?? { return Err(bad); };
+            if (id.next != end) {
+                return Err(bad);
+            }
+            this.subjectKeyId = Span { start: id.start, end: id.end };
+            return Ok(true);
+        }
+        if (n == CE_AUTHORITY_KEY_ID) {
+            let s = derExpect(der, start, end, DER_SEQUENCE) ?? { return Err(bad); };
+            if (s.next != end) {
+                return Err(bad);
+            }
+            if (s.start < s.end && der[s.start] == 0x80) {
+                let id = derRead(der, s.start, s.end) ?? { return Err(bad); };
+                this.authorityKeyId = Span { start: id.start, end: id.end };
+            }
+            return Ok(true);
+        }
+        if (n == CE_BASIC_CONSTRAINTS) {
+            let s = derExpect(der, start, end, DER_SEQUENCE) ?? { return Err(bad); };
+            if (s.next != end) {
+                return Err(bad);
+            }
+            this.hasBasicConstraints = true;
+            var at = s.start;
+            if (at < s.end && der[at] == DER_BOOLEAN) {
+                let b = derRead(der, at, s.end) ?? { return Err(bad); };
+                let ca = derBoolean(der, b) ?? { return Err(bad); };
+                if (!ca) {
+                    return Err(bad); // the default, FALSE, is left out in DER
+                }
+                this.ca = true;
+                at = b.next;
+            }
+            if (at < s.end) {
+                let p = derExpect(der, at, s.end, DER_INTEGER) ?? { return Err(bad); };
+                this.pathLength = derSmallInteger(der, p) ?? { return Err(bad); };
+                at = p.next;
+            }
+            if (at != s.end) {
+                return Err(bad);
+            }
+            return Ok(true);
+        }
+        if (n == CE_KEY_USAGE) {
+            let b = derExpect(der, start, end, DER_BIT_STRING) ?? { return Err(bad); };
+            if (b.next != end || b.end - b.start < 2 || b.end - b.start > 3 || der[b.start] > 7) {
+                return Err(bad);
+            }
+            var mask: u16 = 0;
+            for (i in 0..b.end - b.start - 1) {
+                let byte = der[b.start + 1 + i];
+                for (k in 0..8usize) {
+                    if (((byte >> truncate<u8>(7 - k)) & 1) == 1) {
+                        mask = mask | (1u16 << truncate<u16>(8 * i + k));
+                    }
+                }
+            }
+            this.hasKeyUsage = true;
+            this.keyUsage = mask;
+            return Ok(true);
+        }
+        if (n == CE_EXT_KEY_USAGE) {
+            let s = derExpect(der, start, end, DER_SEQUENCE) ?? { return Err(bad); };
+            if (s.next != end || s.start == s.end) {
+                return Err(bad);
+            }
+            var at = s.start;
+            while (at < s.end) {
+                let oid = derExpect(der, at, s.end, DER_OID) ?? { return Err(bad); };
+                if (derIsOid(der, oid, OID_SERVER_AUTH[..])) {
+                    this.serverAuth = true;
+                } else if (derIsOid(der, oid, OID_CLIENT_AUTH[..])) {
+                    this.clientAuth = true;
+                } else if (derIsOid(der, oid, OID_ANY_EKU[..])) {
+                    this.anyExtendedKeyUsage = true;
+                }
+                at = oid.next;
+            }
+            this.hasExtendedKeyUsage = true;
+            return Ok(true);
+        }
+        if (n == CE_SUBJECT_ALT_NAME) {
+            let s = derExpect(der, start, end, DER_SEQUENCE) ?? { return Err(bad); };
+            if (s.next != end || !isGeneralNames(der, s.start, s.end)) {
+                return Err(bad);
+            }
+            this.subjectAltName = Span { start: s.start, end: s.end };
+            return Ok(true);
+        }
+        if (n == CE_NAME_CONSTRAINTS) {
+            let s = derExpect(der, start, end, DER_SEQUENCE) ?? { return Err(bad); };
+            if (s.next != end || s.start == s.end) {
+                return Err(bad);
+            }
+            var at = s.start;
+            if (at < s.end && der[at] == 0xa0) {
+                let p = derRead(der, at, s.end) ?? { return Err(bad); };
+                if (p.start == p.end) {
+                    return Err(bad); // GeneralSubtrees has one or more
+                }
+                this.permittedSubtrees = Span { start: p.start, end: p.end };
+                at = p.next;
+            }
+            if (at < s.end && der[at] == 0xa1) {
+                let x = derRead(der, at, s.end) ?? { return Err(bad); };
+                if (x.start == x.end) {
+                    return Err(bad);
+                }
+                this.excludedSubtrees = Span { start: x.start, end: x.end };
+                at = x.next;
+            }
+            if (at != s.end) {
+                return Err(bad);
+            }
+            this.hasNameConstraints = true;
+            return Ok(true);
+        }
+        // Read past, and known: their content does not change what ceetls accepts.
+        return Ok(n == CE_POLICIES || n == CE_CRL_DISTRIBUTION);
+    }
+}
+
+/// An X.509 certificate, read and kept with its DER.
+public struct Certificate {
+    bytes: Vector<u8>;
+    f: CertificateFields;
+
+    /// The certificate in `der`, copied; an error with the reason when it is refused.
+    public fn parse(der: Slice<u8>) -> Result<Certificate, CertificateError> => Certificate.parseAs(der, false);
+
+    /// A trust anchor's certificate in `der`, copied: as `parse`, except that its signature may use an algorithm
+    /// ceetls does not verify, since an anchor's own signature is never checked (RFC 5280 §6.1.1 (d)).
+    public fn parseAnchor(der: Slice<u8>) -> Result<Certificate, CertificateError> => Certificate.parseAs(der, true);
+
+    fn parseAs(der: Slice<u8>, anchor: bool) -> Result<Certificate, CertificateError> {
+        var copy = Vector<u8>.withCapacity(der.length).ok() ?? { return Err(CertificateError.OutOfMemory); };
+        if (copy.extend(der).isErr()) {
+            return Err(CertificateError.OutOfMemory);
+        }
+        var c = Certificate { bytes: copy, f: CertificateFields.empty() };
+        c.f.read(c.bytes.view(), anchor)?;
+        return Ok(c);
+    }
+
+    /// The certificate's DER.
+    public fn der(borrow this) -> Slice<u8> => this.bytes.view();
+
+    /// The subject Name's DER, tag included.
+    fn subjectDer(borrow this) -> Slice<u8> => this.bytes.view()[this.f.subject.start..this.f.subject.end];
+
+    /// The issuer Name's DER, tag included.
+    fn issuerDer(borrow this) -> Slice<u8> => this.bytes.view()[this.f.issuer.start..this.f.issuer.end];
+
+    /// Appends the subject in RFC 2253's form, as OpenSSL writes it ("CN=test client,O=Example"): the form web_tls's
+    /// `peerIdentity` gives.
+    public fn subjectText(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        let der = this.bytes.view();
+        let name = derRead(der, this.f.subject.start, this.f.subject.end) ?? { return Ok(); };
+        let _ = appendName(out, der, name.start, name.end, false)?;
+        return Ok();
+    }
+
+    /// Appends the subjectAltName's names as OpenSSL writes them ("DNS:localhost, IP Address:127.0.0.1"); nothing
+    /// when there is none.
+    public fn namesText(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> =>
+        appendGeneralNames(out, this.bytes.view(), this.f.subjectAltName.start, this.f.subjectAltName.end);
+
+    /// The time from which it is valid, in seconds since 1970-01-01 UTC.
+    public fn notBefore(borrow this) -> i64 => this.f.validFrom;
+
+    /// The time until which it is valid, in seconds since 1970-01-01 UTC.
+    public fn notAfter(borrow this) -> i64 => this.f.validUntil;
+
+    /// Its public key's kind.
+    public fn keyKind(borrow this) -> CertificateKeyKind => this.f.kind;
+
+    /// Whether `signature` over `message` was made by this certificate's key with `algorithm`.
+    fn verifyWith(borrow this, algorithm: borrow SignatureAlgorithm, message: Slice<u8>, signature: Slice<u8>) -> bool {
+        let der = this.bytes.view();
+        var digest = [0u8; 64];
+        let empty: Slice<u8> = [];
+        rsaHashOf(algorithm.hash, message, empty, empty, mut digest[..]);
+        let length = rsaHashLength(algorithm.hash);
+        let key = der[this.f.key.start..this.f.key.end];
+        return match (this.f.kind) {
+            CertificateKeyKind.P256 => {
+                if (algorithm.kind != SignatureKind.Ecdsa) {
+                    return false;
+                }
+                let k = P256PublicKey.fromBytes(key) ?? { return false; };
+                k.verifyDer(digest[..length], signature)
+            }
+            CertificateKeyKind.P384 => {
+                if (algorithm.kind != SignatureKind.Ecdsa) {
+                    return false;
+                }
+                let k = P384PublicKey.fromBytes(key) ?? { return false; };
+                k.verifyDer(digest[..length], signature)
+            }
+            CertificateKeyKind.Rsa => {
+                let k = RsaPublicKey.fromComponents(key, der[this.f.exponent.start..this.f.exponent.end]) ?? {
+                    return false;
+                };
+                if (algorithm.kind == SignatureKind.RsaPkcs1) {
+                    k.verifyPkcs1(algorithm.hash, digest[..length], signature)
+                } else if (algorithm.kind == SignatureKind.RsaPss) {
+                    k.verifyPss(algorithm.hash, digest[..length], signature, algorithm.salt)
+                } else {
+                    false
+                }
+            }
+        };
+    }
+
+    /// Whether this certificate's signature was made by `issuer`'s key.
+    fn isSignedBy(borrow this, issuer: borrow Certificate) -> bool {
+        let der = this.bytes.view();
+        return issuer.verifyWith(
+            this.f.signatureAlgorithm,
+            der[this.f.tbs.start..this.f.tbs.end],
+            der[this.f.signature.start..this.f.signature.end],
+        );
+    }
+
+    /// Whether the subjectAltName has a dNSName that names `host` (RFC 6125: one leading wildcard label at most). The
+    /// subject's common name is never used. A trailing dot of `host` is ignored.
+    public fn matchesHost(borrow this, host: StringView) -> bool {
+        var h = host.bytes();
+        if (h.length > 0 && h[h.length - 1] == 0x2e) {
+            h = h[..h.length - 1];
+        }
+        if (h.length == 0) {
+            return false;
+        }
+        let der = this.bytes.view();
+        var at = this.f.subjectAltName.start;
+        while (at < this.f.subjectAltName.end) {
+            let name = derRead(der, at, this.f.subjectAltName.end) ?? { return false; };
+            if (name.tag == NAME_DNS && dnsNameMatches(der[name.start..name.end], h)) {
+                return true;
+            }
+            at = name.next;
+        }
+        return false;
+    }
+
+    /// Whether the subjectAltName has an iPAddress equal to `address`, 4 bytes (IPv4) or 16 (IPv6).
+    public fn matchesIp(borrow this, address: Slice<u8>) -> bool {
+        let der = this.bytes.view();
+        var at = this.f.subjectAltName.start;
+        while (at < this.f.subjectAltName.end) {
+            let name = derRead(der, at, this.f.subjectAltName.end) ?? { return false; };
+            if (name.tag == NAME_IP && der[name.start..name.end] == address) {
+                return true;
+            }
+            at = name.next;
+        }
+        return false;
+    }
+}

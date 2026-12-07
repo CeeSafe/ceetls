@@ -45,35 +45,63 @@ jobs:
           ceesafec fmt --check
           ceesafec fmt --check tests
           # The TLS timing targets, checked with the package's sources as one package.
-          ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
+          ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee src/x509/*.cee tools/timing_tls.cee
           ceesafec fmt --check tools/timing_tls.cee
-          for p in tools/differential tools/timing web web/examples/https; do
+          for p in tools/differential tools/timing tools/limbo tools/client_interop web web/examples/https; do
             (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
           done
       - name: Tests, compiled
         run: ceesafec test --deny-warnings
       - name: Allocation sweep
         run: ceesafec test --sweep alloc
+      - name: ceetls_web, web_tls's tests (ADR 0003 §2.1)
+        run: cd web && ceesafec test --deny-warnings
 
   # ADR 0002 §3.3: a million mutated client flights fed to the server, from a new seed each run (the run number), so
   # that the runs together cover more. A failure prints its seed and input; CEETLS_FUZZ_SEED repeats it.
   fuzz:
-    name: fuzz (a million inputs)
+    name: fuzz (a million inputs each)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Install ceesafec
         run: |
           curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
           echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
-      - name: Fuzz
+      - name: Fuzz the server
         run: >-
           CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
           ceesafec test --filter fuzzServerInput --timeout 3000 --show-output
+      # ADR 0003 §3: the client, fed mutated server flights, and the X.509 reader and chain checker.
+      - name: Fuzz the client
+        run: >-
+          CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
+          ceesafec test --filter fuzzClientInput --timeout 3000 --show-output
+      - name: Fuzz X.509
+        run: >-
+          CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
+          ceesafec test --filter fuzzX509 --timeout 3000 --show-output
+
+  # ADR 0003 §3: x509-limbo's path-validation cases within ceetls's scope (tools/limbo.py, which fetches limbo.json
+  # at a pinned commit). A case that differs from limbo's expectation must be listed, with why, in
+  # tools/limbo_known.txt.
+  limbo:
+    name: x509-limbo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: x509-limbo
+        run: python3 tools/limbo.py
 
   # ADR 0002 §3: real clients against httpserver over ceetls_web (tools/interop.sh): curl over HTTP/2 and HTTP/1.1,
-  # OpenSSL's s_client on every suite and group, a HelloRetryRequest and resumption, and h2load.
+  # OpenSSL's s_client on every suite and group, a HelloRetryRequest and resumption, and h2load. ADR 0003 §3: the
+  # client against OpenSSL's s_server (tools/client_interop.py), with RSA, P-256 and P-384 certificates.
   interop:
     name: interop (OpenSSL, curl, h2load)
     runs-on: ubuntu-24.04
@@ -87,6 +115,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y nghttp2-client netcat-openbsd
       - name: Interop
         run: OPENSSL=openssl CURL=curl tools/interop.sh
+      - name: The client against s_server
+        run: OPENSSL=openssl python3 tools/client_interop.py
 
   # Slow (half an hour or more), so not on every push to a pull request, where each push would cancel it: on main,
   # and by hand (Actions, "Run workflow") before a merge.
@@ -174,7 +204,7 @@ jobs:
       - name: Build the TLS targets
         run: >-
           ceesafec build -o tools/timing/out/timing_tls
-          src/lib.cee src/crypto/*.cee src/tls/*.cee tools/timing_tls.cee
+          src/lib.cee src/crypto/*.cee src/tls/*.cee src/x509/*.cee tools/timing_tls.cee
       - name: Measure
         run: |
           set -o pipefail

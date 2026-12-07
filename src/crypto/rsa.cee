@@ -1,0 +1,396 @@
+// RSA signature verification (RFC 8017): RSASSA-PKCS1-v1_5 (§8.2.2) and RSASSA-PSS (§8.1.2, with MGF1 over the
+// same hash), with SHA-256, SHA-384 or SHA-512, for moduli of 2048 to 8192 bits.
+//
+// Verification uses the public key only: every value here is public, so the arithmetic may branch and need not be
+// constant time (ADR 0003 §2.4). Numbers are up to 128 64-bit limbs, least significant first, multiplied in
+// Montgomery form (CIOS). PKCS#1 v1.5 builds the whole expected encoding and compares it, never parsing the
+// DigestInfo it finds. Nothing allocates.
+
+/// The most limbs of a modulus: 8192 bits.
+const RSA_MAX_LIMBS: usize = 128;
+/// The most bytes of a modulus.
+const RSA_MAX_BYTES: usize = 1024;
+/// The fewest bytes of a modulus: 2048 bits.
+const RSA_MIN_BYTES: usize = 256;
+
+/// The exponent, when the modulus is odd and of `minBytes` to RSA_MAX_BYTES bytes, and the exponent odd, at least 3
+/// and at most 64 bits; else null.
+fn rsaExponentOf(modulus: Slice<u8>, exponent: Slice<u8>, minBytes: usize) -> u64? {
+    let m = withoutLeadingZeros(modulus);
+    let x = withoutLeadingZeros(exponent);
+    if (m.length < minBytes || m.length > RSA_MAX_BYTES || (m[m.length - 1] & 1) == 0) {
+        return null;
+    }
+    if (x.length == 0 || x.length > 8 || (x[x.length - 1] & 1) == 0) {
+        return null;
+    }
+    var e: u64 = 0;
+    for (i in 0..x.length) {
+        e = (e << 8) | x[i] as u64;
+    }
+    if (e < 3) {
+        return null;
+    }
+    return e;
+}
+
+/// The DigestInfo prefixes of RFC 8017 §9.2, note 1: the DER of the AlgorithmIdentifier (with NULL parameters) and
+/// the OCTET STRING's header, before the digest.
+const DIGEST_INFO_SHA256: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+];
+const DIGEST_INFO_SHA384: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+];
+const DIGEST_INFO_SHA512: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+];
+
+/// The hash of an RSA signature, and of PSS's MGF1.
+public enum RsaHash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+/// The length of `hash`'s digest, in bytes.
+fn rsaHashLength(hash: RsaHash) -> usize => match (hash) {
+    RsaHash.Sha256 => 32,
+    RsaHash.Sha384 => 48,
+    RsaHash.Sha512 => 64,
+};
+
+/// The digest of a ‖ b ‖ c under `hash`, into `out[..length]`.
+fn rsaHashOf(hash: RsaHash, a: Slice<u8>, b: Slice<u8>, c: Slice<u8>, out: SliceMut<u8>) {
+    match (hash) {
+        RsaHash.Sha256 => {
+            var h = Sha256.create();
+            h.update(a);
+            h.update(b);
+            h.update(c);
+            let d = h.finish();
+            out[..32].copyFrom(d[..]);
+        }
+        RsaHash.Sha384 => {
+            var h = Sha384.create();
+            h.update(a);
+            h.update(b);
+            h.update(c);
+            let d = h.finish();
+            out[..48].copyFrom(d[..]);
+        }
+        RsaHash.Sha512 => {
+            var h = Sha512.create();
+            h.update(a);
+            h.update(b);
+            h.update(c);
+            let d = h.finish();
+            out[..64].copyFrom(d[..]);
+        }
+    }
+}
+
+/// `bytes` without its leading zero bytes.
+fn withoutLeadingZeros(bytes: Slice<u8>) -> Slice<u8> {
+    var start: usize = 0;
+    while (start < bytes.length && bytes[start] == 0) {
+        start += 1;
+    }
+    return bytes[start..];
+}
+
+/// The big-endian `bytes` (at most 8·RSA_MAX_LIMBS of them) as limbs.
+fn bigFromBytes(bytes: Slice<u8>) -> [u64; 128] {
+    var r = [0u64; 128];
+    for (i in 0..bytes.length) {
+        let position = bytes.length - 1 - i; // the byte's place from the least significant end
+        r[position / 8] = r[position / 8] | ((bytes[i] as u64) << (8 * (position % 8)) as u64);
+    }
+    return r;
+}
+
+/// Whether a < m, on their first `size` limbs.
+fn bigLess(a: borrow [u64; 128], m: borrow [u64; 128], size: usize) -> bool {
+    var i = size;
+    while (i > 0) {
+        i -= 1;
+        if (a[i] != m[i]) {
+            return a[i] < m[i];
+        }
+    }
+    return false;
+}
+
+/// a - m on the first `size` limbs, in place; the borrow out.
+fn bigSubtract(a: borrow mut [u64; 128], m: borrow [u64; 128], size: usize) -> u64 {
+    var owing: u64 = 0;
+    for (i in 0..size) {
+        let (d, b) = sbb(a[i], m[i], owing);
+        a[i] = d;
+        owing = b;
+    }
+    return owing;
+}
+
+/// An RSA public key, as RFC 8017 §3.1 has it: the modulus n and the exponent e, with what Montgomery
+/// multiplication modulo n needs.
+public struct RsaPublicKey {
+    n: [u64; 128];
+    size: usize;    // limbs of n
+    length: usize;  // bytes of n: k
+    bits: usize;    // bits of n
+    n0: u64;        // -n^-1 mod 2^64
+    r2: [u64; 128]; // 2^(128·size) mod n
+    e: u64;
+
+    /// The key of a modulus and an exponent, big-endian with or without leading zeros. Null unless the modulus is
+    /// odd and of 2048 to 8192 bits, and the exponent odd, at least 3 and at most 64 bits.
+    public fn fromComponents(modulus: Slice<u8>, exponent: Slice<u8>) -> RsaPublicKey? =>
+        RsaPublicKey.fromComponentsAtLeast(modulus, exponent, RSA_MIN_BYTES);
+
+    /// Whether `fromComponents` would take the modulus and exponent, without its work: for a certificate's key,
+    /// which is only made when a signature is verified.
+    fn componentsTaken(modulus: Slice<u8>, exponent: Slice<u8>) -> bool =>
+        rsaExponentOf(modulus, exponent, RSA_MIN_BYTES).isSome();
+
+    /// As `fromComponents`, with a modulus of at least `minBytes`: for RFC 8448's 1024-bit key, in the trace tests.
+    fn fromComponentsAtLeast(modulus: Slice<u8>, exponent: Slice<u8>, minBytes: usize) -> RsaPublicKey? {
+        let e = rsaExponentOf(modulus, exponent, minBytes) ?? { return null; };
+        let m = withoutLeadingZeros(modulus);
+        var bits = 8 * m.length;
+        var top = m[0];
+        while (top < 0x80) {
+            top = top << 1;
+            bits -= 1;
+        }
+        let size = (m.length + 7) / 8;
+        let n = bigFromBytes(m);
+        // n^-1 mod 2^64 by Newton's iteration: n·n = 1 mod 8, and each step doubles the bits that are right.
+        var inverse = n[0];
+        for (i in 0..5) {
+            inverse = inverse.wrappingMul(2u64.wrappingSub(n[0].wrappingMul(inverse)));
+        }
+        var key = RsaPublicKey {
+            n: n,
+            size: size,
+            length: m.length,
+            bits: bits,
+            n0: 0u64.wrappingSub(inverse),
+            r2: [0u64; 128],
+            e: e,
+        };
+        key.r2 = key.montgomerySquare();
+        return key;
+    }
+
+    /// x · 2 mod n, in place, for x below n.
+    fn double(borrow this, x: borrow mut [u64; 128]) {
+        var carry: u64 = 0;
+        for (i in 0..this.size) {
+            let next = x[i] >> 63;
+            x[i] = (x[i] << 1) | carry;
+            carry = next;
+        }
+        if (carry == 1 || !bigLess(x, this.n, this.size)) {
+            let _ = bigSubtract(mut x, this.n, this.size);
+        }
+    }
+
+    /// R² mod n, with R = 2^(64·size): 2^(bits - 1), which is below n, doubled to R mod n and once more to 2·R
+    /// (2 in Montgomery form); that raised to the power 64·size in Montgomery form is 2^(64·size)·R = R².
+    fn montgomerySquare(borrow this) -> [u64; 128] {
+        var two = [0u64; 128];
+        let top = this.bits - 1;
+        two[top / 64] = 1u64 << (top % 64) as u64;
+        for (step in 0..64 * this.size - top + 1) {
+            this.double(mut two);
+        }
+        let exponent = 64 * this.size;
+        var acc = two;
+        var bit: usize = 63;
+        while ((exponent >> bit) & 1 == 0) {
+            bit -= 1;
+        }
+        while (bit > 0) {
+            bit -= 1;
+            acc = this.montMul(acc, acc);
+            if ((exponent >> bit) & 1 == 1) {
+                acc = this.montMul(acc, two);
+            }
+        }
+        return acc;
+    }
+
+    /// The modulus's length in bytes: the length of every signature.
+    public fn modulusLength(borrow this) -> usize => this.length;
+
+    /// The modulus's length in bits.
+    public fn modulusBits(borrow this) -> usize => this.bits;
+
+    /// a · b · 2^-(64·size) mod n (CIOS), for a and b below n.
+    fn montMul(borrow this, a: borrow [u64; 128], b: borrow [u64; 128]) -> [u64; 128] {
+        let size = this.size;
+        var t = [0u64; 130];
+        for (i in 0..size) {
+            var c: u64 = 0;
+            for (j in 0..size) {
+                let (lo, hi) = mac(t[j], a[j], b[i], c);
+                t[j] = lo;
+                c = hi;
+            }
+            let (s, c1) = adc(t[size], c, 0);
+            t[size] = s;
+            t[size + 1] = c1;
+            let q = t[0].wrappingMul(this.n0);
+            let (zero, h0) = mac(t[0], q, this.n[0], 0);
+            c = h0;
+            for (j in 1..size) {
+                let (lo, hi) = mac(t[j], q, this.n[j], c);
+                t[j - 1] = lo;
+                c = hi;
+            }
+            let (s2, c2) = adc(t[size], c, 0);
+            t[size - 1] = s2;
+            t[size] = t[size + 1].wrappingAdd(c2);
+        }
+        var r = [0u64; 128];
+        for (i in 0..size) {
+            r[i] = t[i];
+        }
+        if (t[size] != 0 || !bigLess(r, this.n, size)) {
+            let _ = bigSubtract(mut r, this.n, size);
+        }
+        return r;
+    }
+
+    /// RSAVP1 (§5.2.2): s^e mod n as `length` big-endian bytes into `out`, for a signature of exactly `length`
+    /// bytes; false when it is another length or not below n.
+    fn publicOperation(borrow this, signature: Slice<u8>, out: SliceMut<u8>) -> bool {
+        if (signature.length != this.length) {
+            return false;
+        }
+        let s = bigFromBytes(signature);
+        if (!bigLess(s, this.n, this.size)) {
+            return false;
+        }
+        let base = this.montMul(s, this.r2);
+        var acc = base;
+        var bit: u64 = 63;
+        while ((this.e >> bit) & 1 == 0) {
+            bit -= 1;
+        }
+        while (bit > 0) {
+            bit -= 1;
+            acc = this.montMul(acc, acc);
+            if ((this.e >> bit) & 1 == 1) {
+                acc = this.montMul(acc, base);
+            }
+        }
+        var one = [0u64; 128];
+        one[0] = 1;
+        let m = this.montMul(acc, one);
+        for (i in 0..this.length) {
+            out[this.length - 1 - i] = truncate<u8>(m[i / 8] >> (8 * (i % 8)) as u64);
+        }
+        return true;
+    }
+
+    /// RSASSA-PKCS1-v1_5 (§8.2.2): whether `signature` is this key's over `digest`, a digest by `hash`. The
+    /// encoding 0x00 0x01, 0xff bytes, 0x00, the DigestInfo is built whole and compared with what the signature
+    /// gives.
+    public fn verifyPkcs1(borrow this, hash: RsaHash, digest: Slice<u8>, signature: Slice<u8>) -> bool {
+        let hashLength = rsaHashLength(hash);
+        let k = this.length;
+        if (digest.length != hashLength || k < 19 + hashLength + 11) {
+            return false;
+        }
+        var em = [0u8; 1024];
+        if (!this.publicOperation(signature, mut em[..k])) {
+            return false;
+        }
+        var expected = [0u8; 1024];
+        let prefix: [u8; 19] = match (hash) {
+            RsaHash.Sha256 => DIGEST_INFO_SHA256,
+            RsaHash.Sha384 => DIGEST_INFO_SHA384,
+            RsaHash.Sha512 => DIGEST_INFO_SHA512,
+        };
+        let t = 19 + hashLength;
+        expected[1] = 0x01;
+        expected[2..k - t - 1].fill(0xff);
+        expected[k - t..k - hashLength].copyFrom(prefix[..]);
+        expected[k - hashLength..k].copyFrom(digest);
+        return ConstantTime.equal(em[..k], expected[..k]);
+    }
+
+    /// RSASSA-PSS (§8.1.2, §9.1.2): whether `signature` is this key's over `digest`, with MGF1 and the message
+    /// hashed by `hash`, and a salt of `saltLength` bytes (TLS 1.3 and most certificates: the digest's length).
+    public fn verifyPss(
+        borrow this,
+        hash: RsaHash,
+        digest: Slice<u8>,
+        signature: Slice<u8>,
+        saltLength: usize,
+    ) -> bool {
+        let hashLength = rsaHashLength(hash);
+        if (digest.length != hashLength) {
+            return false;
+        }
+        var m = [0u8; 1024];
+        if (!this.publicOperation(signature, mut m[..this.length])) {
+            return false;
+        }
+        // EM is emLen = ⌈(modBits - 1) / 8⌉ bytes: one fewer than k when modBits - 1 is a multiple of 8, and then
+        // the integer's first byte must be 0.
+        let emBits = this.bits - 1;
+        let emLength = (emBits + 7) / 8;
+        let skip = this.length - emLength;
+        if (skip == 1 && m[0] != 0) {
+            return false;
+        }
+        let em = m[skip..this.length];
+        if (emLength < hashLength + saltLength + 2 || em[emLength - 1] != 0xbc) {
+            return false;
+        }
+        let dbLength = emLength - hashLength - 1;
+        let h = em[dbLength..dbLength + hashLength];
+        let unusedBits = 8 * emLength - emBits; // the leftmost bits of EM that must be 0
+        let topMask = truncate<u8>(0xffu32 >> truncate<u32>(unusedBits));
+        if ((em[0] & ~topMask) != 0) {
+            return false;
+        }
+        // DB = maskedDB xor MGF1(H, dbLength)
+        var db = [0u8; 1024];
+        db[..dbLength].copyFrom(em[..dbLength]);
+        var counter: u32 = 0;
+        var at: usize = 0;
+        while (at < dbLength) {
+            var c = [0u8; 4];
+            c[..].writeBE(0, counter);
+            var mask = [0u8; 64];
+            let empty: Slice<u8> = [];
+            rsaHashOf(hash, h, c[..], empty, mut mask[..]);
+            var i: usize = 0;
+            while (i < hashLength && at < dbLength) {
+                db[at] = db[at] ^ mask[i];
+                i += 1;
+                at += 1;
+            }
+            counter += 1;
+        }
+        db[0] = db[0] & topMask;
+        let ones = dbLength - saltLength - 1; // where the 0x01 lies; zeros before it
+        for (i in 0..ones) {
+            if (db[i] != 0) {
+                return false;
+            }
+        }
+        if (db[ones] != 0x01) {
+            return false;
+        }
+        // H' = Hash(0x00 × 8 ‖ mHash ‖ salt)
+        let zeros = [0u8; 8];
+        var expected = [0u8; 64];
+        rsaHashOf(hash, zeros[..], digest, db[dbLength - saltLength..dbLength], mut expected[..]);
+        return ConstantTime.equal(h, expected[..hashLength]);
+    }
+}

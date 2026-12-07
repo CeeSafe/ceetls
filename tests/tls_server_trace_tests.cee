@@ -100,6 +100,7 @@ fn resumptionServer() -> Arc<ServerConfig> {
         lifetime: nst.view().readBE<u32>(4),
         alpn: Vector<u8>.create(),
         serverName: name,
+        peerCertificate: Vector<u8>.create(),
     };
     return Arc.create(config)!;
 }

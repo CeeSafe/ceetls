@@ -49,6 +49,16 @@ DEFAULT = [
     "ceeF_scalarMul",
     "ceeF_toAffine",
     "ceeF_ecdsaSign",
+    # P-384 (ADR 0003 §2.4): the same arithmetic on six limbs.
+    "ceeF_reduceOnce6",
+    "ceeF_montMul6",
+    "ceeF_modAdd6",
+    "ceeF_modSub6",
+    "ceeF_p384Add",
+    "ceeF_p384Double",
+    "ceeF_p384ScalarMul",
+    "ceeF_p384ToAffine",
+    "ceeF_p384EcdsaSign",
     # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes.
     "ceeM_16RecordProtection_open",
 ]

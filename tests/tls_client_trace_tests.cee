@@ -1,0 +1,227 @@
+// The client against RFC 8448's traces (ADR 0003 §2.5), from the client's side. The client is given the trace's
+// randomness (its random, session ID and ephemeral keys), sends the trace's ClientHellos (with the PSK binder it
+// computes itself, so that §4's must come out as the trace's), and trusts the trace's 1024-bit RSA key in place
+// of a chain. Every byte it sends after its ClientHello must then be the trace's.
+
+/// The INTEGERs n and e of the RSA key in a certificate's SubjectPublicKeyInfo.
+fn rsaKeyOf(der: Slice<u8>) -> Vector<Vector<u8>> {
+    let cert = derExpect(der, 0, der.length, DER_SEQUENCE) ?? { panic("certificate"); };
+    let tbs = derExpect(der, cert.start, cert.end, DER_SEQUENCE) ?? { panic("tbs"); };
+    // version [0], serial, signature, issuer, validity, subject, then the SubjectPublicKeyInfo.
+    var e = derRead(der, tbs.start, tbs.end) ?? { panic("version"); };
+    for (i in 0..6) {
+        e = derRead(der, e.next, tbs.end) ?? { panic("field"); };
+    }
+    let algorithm = derExpect(der, e.start, e.end, DER_SEQUENCE) ?? { panic("algorithm"); };
+    let bits = derRead(der, algorithm.next, e.end) ?? { panic("bit string"); };
+    let key = derExpect(der, bits.start + 1, bits.end, DER_SEQUENCE) ?? { panic("RSAPublicKey"); };
+    let n = derRead(der, key.start, key.end) ?? { panic("n"); };
+    let x = derRead(der, n.next, key.end) ?? { panic("e"); };
+    var out = Vector<Vector<u8>>.create();
+    out.push(joined(der[n.start..n.end], []))!;
+    out.push(joined(der[x.start..x.end], []))!;
+    return out;
+}
+
+/// A client configured to replay `trace`'s ClientHellos (`hellos` of them), with the randomness `entropy`.
+fn replayingClientConfig(trace: StringView, hellos: usize, entropy: Slice<u8>) -> ClientConfig {
+    var config = ClientConfig.create()!;
+    config.compatibility = false;
+    config.clockMillis = 1800000000000;
+    config.shareGroups.clear();
+    config.shareGroups.push(GROUP_X25519)!;
+    config.replayEntropy.extend(entropy)!;
+    for (i in 0..hellos) {
+        // The record's payload: §4's "ClientHello" value is the part before the binders.
+        config.replayHellos.push(traceValue(trace, "client send handshake record", "payload", i))!;
+    }
+    // The server's key, from §3's certificate (§4 resumes without one; §5 and §7 use the same).
+    let cert = trace1(RFC8448_SIMPLE, "server construct a Certificate", "Certificate");
+    config.replayServerKey = rsaKeyOf(leafOf(cert.view()).view());
+    return config;
+}
+
+/// The client's randomness in `trace`: its random, then its x25519 key.
+fn clientEntropy(trace: StringView) -> Vector<u8> {
+    let ch = trace1(trace, "client construct a ClientHello", "ClientHello");
+    return joined(ch.view()[6..38], trace1(trace, "client create an ephemeral x25519", "private key").view());
+}
+
+/// Feeds one of the server's records from the trace; the client must take it.
+fn clientFed(client: borrow mut ClientConnection, record: Slice<u8>) -> Result<void, TestFailure> {
+    return match (client.feed(record)) {
+        Ok(_) => Ok(),
+        Err(_) => Check.fail("the client refused one of the trace's records"),
+    };
+}
+
+/// All the client's pending output.
+fn clientDrained(c: borrow mut ClientConnection) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(c.pendingOutput())!;
+    for (i in 0..c.pendingOutput()) {
+        out.push(0)!;
+    }
+    let n = c.takeOutput(out.viewMut());
+    out.truncate(n);
+    return out;
+}
+
+/// §3 from the client's side, to its close_notify; the session from the server's ticket goes into `sessions`.
+fn clientSimpleHandshake(sessions: borrow mut Vector<TlsSession>) -> Result<void, TestFailure> {
+    let T = RFC8448_SIMPLE;
+    let config = Arc.create(replayingClientConfig(T, 1, clientEntropy(T).view()))!;
+    var client = match (ClientConnection.create(config, "server", null)) {
+        Ok(c) => c,
+        Err(_) => { return Check.fail("no client"); }
+    };
+    Check.equalBytes(
+        clientDrained(mut client).view(),
+        trace1(T, "client send handshake record", "complete record").view(),
+    )?;
+
+    // The ServerHello and the server's flight: the client answers with its Finished.
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 0).view())?;
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 1).view())?;
+    Check.isTrue(client.isHandshakeDone(), "the handshake is done")?;
+    let event = client.next() ?? { return Check.fail("no event"); };
+    Check.isTrue(match (event) { TlsEvent.HandshakeDone => true, _ => false }, "HandshakeDone")?;
+    let finished = traceValue(T, "client send handshake record", "complete record", 1);
+    Check.equalBytes(clientDrained(mut client).view(), finished.view())?;
+
+    // The ticket, then data both ways.
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 2).view())?;
+    let cPayload = trace1(T, "client send application_data record", "payload");
+    match (client.write(cPayload.view())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the client could not write"); }
+    }
+    let cData = trace1(T, "client send application_data record", "complete record");
+    Check.equalBytes(clientDrained(mut client).view(), cData.view())?;
+    clientFed(mut client, trace1(T, "server send application_data record", "complete record").view())?;
+    var buffer = [0u8; 100];
+    let n = client.read(mut buffer[..]);
+    Check.equalBytes(buffer[..n], trace1(T, "server send application_data record", "payload").view())?;
+
+    // The server's close_notify, then the client's.
+    clientFed(mut client, trace1(T, "server send alert record", "complete record").view())?;
+    let closed = client.next() ?? { return Check.fail("no PeerClosed"); };
+    Check.isTrue(match (closed) { TlsEvent.PeerClosed => true, _ => false }, "PeerClosed")?;
+    client.close();
+    Check.equalBytes(
+        clientDrained(mut client).view(),
+        trace1(T, "client send alert record", "complete record").view(),
+    )?;
+    let session = client.takeSession() ?? { return Check.fail("no session from the ticket"); };
+    Check.isTrue(client.takeSession().isNull(), "one ticket")?;
+    sessions.push(session)!;
+    return Ok();
+}
+
+@test
+fn clientReplaysSimpleHandshake() -> Result<void, TestFailure> {
+    var sessions = Vector<TlsSession>.create();
+    return clientSimpleHandshake(mut sessions);
+}
+
+@test
+fn clientReplaysResumption() -> Result<void, TestFailure> {
+    let T = RFC8448_RESUMED;
+    var sessions = Vector<TlsSession>.create();
+    clientSimpleHandshake(mut sessions)?;
+    let session = sessions.remove(0);
+    let config = Arc.create(replayingClientConfig(T, 1, clientEntropy(T).view()))!;
+    var client = match (ClientConnection.create(config, "server", session)) {
+        Ok(c) => c,
+        Err(_) => { return Check.fail("no client"); }
+    };
+    // The ClientHello is the trace's with the binder the client computed from §3's ticket: so it is the binder.
+    let ch = trace1(T, "client send handshake record", "complete record");
+    Check.equalBytes(clientDrained(mut client).view(), ch.view())?;
+
+    // The server's flight verifies under the PSK's schedule. (§4's client sends 0-RTT data and EndOfEarlyData,
+    // which this client does not, so its Finished differs from here on.)
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 0).view())?;
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 1).view())?;
+    Check.isTrue(client.isHandshakeDone(), "the handshake is done")?;
+    Check.isTrue(client.resumed(), "resumed")?;
+    return Check.isTrue(client.peerCertificates().length == 0, "no certificate");
+}
+
+/// §5's client: it offers three groups and a share of x25519 only, and its randomness has the P-256 key too.
+fn retryingClientConfig() -> ClientConfig {
+    let T = RFC8448_RETRY;
+    let entropy = joined(clientEntropy(T).view(), trace1(T, "client create an ephemeral P-256", "private key").view());
+    var c = replayingClientConfig(T, 2, entropy.view());
+    c.offeredGroups.clear();
+    for (g in [0x001du16, 0x0017, 0x0018]) {
+        c.offeredGroups.push(g)!;
+    }
+    return c;
+}
+
+/// §7's client: compatibility mode, its randomness the random, the session ID, then the x25519 key.
+fn compatibleClientConfig() -> ClientConfig {
+    let T = RFC8448_COMPATIBILITY;
+    let ch = trace1(T, "client construct a ClientHello", "ClientHello");
+    var entropy = joined(ch.view()[6..38], ch.view()[39..71]);
+    entropy.extend(trace1(T, "client create an ephemeral x25519", "private key").view())!;
+    var c = replayingClientConfig(T, 1, entropy.view());
+    c.compatibility = true;
+    return c;
+}
+
+@test
+fn clientReplaysHelloRetry() -> Result<void, TestFailure> {
+    let T = RFC8448_RETRY;
+    var client = match (ClientConnection.create(Arc.create(retryingClientConfig())!, "server", null)) {
+        Ok(made) => made,
+        Err(_) => { return Check.fail("no client"); }
+    };
+    Check.equalBytes(
+        clientDrained(mut client).view(), traceValue(T, "client send handshake record", "complete record", 0).view(),
+    )?;
+    // The HelloRetryRequest: the second ClientHello, with secp256r1's share and the cookie.
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 0).view())?;
+    Check.equalBytes(
+        clientDrained(mut client).view(), traceValue(T, "client send handshake record", "complete record", 1).view(),
+    )?;
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 1).view())?;
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 2).view())?;
+    Check.isTrue(client.isHandshakeDone(), "the handshake is done")?;
+    Check.equalBytes(
+        clientDrained(mut client).view(), traceValue(T, "client send handshake record", "complete record", 2).view(),
+    )?;
+    client.close();
+    return Check.equalBytes(
+        clientDrained(mut client).view(),
+        trace1(T, "client send alert record", "complete record").view(),
+    );
+}
+
+@test
+fn clientReplaysCompatibilityMode() -> Result<void, TestFailure> {
+    let T = RFC8448_COMPATIBILITY;
+    var client = match (ClientConnection.create(Arc.create(compatibleClientConfig())!, "server", null)) {
+        Ok(made) => made,
+        Err(_) => { return Check.fail("no client"); }
+    };
+    Check.equalBytes(
+        clientDrained(mut client).view(),
+        trace1(T, "client send handshake record", "complete record").view(),
+    )?;
+    // The ServerHello, the server's ChangeCipherSpec, then its flight: the client's ChangeCipherSpec and Finished.
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 0).view())?;
+    clientFed(mut client, trace1(T, "server send change_cipher_spec record", "complete record").view())?;
+    clientFed(mut client, traceValue(T, "server send handshake record", "complete record", 1).view())?;
+    Check.isTrue(client.isHandshakeDone(), "the handshake is done")?;
+    let expected = joined(
+        trace1(T, "client send change_cipher_spec record", "complete record").view(),
+        traceValue(T, "client send handshake record", "complete record", 1).view(),
+    );
+    Check.equalBytes(clientDrained(mut client).view(), expected.view())?;
+    client.close();
+    return Check.equalBytes(
+        clientDrained(mut client).view(),
+        trace1(T, "client send alert record", "complete record").view(),
+    );
+}

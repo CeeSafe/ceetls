@@ -1,0 +1,385 @@
+// ceetls_web (ADR 0003 §2.1): web_tls's public API over ceetls, with no OpenSSL. The type names, functions and errors
+// are web_tls's, so that an application switches by changing one dependency and one import. `quicContext` and
+// `opensslVersion` are OpenSSL's and are left out.
+//
+// A configuration is ceetls's `ServerConfig` or `ClientConfig`. A server's may change while it serves (`addName`,
+// `reload`, `rotateTicketKeys` take a shared borrow, as web_tls's do): each change is made on a copy that then
+// replaces the whole, so that a connection keeps the configuration it started with (ADR 0002 §2.2). The lock is held
+// only to take the current configuration or to swap in the next, never while a copy is made, and is taken with
+// `tryLock`, so that neither a change nor a new connection blocks its thread (async code calls both).
+import ceetls;
+import web_core;
+
+/// Why a configuration could not be made: web_tls's reasons.
+public enum TlsSetupError {
+    /// The certificate chain or the private key could not be read, or they do not match; or a name for `addName`
+    /// is not a host name.
+    BadCertificate,
+    /// No certificate could be read from the trust PEM, or the system has no roots.
+    BadTrust,
+    /// An ALPN list ceetls does not take: an empty or a too long name.
+    BadAlpn,
+    /// Out of memory, or a setting made on the wrong side (a server's on a client's configuration).
+    Internal,
+    /// A setting was refused: a cipher suite list naming no TLS 1.3 suite ceetls has, or a key log file that cannot
+    /// be opened.
+    BadSetting,
+}
+
+/// A TLS configuration: TLS 1.3, ceetls's (ADR 0001; TLS 1.2 is stage 3b's). A server's has its certificate; a
+/// client's verifies the server against its trust store and the name it connects to.
+public struct TlsConfig {
+    serving: Mutex<ServerSlot>?;
+    connecting: Arc<ClientConfig>?;
+    /// The key log's path, empty for none.
+    keyLog: Vector<u8>;
+
+    /// A server configuration presenting `chainPem` (the leaf certificate first, then intermediates) with `keyPem`
+    /// (a P-256 key, PKCS#8 or SEC 1).
+    public fn server(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<TlsConfig, TlsSetupError> {
+        var config = setupOf(ServerConfig.create(chainPem, keyPem))?;
+        config.setAlpnFallback(true); // as web_tls's server: no protocol in common is no ALPN, not a refusal
+        let shared = memory(Arc.create(config))?;
+        let slot = ServerSlot { config: shared, version: 0 };
+        return Ok(TlsConfig { serving: memory(Mutex.create(slot))?, connecting: null, keyLog: Vector<u8>.create() });
+    }
+
+    /// A client configuration that trusts nothing yet: add `trustPem` or `trustSystem`.
+    public fn client() -> Result<TlsConfig, TlsSetupError> {
+        let config = memory(ClientConfig.create())?;
+        return Ok(TlsConfig { serving: null, connecting: memory(Arc.create(config))?, keyLog: Vector<u8>.create() });
+    }
+
+    /// Trusts every certificate in `pem` as a root.
+    public fn trustPem(borrow mut this, pem: Slice<u8>) -> Result<void, TlsSetupError> {
+        let c = this.clientToChange()?;
+        match (c.trustPem(pem)) {
+            Ok(n) => {
+                if (n == 0) {
+                    return Err(TlsSetupError.BadTrust);
+                }
+                return Ok();
+            }
+            Err(CertificateError.OutOfMemory) => { return Err(TlsSetupError.Internal); }
+            Err(_) => { return Err(TlsSetupError.BadTrust); }
+        }
+    }
+
+    /// Appends this configuration's TLS secrets to the key log at `path` (NSS's key log format, the one
+    /// `SSLKEYLOGFILE` names for curl and browsers), so captures of its connections can be decrypted. For tests and
+    /// debugging only: whoever reads the file can decrypt those connections.
+    public fn writeKeyLog(borrow mut this, path: StringView) -> Result<void, TlsSetupError> {
+        let options = OpenOptions.of().write().append().create(0o600);
+        match (File.openWith(path, options)) {
+            Ok(_) => {}
+            Err(_) => { return Err(TlsSetupError.BadSetting); }
+        }
+        if (this.connecting.isSome()) {
+            let c = this.clientToChange()?;
+            c.setKeyLogging(true);
+        } else {
+            let m = this.serverLock()?;
+            while (true) {
+                let (shared, version) = snapshotOf(m);
+                var next = memory(shared.get().copy())?;
+                next.setKeyLogging(true);
+                if (installed(m, memory(Arc.create(next))?, version)) {
+                    break;
+                }
+            }
+        }
+        this.keyLog.clear();
+        return memory(this.keyLog.extend(path.bytes()));
+    }
+
+    /// The key log's path, empty for none.
+    fn keyLogPath(borrow this) -> Slice<u8> => this.keyLog.view();
+
+    /// Trusts the system's roots and Mozilla's list built in (ADR 0003 §2.7).
+    public fn trustSystem(borrow mut this) -> Result<void, TlsSetupError> {
+        let c = this.clientToChange()?;
+        match (c.trustSystem()) {
+            Ok(_) => {
+                if (c.rootCount() == 0) {
+                    return Err(TlsSetupError.BadTrust);
+                }
+                return Ok();
+            }
+            Err(CertificateError.OutOfMemory) => { return Err(TlsSetupError.Internal); }
+            Err(_) => { return Err(TlsSetupError.BadTrust); }
+        }
+    }
+
+    /// Restricts TLS 1.3 to the cipher suites in `list`, OpenSSL's names, colon-separated and in preference order
+    /// (`"TLS_CHACHA20_POLY1305_SHA256"`).
+    public fn setCipherSuites13(borrow mut this, list: StringView) -> Result<void, TlsSetupError> {
+        var taken = false;
+        if (this.connecting.isSome()) {
+            let c = this.clientToChange()?;
+            taken = memory(c.setCipherSuites13(list))?;
+        } else {
+            let m = this.serverLock()?;
+            while (true) {
+                let (shared, version) = snapshotOf(m);
+                var next = memory(shared.get().copy())?;
+                taken = memory(next.setCipherSuites13(list))?;
+                if (!taken || installed(m, memory(Arc.create(next))?, version)) {
+                    break;
+                }
+            }
+        }
+        if (!taken) {
+            return Err(TlsSetupError.BadSetting);
+        }
+        return Ok();
+    }
+
+    /// The application protocols, in preference order: a server picks its first that the client offers (none in
+    /// common: no ALPN, so HTTP/1.1); a client offers them all. `Alpn.None` entries are skipped.
+    public fn setAlpn(borrow mut this, protocols: Slice<Alpn>) -> Result<void, TlsSetupError> {
+        var names = Vector<StringView>.create();
+        for (p in protocols) {
+            let name = alpnName(p);
+            if (name.length > 0) {
+                memory(names.push(name))?;
+            }
+        }
+        var taken = false;
+        if (this.connecting.isSome()) {
+            let c = this.clientToChange()?;
+            taken = memory(c.setAlpn(names.view()))?;
+        } else {
+            let m = this.serverLock()?;
+            while (true) {
+                let (shared, version) = snapshotOf(m);
+                var next = memory(shared.get().copy())?;
+                taken = memory(next.setAlpn(names.view()))?;
+                if (!taken || installed(m, memory(Arc.create(next))?, version)) {
+                    break;
+                }
+            }
+        }
+        if (!taken) {
+            return Err(TlsSetupError.BadAlpn);
+        }
+        return Ok();
+    }
+
+    /// A server's certificate for clients asking for `name` by SNI: "api.example.com", or "*.example.com" for any one
+    /// label before it (an exact name wins over a wildcard). Clients asking for another name, or none, get the
+    /// default certificate. Adding a name already present replaces its certificate, for new handshakes only.
+    public fn addName(
+        borrow this,
+        name: StringView,
+        chainPem: Slice<u8>,
+        keyPem: Slice<u8>,
+    ) -> Result<void, TlsSetupError> {
+        let m = this.serverLock()?;
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            setupOf(next.addName(name, chainPem, keyPem))?;
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// Takes `name` out of a server's SNI table, as `addName` wrote it (case ignored): clients asking for it get a
+    /// wildcard that covers it, or the default certificate, from their next handshake. Whether it was there.
+    public fn removeName(borrow this, name: StringView) -> bool {
+        let m = match (borrow this.serving) {
+            Some(m) => m,
+            null => { return false; },
+        };
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = shared.get().copy().ok() ?? { return false; };
+            if (!next.removeName(name)) {
+                return false;
+            }
+            let replacement = Arc.create(next).ok() ?? { return false; };
+            if (installed(m, replacement, version)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Replaces a server's default certificate (hot reload): handshakes from now on present it, connections already
+    /// made keep theirs. On failure the old one stays.
+    public fn reload(borrow this, chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<void, TlsSetupError> {
+        let m = this.serverLock()?;
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            setupOf(next.reload(chainPem, keyPem))?;
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// Starts a new session-ticket key: tickets are issued with it from now on; tickets from the key it replaces still
+    /// resume, older ones do not.
+    public fn rotateTicketKeys(borrow this) -> Result<void, TlsSetupError> {
+        let m = this.serverLock()?;
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            next.rotateTicketKeys();
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// Requires every client to present a certificate that verifies to a root in `rootsPem` (mTLS). A client without
+    /// one, or with one that does not verify, fails its handshake.
+    public fn requireClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<void, TlsSetupError> =>
+        this.askClientCertificates(rootsPem, true);
+
+    /// Asks clients for a certificate that verifies to a root in `rootsPem`, but lets a client without one in (its
+    /// connection has an empty `peerIdentity`). A certificate that does not verify still fails the handshake.
+    public fn requestClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<void, TlsSetupError> =>
+        this.askClientCertificates(rootsPem, false);
+
+    fn askClientCertificates(borrow mut this, rootsPem: Slice<u8>, require: bool) -> Result<void, TlsSetupError> {
+        let m = this.serverLock()?;
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            let asked = if (require) next.requireClientCertificates(rootsPem) else next.requestClientCertificates(
+                rootsPem,
+            );
+            match (asked) {
+                Ok(_) => {}
+                Err(CertificateError.OutOfMemory) => { return Err(TlsSetupError.Internal); }
+                Err(_) => { return Err(TlsSetupError.BadTrust); }
+            }
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// The certificate a client presents when a server asks for one: a chain (PEM, the leaf first) and its P-256 key.
+    public fn clientCertificate(
+        borrow mut this,
+        chainPem: Slice<u8>,
+        keyPem: Slice<u8>,
+    ) -> Result<void, TlsSetupError> {
+        let c = this.clientToChange()?;
+        return setupOf(c.setCertificate(chainPem, keyPem));
+    }
+
+    /// Whether this is a server's configuration.
+    public fn isServer(borrow this) -> bool => this.serving.isSome();
+
+    /// The server's configuration as it is now, for a new connection.
+    fn serverSnapshot(borrow this) -> Arc<ServerConfig>? {
+        let m = match (borrow this.serving) {
+            Some(m) => m,
+            null => { return null; },
+        };
+        let (shared, _) = snapshotOf(m);
+        return shared;
+    }
+
+    /// The client's configuration, for a new connection.
+    fn clientShared(borrow this) -> Arc<ClientConfig>? => match (borrow this.connecting) {
+        Some(c) => c.clone(),
+        null => null,
+    };
+
+    fn serverLock(borrow this) -> Result<borrow Mutex<ServerSlot>, TlsSetupError> =>
+        match (borrow this.serving) {
+            Some(m) => Ok(m),
+            null => Err(TlsSetupError.Internal),
+        };
+
+    /// The client's configuration to change: only before connections share it.
+    fn clientToChange(borrow mut this) -> Result<borrow mut ClientConfig, TlsSetupError> {
+        let shared = match (borrow mut this.connecting) {
+            Some(c) => c,
+            null => { return Err(TlsSetupError.Internal); },
+        };
+        return match (shared.getMut()) {
+            Some(c) => Ok(c),
+            null => Err(TlsSetupError.Internal),
+        };
+    }
+}
+
+/// A server's configuration and how many times it was replaced, so that a change made on a copy of one
+/// configuration does not replace another that a concurrent change put in meanwhile.
+struct ServerSlot {
+    config: Arc<ServerConfig>;
+    version: u64;
+}
+
+/// `m`'s guard, taken with `tryLock` until it is free: it is held only for an `Arc`'s clone or swap.
+fn lockedSlot(m: borrow Mutex<ServerSlot>) -> MutexGuard<ServerSlot> {
+    while (true) {
+        match (m.tryLock()) {
+            Some(g) => { return g; }
+            null => {}
+        }
+    }
+    panic("unreachable");
+}
+
+/// The configuration in `m` and its version.
+fn snapshotOf(m: borrow Mutex<ServerSlot>) -> (Arc<ServerConfig>, u64) {
+    var guard = lockedSlot(m);
+    let slot = guard.data();
+    return (slot.config.clone(), slot.version);
+}
+
+/// Puts `next` in `m` if it still holds `version`: whether it did. The configuration it replaces is dropped after
+/// the lock, since its drop may free it.
+fn installed(m: borrow Mutex<ServerSlot>, next: Arc<ServerConfig>, version: u64) -> bool {
+    var old: Arc<ServerConfig>? = null; // declared before the guard, so dropped after it
+    var guard = lockedSlot(m);
+    let slot = guard.data();
+    if (slot.version != version) {
+        return false;
+    }
+    old = Some(slot.config.clone());
+    slot.config = next;
+    slot.version = version + 1;
+    return true;
+}
+
+/// web_tls's error for one of ceetls's.
+fn setupOf<T>(r: Result<T, ceetls.TlsSetupError>) -> Result<T, TlsSetupError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(ceetls.TlsSetupError.OutOfMemory) => Err(TlsSetupError.Internal),
+    Err(_) => Err(TlsSetupError.BadCertificate),
+};
+
+fn memory<T>(r: Result<T, AllocError>) -> Result<T, TlsSetupError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(TlsSetupError.Internal),
+};
+
+fn alpnName(p: Alpn) -> StringView => match (p) {
+    Alpn.Http11 => "http/1.1",
+    Alpn.Http2 => "h2",
+    Alpn.Http3 => "h3",
+    Alpn.HqInterop => "hq-interop",
+    _ => "",
+};
+
+/// The `Alpn` for a protocol ceetls agreed.
+fn alpnOf(name: Slice<u8>) -> Alpn =>
+    if (name == "h2".bytes()) Alpn.Http2
+        else if (name == "http/1.1".bytes()) Alpn.Http11
+        else if (name == "h3".bytes()) Alpn.Http3
+        else if (name == "hq-interop".bytes()) Alpn.HqInterop
+        else if (name.length > 0) Alpn.Other
+        else Alpn.None;

@@ -1,0 +1,36 @@
+# x509-limbo cases where ceetls differs from limbo's expectation, one a line: the id, then why. tools/limbo.py fails
+# on any other difference, and on a listed case that no longer differs.
+#
+# Stricter than RFC 5280: a TLS leaf whose keyUsage is present must have digitalSignature (RFC 8446 §4.4.2.2).
+pathlen::validation-ignores-pathlen-in-leaf the leaf's keyUsage lacks digitalSignature, which TLS needs
+rfc5280::ca-as-leaf the leaf's keyUsage lacks digitalSignature, which TLS needs
+#
+# Less strict than limbo, as OpenSSL is: rules on how a certificate is written that do not change what it says.
+webpki::ee-basicconstraints-ca a leaf with CA:TRUE is accepted, as RFC 5280 and OpenSSL accept it
+rfc5280::aki::intermediate-missing-aki key identifiers only choose candidates; one missing is not an error
+rfc5280::aki::leaf-missing-aki key identifiers only choose candidates; one missing is not an error
+rfc5280::ski::intermediate-missing-ski key identifiers only choose candidates; one missing is not an error
+rfc5280::ski::root-missing-ski key identifiers only choose candidates; one missing is not an error
+webpki::aki::root-with-aki-all-fields an anchor is trusted for its name and key; its AKI is not checked
+webpki::aki::root-with-aki-authoritycertissuer an anchor is trusted for its name and key; its AKI is not checked
+webpki::aki::root-with-aki-authoritycertserialnumber an anchor is trusted for its name and key; its AKI is not checked
+webpki::aki::root-with-aki-missing-keyidentifier an anchor is trusted for its name and key; its AKI is not checked
+webpki::aki::root-with-aki-ski-mismatch an anchor is trusted for its name and key; its AKI is not checked
+rfc5280::root-non-critical-basic-constraints an anchor's basicConstraints need not be critical, as OpenSSL takes it
+rfc5280::san::noncritical-with-empty-subject whether the SAN is critical, given the subject, is not checked
+webpki::san::san-critical-with-nonempty-subject whether the SAN is critical, given the subject, is not checked
+rfc5280::nc::invalid-dnsname-leading-period a DNS constraint ".example.com" means the names under it, as in OpenSSL and Go
+rfc5280::san::underscore-dns underscores are accepted in DNS names, which some private CAs still issue
+webpki::forbidden-rsa-not-divisible-by-8-in-root any RSA modulus of 2048 to 8192 bits is accepted
+webpki::malformed-aia authorityInfoAccess is not used, so its content is not read
+#
+# The subject's CN is never used (ADR 0003 §2.3), so it is not checked against the SAN either (CA/B BR 7.1.4.3).
+webpki::cn::case-mismatch the subject's CN is not used
+webpki::cn::ipv4-hex-mismatch the subject's CN is not used
+webpki::cn::ipv4-leading-zeros-mismatch the subject's CN is not used
+webpki::cn::ipv6-non-rfc5952-mismatch the subject's CN is not used
+webpki::cn::ipv6-uncompressed-mismatch the subject's CN is not used
+webpki::cn::ipv6-uppercase-mismatch the subject's CN is not used
+webpki::cn::not-in-san the subject's CN is not used
+webpki::cn::punycode-not-in-san the subject's CN is not used
+webpki::cn::utf8-vs-punycode-mismatch the subject's CN is not used

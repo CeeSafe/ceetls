@@ -110,11 +110,11 @@ fn fitLengths(record: borrow mut Vector<u8>) {
 
 const INTERESTING: [u8; 8] = [0, 1, 2, 0x7f, 0x80, 0xfe, 0xff, 0x20];
 
-/// One mutation of `records`; `others` gives records from the other scenarios to splice in.
-fn mutate(r: borrow mut FuzzRandom, records: borrow mut Vector<Vector<u8>>, others: borrow Vector<Scenario>) {
+/// One mutation of `records`; `pool` gives the other seed flights, whose records may be spliced in.
+fn mutate(r: borrow mut FuzzRandom, records: borrow mut Vector<Vector<u8>>, pool: borrow Vector<Vector<Vector<u8>>>) {
     if (records.length == 0) {
-        let s = r.below(others.length);
-        records.push(joined(others[s].records[0].view(), []))!;
+        let s = r.below(pool.length);
+        records.push(joined(pool[s][0].view(), []))!;
         return;
     }
     let i = r.below(records.length);
@@ -160,9 +160,9 @@ fn mutate(r: borrow mut FuzzRandom, records: borrow mut Vector<Vector<u8>>, othe
         records.viewMut().swap(i, j);
     } else if (kind == 10) {
         // Splice in another scenario's record.
-        let s = r.below(others.length);
-        let k = r.below(others[s].records.length);
-        records[i] = joined(others[s].records[k].view(), []);
+        let s = r.below(pool.length);
+        let k = r.below(pool[s].length);
+        records[i] = joined(pool[s][k].view(), []);
     } else if (kind == 11) {
         // A record of any type, with random content.
         var record = Vector<u8>.create();
@@ -202,7 +202,7 @@ fn brokenText(code: u8) -> StringView => match (code) {
     7 => "more than 1 MiB of output",
     8 => "a connected server could not write",
     10 => "the connection closed without an error",
-    _ => "a call after close was not refused with Closed",
+    _ => "a write after close was not refused with Closed",
 };
 
 /// Feeds `stream` to a server on `config` in random pieces, checking the invariants after each: 0, or the code of
@@ -279,11 +279,13 @@ fn run(
     } else if (!failed) {
         counts.waiting += 1;
     }
+    // After close, nothing more is written; the peer's records may still be read (RFC 8446 §6.1).
     server.close();
-    match (server.feed([22u8][..])) {
+    match (server.write("x".bytes())) {
         Err(TlsError.Closed) => {}
         _ => { return 9; }
     }
+    let _ = server.feed([22u8][..]);
     return 0;
 }
 
@@ -304,6 +306,14 @@ fn fuzzServerInput() -> Result<void, TestFailure> {
     let seed = settingOf("CEETLS_FUZZ_SEED", 1);
     var r = FuzzRandom.seeded(seed);
     let all = scenarios();
+    var pool = Vector<Vector<Vector<u8>>>.create();
+    for (s in all.view()) {
+        var copy = Vector<Vector<u8>>.create();
+        for (record in s.records.view()) {
+            copy.push(joined(record.view(), []))!;
+        }
+        pool.push(copy)!;
+    }
     var counts = FuzzCounts { inputs: 0, handshakes: 0, alerts: [0u64; 256], waiting: 0, peerAlerts: 0 };
     for (n in 0..inputs) {
         // Seven in ten inputs start from one of RFC 8448's four flights, which reach every state.
@@ -315,7 +325,7 @@ fn fuzzServerInput() -> Result<void, TestFailure> {
         // A fifth of the inputs are the seed itself, unchanged: the rest take one to four mutations.
         if (!r.chance(20)) {
             for (k in 0..1 + r.below(4)) {
-                mutate(mut r, mut records, all);
+                mutate(mut r, mut records, pool);
             }
         }
         var stream = Vector<u8>.create();
