@@ -332,4 +332,19 @@ signing carry the risk.
     takes it.
   - Anchors may carry signature algorithms ceetls does not verify, since their own signatures are never checked.
   - Tested on web_tls's failure cases and on generated chains, which `openssl verify` judges the same way.
-  - x509-limbo comes next.
+- 2026-12-07: x509-limbo (§3), at b12423782a88, run by `tools/limbo.py` and in CI.
+  - 9 739 of its 9 807 cases are in scope. Left out: CRLs, ML-DSA, directoryName and policy constraints, other
+    depth limits, and the checks limbo marks pedantic.
+  - 9 711 agree. The 28 that differ are listed with their reasons in `tools/limbo_known.txt`:
+    - two where ceetls is stricter: a TLS leaf's keyUsage must have digitalSignature;
+    - the rest where it is as lenient as OpenSSL: missing key identifiers, the CN never used, underscores in DNS
+      names.
+  - Limbo found the following, now fixed:
+    - a wildcard SAN under an excluded subtree (CVE-2025-61727);
+    - self-issued intermediates counted toward pathLen and name constraints;
+    - an unreadable certificate beside the path failing the chain;
+    - constraints on other name types not refusing such names;
+    - no budget on name comparisons (2048 × 2048 in nc-dos);
+    - 16 peer certificates were too few for BetterTLS's path building (now 64);
+    - keyCertSign on a non-CA, name constraints in a leaf, a CA with an empty subject, empty subtrees, and
+      critical key identifiers.

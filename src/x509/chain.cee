@@ -56,7 +56,7 @@ const CHAIN_MAX_LENGTH: usize = 8;
 /// The most signatures checked for one chain.
 const CHAIN_MAX_SIGNATURES: usize = 64;
 /// The most certificates taken from the peer; more are an error.
-const CHAIN_MAX_PEER: usize = 16;
+const CHAIN_MAX_PEER: usize = 64;
 
 /// Trust anchors: the roots a chain must end at.
 public struct TrustStore {
@@ -128,17 +128,22 @@ public struct TrustStore {
         }
         var peer = Vector<Certificate>.withCapacity(chain.length).ok() ?? { return Err(ChainError.OutOfMemory); };
         for (i in 0..chain.length) {
-            let c = match (Certificate.parse(chain[i].view())) {
-                Ok(c) => c,
+            match (Certificate.parse(chain[i].view())) {
+                Ok(c) => {
+                    if (peer.push(c).isErr()) {
+                        return Err(ChainError.OutOfMemory);
+                    }
+                }
                 Err(CertificateError.OutOfMemory) => {
                     return Err(ChainError.OutOfMemory);
                 }
                 Err(e) => {
-                    return Err(ChainError.BadCertificate(e));
+                    // The leaf must be read; another certificate that cannot be is left out, as one the path does
+                    // not need may be anything.
+                    if (i == 0) {
+                        return Err(ChainError.BadCertificate(e));
+                    }
                 }
-            };
-            if (peer.push(c).isErr()) {
-                return Err(ChainError.OutOfMemory);
             }
         }
         if (peer[0].f.version != 3) {
@@ -150,6 +155,15 @@ public struct TrustStore {
         }
         if (peer[0].f.hasKeyUsage && (peer[0].f.keyUsage & KEY_USAGE_DIGITAL_SIGNATURE) == 0) {
             return Err(ChainError.KeyUsage);
+        }
+        // keyCertSign only with CA:TRUE (RFC 5280 §4.2.1.3), and name constraints only in a CA's certificate
+        // (§4.2.1.10).
+        let isCa = peer[0].f.hasBasicConstraints && peer[0].f.ca;
+        if (peer[0].f.hasKeyUsage && (peer[0].f.keyUsage & KEY_USAGE_KEY_CERT_SIGN) != 0 && !isCa) {
+            return Err(ChainError.KeyUsage);
+        }
+        if (peer[0].f.hasNameConstraints && !isCa) {
+            return Err(ChainError.NameConstraint);
         }
         if (host.length > 0) {
             var address = [0u8; 16];
@@ -169,11 +183,12 @@ public struct TrustStore {
             now: now,
             purpose: purpose,
             signatures: 0,
-            used: [false; 16],
+            used: [false; 64],
             path: [0usize; 8],
             length: 1,
             error: ChainError.UnknownIssuer,
             found: false,
+            nameChecks: 0,
         };
         extendPath(mut search, peer.view(), this.roots.view());
         if (search.found) {
@@ -189,12 +204,21 @@ struct ChainSearch {
     now: i64;
     purpose: ChainPurpose;
     signatures: usize;
-    used: [bool; 16];
+    used: [bool; 64];
     path: [usize; 8];
     length: usize;
     error: ChainError;
     found: bool;
+    nameChecks: usize; // names compared with constraints, against CHAIN_MAX_NAME_CHECKS
 }
+
+/// The most comparisons of a name with a constraint for one chain: past it, the chain is refused rather than take
+/// quadratic time (x509-limbo's pathological::nc-dos, 2048 constraints against 2048 names).
+const CHAIN_MAX_NAME_CHECKS: usize = 65536;
+
+/// Whether `c` is self-issued: its subject is its issuer. A self-issued intermediate (a key rollover) counts toward
+/// no pathLenConstraint and is not held to name constraints (RFC 5280 §4.2.1.9, §6.1.4 (b)).
+fn selfIssued(c: borrow Certificate) -> bool => c.subjectDer() == c.issuerDer();
 
 /// Whether `c` is valid at `now`.
 fn checkValidity(c: borrow Certificate, now: i64) -> Result<void, ChainError> {
@@ -245,6 +269,10 @@ fn checkIssuer(c: borrow Certificate, anchor: bool, below: usize, s: borrow Chai
     if (c.f.hasKeyUsage && (c.f.keyUsage & KEY_USAGE_KEY_CERT_SIGN) == 0) {
         return Err(ChainError.NotCa);
     }
+    // A CA's subject is not empty (RFC 5280 §4.1.2.6): an empty Name is 30 00.
+    if (c.subjectDer().length == 2) {
+        return Err(ChainError.NotCa);
+    }
     checkValidity(c, s.now)?;
     if (c.f.pathLength >= 0 && truncate<i64>(below) > c.f.pathLength) {
         return Err(ChainError.PathTooLong);
@@ -267,7 +295,12 @@ fn noteFailure(s: borrow mut ChainSearch, e: ChainError) {
 /// certificates, then on. Sets `found` when a path is complete.
 fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<Certificate>) {
     let child = s.path[s.length - 1];
-    let below = s.length - 1;
+    var below: usize = 0;
+    for (k in 1..s.length) {
+        if (!selfIssued(peer[s.path[k]])) {
+            below += 1;
+        }
+    }
     for (r in 0..roots.length) {
         if (!mayHaveIssued(roots[r], peer[child])) {
             continue;
@@ -288,7 +321,7 @@ fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<
                 continue;
             }
         }
-        match (checkNameConstraints(s, peer, roots[r])) {
+        match (checkNameConstraints(mut s, peer, roots[r])) {
             Ok(_) => {
                 s.found = true;
                 return;
@@ -341,56 +374,115 @@ fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<
 }
 
 /// The name constraints of every issuer on the complete path (the intermediates, then `anchor`) on every
-/// certificate below it.
+/// certificate below it, the self-issued intermediates left out.
 fn checkNameConstraints(
-    s: borrow ChainSearch,
+    s: borrow mut ChainSearch,
     peer: Slice<Certificate>,
     anchor: borrow Certificate,
 ) -> Result<void, ChainError> {
-    for (k in 1..s.length) {
-        if (peer[s.path[k]].f.hasNameConstraints) {
-            for (j in 0..k) {
-                if (!withinConstraints(peer[s.path[k]], peer[s.path[j]])) {
-                    return Err(ChainError.NameConstraint);
-                }
-            }
+    for (k in 1..s.length + 1) {
+        let constraining = if (k == s.length) anchor.f.hasNameConstraints else peer[s.path[k]].f.hasNameConstraints;
+        if (!constraining) {
+            continue;
         }
-    }
-    if (anchor.f.hasNameConstraints) {
-        for (j in 0..s.length) {
-            if (!withinConstraints(anchor, peer[s.path[j]])) {
-                return Err(ChainError.NameConstraint);
+        for (j in 0..k) {
+            if (j > 0 && selfIssued(peer[s.path[j]])) {
+                continue;
+            }
+            if (k == s.length) {
+                withinConstraints(anchor, peer[s.path[j]], mut s.nameChecks)?;
+            } else {
+                withinConstraints(peer[s.path[k]], peer[s.path[j]], mut s.nameChecks)?;
             }
         }
     }
     return Ok();
 }
 
-/// Whether every DNS name and IP address in `c`'s subjectAltName is within `ca`'s name constraints, and `c` has
-/// no email address or URI when `ca` constrains those (ceetls does not check them, so it refuses rather than
-/// guess). A subtree with a minimum or a maximum (RFC 5280 says they must not be there) refuses everything.
-fn withinConstraints(ca: borrow Certificate, c: borrow Certificate) -> bool {
+/// Whether every name in `c`'s subjectAltName is within `ca`'s name constraints. DNS names and IP addresses are
+/// checked (a DNS name that is not one, `.example.com` say, is refused under any DNS constraint); a name of any
+/// other type is refused when `ca` constrains that type, since ceetls does not check those. A subtree with a
+/// minimum or a maximum (RFC 5280 says they must not be there) refuses everything. `checks` counts the comparisons.
+fn withinConstraints(
+    ca: borrow Certificate,
+    c: borrow Certificate,
+    checks: borrow mut usize,
+) -> Result<void, ChainError> {
     let caDer = ca.der();
     let der = c.der();
+    let subtrees = countSubtrees(caDer, ca.f.permittedSubtrees) + countSubtrees(caDer, ca.f.excludedSubtrees);
     var at = c.f.subjectAltName.start;
     while (at < c.f.subjectAltName.end) {
-        let name = derRead(der, at, c.f.subjectAltName.end) ?? { return false; };
+        let name = derRead(der, at, c.f.subjectAltName.end) ?? { return Err(ChainError.NameConstraint); };
+        *checks += subtrees;
+        if (*checks > CHAIN_MAX_NAME_CHECKS) {
+            return Err(ChainError.NameConstraint);
+        }
         let value = der[name.start..name.end];
-        if (name.tag == NAME_DNS || name.tag == NAME_IP || name.tag == NAME_EMAIL || name.tag == NAME_URI) {
-            let permitted = subtreesMatch(caDer, ca.f.permittedSubtrees, name.tag, value);
-            let excluded = subtreesMatch(caDer, ca.f.excludedSubtrees, name.tag, value);
-            if (permitted == SUBTREES_BAD || excluded == SUBTREES_BAD || excluded == SUBTREES_MATCH ||
-                permitted == SUBTREES_NO_MATCH) {
-                return false;
+        let permitted = subtreesMatch(caDer, ca.f.permittedSubtrees, name.tag, value, false);
+        let excluded = subtreesMatch(caDer, ca.f.excludedSubtrees, name.tag, value, true);
+        if (permitted == SUBTREES_BAD || excluded == SUBTREES_BAD) {
+            return Err(ChainError.NameConstraint);
+        }
+        let constrained = permitted != SUBTREES_NONE || excluded != SUBTREES_NONE;
+        if (name.tag == NAME_DNS || name.tag == NAME_IP) {
+            if (excluded == SUBTREES_MATCH || permitted == SUBTREES_NO_MATCH) {
+                return Err(ChainError.NameConstraint);
             }
-            if ((name.tag == NAME_EMAIL || name.tag == NAME_URI) &&
-                (permitted != SUBTREES_NONE || excluded != SUBTREES_NONE)) {
-                return false;
+            if (name.tag == NAME_DNS && constrained && !isDnsName(value)) {
+                return Err(ChainError.NameConstraint);
             }
+        } else if (constrained) {
+            return Err(ChainError.NameConstraint);
         }
         at = name.next;
     }
-    return true;
+    return Ok();
+}
+
+/// How many GeneralSubtrees are at `span` of `der`.
+fn countSubtrees(der: Slice<u8>, span: Span) -> usize {
+    var n: usize = 0;
+    var at = span.start;
+    while (at < span.end) {
+        let subtree = derRead(der, at, span.end) ?? { return n + 1; };
+        n += 1;
+        at = subtree.next;
+    }
+    return n;
+}
+
+/// Whether `name` is a DNS name as a certificate may hold one: labels of letters, digits, hyphens and underscores
+/// (which some private CAs still issue), none empty, the first one `*` at most.
+fn isDnsName(name: Slice<u8>) -> bool {
+    var label: usize = 0; // its length so far
+    var first = true;
+    var wildcard = false;
+    for (i in 0..name.length) {
+        let c = asciiLower(name[i]);
+        if (c == 0x2e) {
+            if (label == 0) {
+                return false;
+            }
+            label = 0;
+            first = false;
+            wildcard = false;
+        } else if (c == 0x2a) {
+            if (!first || label != 0 || wildcard) {
+                return false;
+            }
+            wildcard = true;
+            label = 1;
+        } else if ((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c == 0x2d || c == 0x5f) {
+            if (wildcard) {
+                return false;
+            }
+            label += 1;
+        } else {
+            return false;
+        }
+    }
+    return label > 0;
 }
 
 /// subtreesMatch's answers.
@@ -399,8 +491,10 @@ const SUBTREES_MATCH: u8 = 1;    // one of them matches
 const SUBTREES_NO_MATCH: u8 = 2; // there are some, and none matches
 const SUBTREES_BAD: u8 = 3;      // malformed, or with a minimum or maximum
 
-/// Whether a name of type `tag` and value `value` is within the GeneralSubtrees at `span` of `der`.
-fn subtreesMatch(der: Slice<u8>, span: Span, tag: u8, value: Slice<u8>) -> u8 {
+/// Whether a name of type `tag` and value `value` is within the GeneralSubtrees at `span` of `der`. For `excluded`
+/// subtrees, a wildcard DNS name `*.example.com` matches a constraint under example.com too, since the names it
+/// stands for may be under it (CVE-2025-61727).
+fn subtreesMatch(der: Slice<u8>, span: Span, tag: u8, value: Slice<u8>, excluded: bool) -> u8 {
     var result = SUBTREES_NONE;
     var at = span.start;
     while (at < span.end) {
@@ -414,10 +508,16 @@ fn subtreesMatch(der: Slice<u8>, span: Span, tag: u8, value: Slice<u8>) -> u8 {
                 result = SUBTREES_NO_MATCH;
             }
             let constraint = der[base.start..base.end];
-            let matched = if (tag == NAME_DNS) dnsWithin(
-                value,
-                constraint,
-            ) else if (tag == NAME_IP) ipWithin(value, constraint) else false;
+            var matched = false;
+            if (tag == NAME_DNS) {
+                matched = dnsWithin(value, constraint);
+                if (!matched && excluded && value.length > 2 && value[0] == 0x2a && value[1] == 0x2e) {
+                    let under = if (constraint.length > 0 && constraint[0] == 0x2e) constraint[1..] else constraint;
+                    matched = under.length > 0 && dnsWithin(under, value[2..]);
+                }
+            } else if (tag == NAME_IP) {
+                matched = ipWithin(value, constraint);
+            }
             if (matched) {
                 result = SUBTREES_MATCH;
             }

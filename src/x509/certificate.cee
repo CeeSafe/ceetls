@@ -540,6 +540,10 @@ struct CertificateFields {
                     return Err(CertificateError.DuplicateExtension);
                 }
                 seen = seen | bit;
+                // The key identifiers must not be critical (RFC 5280 §4.2.1.1, §4.2.1.2).
+                if (critical && (n == CE_AUTHORITY_KEY_ID || n == CE_SUBJECT_KEY_ID)) {
+                    return Err(bad);
+                }
                 let known = this.readExtension(der, n, value.start, value.end)?;
                 if (!known && critical) {
                     return Err(CertificateError.UnknownCriticalExtension);
@@ -660,11 +664,17 @@ struct CertificateFields {
             var at = s.start;
             if (at < s.end && der[at] == 0xa0) {
                 let p = derRead(der, at, s.end) ?? { return Err(bad); };
+                if (p.start == p.end) {
+                    return Err(bad); // GeneralSubtrees has one or more
+                }
                 this.permittedSubtrees = Span { start: p.start, end: p.end };
                 at = p.next;
             }
             if (at < s.end && der[at] == 0xa1) {
                 let x = derRead(der, at, s.end) ?? { return Err(bad); };
+                if (x.start == x.end) {
+                    return Err(bad);
+                }
                 this.excludedSubtrees = Span { start: x.start, end: x.end };
                 at = x.next;
             }
