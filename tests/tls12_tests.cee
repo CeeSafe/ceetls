@@ -1,0 +1,74 @@
+// TLS 1.2's PRF and record protection (src/tls/tls12.cee, src/tls/record.cee). The PRF's answers: P_SHA256's is the
+// vector posted to the IETF TLS list for RFC 5246 (secret 9bbe…, seed a0ba…, "test label", 100 bytes), and both
+// were computed again with Python's hmac. The records: each AEAD seals and opens its own, and a changed byte is
+// refused; OpenSSL's interop (tools/interop.sh, tools/client_interop.py) checks them against another implementation.
+
+@test
+fn prf12Sha256() -> Result<void, TestFailure> {
+    var out = [0u8; 100];
+    prf12(
+        false, unhex("9bbe436ba940f017b17652849a71db35").view(), "test label",
+        unhex("a0ba9f936cda311827a6f796ffd5198c").view(), [], mut out[..],
+    );
+    return Check.equalBytes(
+        out[..],
+        unhex(
+            "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66",
+        ).view(),
+    );
+}
+
+@test
+fn prf12Sha384() -> Result<void, TestFailure> {
+    var out = [0u8; 148];
+    // The seed split in two, as the key block's is (server random ‖ client random).
+    let seed = unhex("cd665cf6a8447dd6ff8b27555edb7465");
+    prf12(
+        true, unhex("b80b733d6ceefcdc71566ea48e5567df").view(), "test label", seed.view()[..5], seed.view()[5..],
+        mut out[..],
+    );
+    return Check.equalBytes(
+        out[..],
+        unhex(
+            "7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cde9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d9184259b5bf8cd4d90fa0d31e2dec479e4f1a26066f2eea9a69236a3e52655c9e9aee691c8f3a26854308d5eaa3be85e0990703d73e56f",
+        ).view(),
+    );
+}
+
+/// Seals three records with the client's keys of `aead` and opens them with a second derivation's; a changed byte is
+/// refused.
+fn records12With(aead: CipherSuite) -> Result<void, TestFailure> {
+    let master = [7u8; 48];
+    let clientRandom = [1u8; 32];
+    let serverRandom = [2u8; 32];
+    let (var sending, unused) = keys12(aead, master[..], clientRandom[..], serverRandom[..]);
+    let (var receiving, unused2) = keys12(aead, master[..], clientRandom[..], serverRandom[..]);
+    var out = Vector<u8>.create();
+    for (i in 0..3) {
+        out.clear();
+        sending.seal12(CONTENT_APPLICATION_DATA, "hello, TLS 1.2".bytes(), mut out)!;
+        var header = [0u8; 5];
+        header[..].copyFrom(out.view()[..5]);
+        Check.equalU64(out[0] as u64, 23)?;
+        let body = out.viewMut();
+        let (at, length) = receiving.open12(header[..], mut body[5..]) ?? { return Check.fail("the record opens"); };
+        Check.equalBytes(out.view()[5 + at..5 + at + length], "hello, TLS 1.2".bytes())?;
+    }
+    out.clear();
+    sending.seal12(CONTENT_APPLICATION_DATA, "x".bytes(), mut out)!;
+    var header = [0u8; 5];
+    header[..].copyFrom(out.view()[..5]);
+    let last = out.length - 1;
+    out[last] = out[last] ^ 1;
+    let body = out.viewMut();
+    return Check.isTrue(receiving.open12(header[..], mut body[5..]).isNull(), "a changed tag is refused");
+}
+
+@test
+fn records12Aes128() -> Result<void, TestFailure> => records12With(CipherSuite.Aes128GcmSha256);
+
+@test
+fn records12Aes256() -> Result<void, TestFailure> => records12With(CipherSuite.Aes256GcmSha384);
+
+@test
+fn records12ChaCha() -> Result<void, TestFailure> => records12With(CipherSuite.ChaCha20Poly1305Sha256);
