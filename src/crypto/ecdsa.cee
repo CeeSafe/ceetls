@@ -1,6 +1,7 @@
 // ECDSA on P-256 (FIPS 186-5 §6.4, SEC 1 §4.1): signing with RFC 6979's deterministic nonces, verifying, and the
 // two signature encodings: the raw r ‖ s of IEEE P1363 (64 bytes) and the DER `ECDSA-Sig-Value` of X.509 and
-// TLS (RFC 5480, RFC 8446 §4.2.3). Nothing allocates.
+// TLS (RFC 5480, RFC 8446 §4.2.3). The nonce generator and the DER encoding serve P-384 too (p384.cee). Nothing
+// allocates.
 
 /// The leftmost 256 bits of a digest as an integer, reduced mod n (bits2int, then mod n: RFC 6979 §2.3.2 and
 /// §2.3.4). A digest shorter than 32 bytes is taken as it is, as a smaller number.
@@ -47,7 +48,8 @@ fn hmacOfParts(
     }
 }
 
-/// RFC 6979 §3.2's HMAC_DRBG, for P-256 (qlen = 256) with HMAC-SHA-256 or HMAC-SHA-384: K, V and their length.
+/// RFC 6979 §3.2's HMAC_DRBG with HMAC-SHA-256 or HMAC-SHA-384: K, V and their length. For P-256 (qlen = 256)
+/// with either, and for P-384 (qlen = 384) with HMAC-SHA-384.
 struct NonceGenerator {
     k: [u8; 48];
     v: [u8; 48];
@@ -90,6 +92,16 @@ struct NonceGenerator {
         this.v = newV;
         Secret.wipe(mut newV);
         return limbsFromBytes(this.v[..], 0);
+    }
+
+    /// Step h for P-384, with HMAC-SHA-384: V = HMAC_K(V), all 384 bits of it as an integer.
+    fn candidate384(borrow mut this) -> [u64; 6] {
+        let empty: Slice<u8> = [];
+        var newV = [0u8; 48];
+        hmacOfParts(true, this.k[..], this.v[..], empty, empty, empty, mut newV[..]);
+        this.v = newV;
+        Secret.wipe(mut newV);
+        return limbs6FromBytes(this.v[..], 0);
     }
 
     /// K = HMAC_K(V ‖ 0x00); V = HMAC_K(V).
@@ -167,42 +179,77 @@ fn ecdsaVerify(q: ProjectivePoint, digest: Slice<u8>, r: [u64; 4], s: [u64; 4]) 
     return isZero4([v[0] ^ r[0], v[1] ^ r[1], v[2] ^ r[2], v[3] ^ r[3]]) != 0;
 }
 
-/// The value of a DER INTEGER's content for ECDSA: positive, minimal, at most 32 bytes of value. Null for a
-/// negative number, a needless leading zero, an empty content or a value of more than 256 bits.
-fn derIntegerValue(content: Slice<u8>) -> [u64; 4]? {
+/// The value of a DER INTEGER's content for ECDSA, right-aligned into `out` (its width: 32 or 48 bytes): positive,
+/// minimal, at most `out.length` bytes of value. False for a negative number, a needless leading zero, an empty
+/// content or a value too wide.
+fn derIntegerInto(content: Slice<u8>, out: SliceMut<u8>) -> bool {
     if (content.length == 0 || content[0] >= 0x80) {
-        return null;
+        return false;
     }
     var start: usize = 0;
     if (content[0] == 0) {
         // A zero byte is there only to keep the next one's top bit from making the number negative.
         if (content.length > 1 && content[1] < 0x80) {
-            return null;
+            return false;
         }
         start = 1;
     }
     let value = content[start..];
-    if (value.length > 32) {
-        return null;
+    if (value.length > out.length) {
+        return false;
     }
-    var bytes = [0u8; 32];
-    bytes[32 - value.length..].copyFrom(value);
-    return limbsFromBytes(bytes[..], 0);
+    out.fill(0);
+    out[out.length - value.length..].copyFrom(value);
+    return true;
 }
 
-/// Writes `value` as a DER INTEGER at `at` of `out`; its length.
+/// Writes `value` (a big-endian number of 32 or 48 bytes) as a DER INTEGER at `at` of `out`; its length.
 fn derWriteInteger(value: Slice<u8>, out: SliceMut<u8>, at: usize) -> usize {
+    let width = value.length;
     var start: usize = 0;
-    while (start < 31 && value[start] == 0) {
+    while (start < width - 1 && value[start] == 0) {
         start += 1;
     }
     let pad: usize = if (value[start] >= 0x80) 1 else 0;
-    let length = 32 - start + pad;
+    let length = width - start + pad;
     out[at] = 0x02;
     out[at + 1] = truncate<u8>(length);
     out[at + 2] = 0;
     out[at + 2 + pad..at + 2 + length].copyFrom(value[start..]);
     return 2 + length;
+}
+
+/// The DER `ECDSA-Sig-Value` of r ‖ s, each `width` bytes, written into `out` (long enough: 2 + 2·(3 + width));
+/// its length. Every length is below 128, so all are short-form.
+fn ecdsaSignatureToDer(raw: Slice<u8>, width: usize, out: SliceMut<u8>) -> usize {
+    let rLength = derWriteInteger(raw[..width], out, 2);
+    let sLength = derWriteInteger(raw[width..2 * width], out, 2 + rLength);
+    out[0] = 0x30;
+    out[1] = truncate<u8>(rLength + sLength);
+    return 2 + rLength + sLength;
+}
+
+/// r ‖ s, each `width` bytes, of a DER `ECDSA-Sig-Value`, into `raw`; false unless it is exactly DER: a SEQUENCE of
+/// two INTEGERs, each positive and minimal and at most `width` bytes, with short-form lengths and nothing after it.
+fn ecdsaSignatureFromDer(der: Slice<u8>, width: usize, raw: SliceMut<u8>) -> bool {
+    if (der.length < 8 || der[0] != 0x30 || der[1] >= 0x80 || (der[1] as usize) != der.length - 2) {
+        return false;
+    }
+    var at: usize = 2;
+    for (half in 0..2usize) {
+        if (der.length - at < 2 || der[at] != 0x02 || der[at + 1] >= 0x80) {
+            return false;
+        }
+        let length = der[at + 1] as usize;
+        if (der.length - at - 2 < length) {
+            return false;
+        }
+        if (!derIntegerInto(der[at + 2..at + 2 + length], mut raw[width * half..width * (half + 1)])) {
+            return false;
+        }
+        at += 2 + length;
+    }
+    return at == der.length;
 }
 
 /// The signature encodings.
@@ -213,35 +260,15 @@ public struct P256 {
         if (raw.length != 64 || out.length < 72) {
             return null;
         }
-        let rLength = derWriteInteger(raw[..32], out, 2);
-        let sLength = derWriteInteger(raw[32..], out, 2 + rLength);
-        out[0] = 0x30;
-        out[1] = truncate<u8>(rLength + sLength);
-        return 2 + rLength + sLength;
+        return ecdsaSignatureToDer(raw, 32, out);
     }
 
     /// The 64-byte r ‖ s of a DER `ECDSA-Sig-Value`; null unless it is exactly DER: a SEQUENCE of two INTEGERs,
     /// each positive and minimal and at most 256 bits, with short-form lengths (every valid one is below 128) and
     /// nothing after it.
     public fn signatureFromDer(der: Slice<u8>) -> [u8; 64]? {
-        if (der.length < 8 || der[0] != 0x30 || der[1] >= 0x80 || (der[1] as usize) != der.length - 2) {
-            return null;
-        }
-        var at: usize = 2;
         var raw = [0u8; 64];
-        for (half in 0..2usize) {
-            if (der.length - at < 2 || der[at] != 0x02 || der[at + 1] >= 0x80) {
-                return null;
-            }
-            let length = der[at + 1] as usize;
-            if (der.length - at - 2 < length) {
-                return null;
-            }
-            let value = derIntegerValue(der[at + 2..at + 2 + length]) ?? { return null; };
-            limbsToBytes(value, mut raw[..], 32 * half);
-            at += 2 + length;
-        }
-        if (at != der.length) {
+        if (!ecdsaSignatureFromDer(der, 32, mut raw[..])) {
             return null;
         }
         return raw;

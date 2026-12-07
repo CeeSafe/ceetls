@@ -46,6 +46,9 @@ fn main() -> i32 {
     let x25519PeerPublic = x25519Peer.publicKey();
     let p256Peer = P256PrivateKey.fromBytes(message[32..64]) ?? { panic("p256 peer"); };
     let p256PeerPublic = p256Peer.publicKey();
+    let p384Peer = P384PrivateKey.fromBytes(message[64..112]) ?? { panic("p384 peer"); };
+    let p384PeerPublic = p384Peer.publicKey();
+    let digest384 = Sha384.of(message[..]);
     let digest = Sha256.of(message[..]);
     let aeadKey = ChaCha20Poly1305.create(message[64..96]) ?? { panic("aead key"); };
     var nonce = [0u8; 12];
@@ -107,6 +110,30 @@ fn main() -> i32 {
                 let b = p.toBytes();
                 sink = fold(sink, b[..]);
             }
+        } else if (target == "p384-ecdh" || target == "p384-sign") {
+            // 48 bytes from the 32 drawn: secret ‖ its first 16 bytes, so that a fixed secret is a fixed key.
+            var wide = [0u8; 48];
+            wide[..32].copyFrom(secret[..]);
+            wide[32..].copyFrom(secret[..16]);
+            var key = P384PrivateKey.fromBytes(wide[..]);
+            while (key.isNull()) {
+                prepare(mut secret[..], class);
+                wide[..32].copyFrom(secret[..]);
+                wide[32..].copyFrom(secret[..16]);
+                key = P384PrivateKey.fromBytes(wide[..]);
+            }
+            let k = key ?? { panic("p384 key"); };
+            if (target == "p384-ecdh") {
+                start = Clock.monotonicNanos();
+                let s = k.sharedSecret(p384PeerPublic);
+                end = Clock.monotonicNanos();
+                sink = fold(sink, s[..]);
+            } else {
+                start = Clock.monotonicNanos();
+                let s = k.signSha384(digest384);
+                end = Clock.monotonicNanos();
+                sink = fold(sink, s[..]);
+            }
         } else if (target == "aead-seal") {
             let aead = ChaCha20Poly1305.create(secret[..]) ?? { panic("aead"); };
             start = Clock.monotonicNanos();
@@ -165,7 +192,7 @@ fn main() -> i32 {
             sink = fold(sink, out[..]);
         } else {
             Console.writeErrorLine(
-                "targets: x25519 p256-ecdh p256-sign p256-public aead-seal aead-open-tag poly1305 hmac384 sha384 hkdf384 control",
+                "targets: x25519 p256-ecdh p256-sign p256-public p384-ecdh p384-sign aead-seal aead-open-tag poly1305 hmac384 sha384 hkdf384 control",
             );
             return 2;
         }

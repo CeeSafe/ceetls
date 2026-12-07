@@ -140,3 +140,40 @@ fn p256EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: b
     let accepted = if (der) key.verifyDer(digest[..], s.view()) else key.verify(digest[..], s.view());
     return accepted == valid;
 }
+
+/// A Wycheproof ECDH case on P-384: `result` 0 (valid) gives `shared`; 2 (invalid) is refused; 1 (acceptable) may
+/// be either.
+fn p384EcdhCase(publicKey: StringView, privateKey: StringView, shared: StringView, result: i32) -> bool {
+    let pub = unhex(publicKey);
+    let privBytes = unhex(privateKey);
+    var priv = [0u8; 48];
+    if (privBytes.length >= 48) {
+        priv[..].copyFrom(privBytes.view()[privBytes.length - 48..]);
+    } else {
+        priv[48 - privBytes.length..].copyFrom(privBytes.view());
+    }
+    let key = P384PrivateKey.fromBytes(priv[..]) ?? { return false; };
+    let peerOrNull = P384PublicKey.fromBytes(pub.view());
+    if (result == 2) {
+        return peerOrNull.isNull();
+    }
+    if (result == 1 && peerOrNull.isNull()) {
+        return true;
+    }
+    let peer = peerOrNull ?? { return false; };
+    let secret = key.sharedSecret(peer);
+    let expected = unhex(shared);
+    return ConstantTime.equal(expected.view(), secret[..]);
+}
+
+/// A Wycheproof ECDSA case on P-384 with SHA-384: the signature, DER or raw r ‖ s, is accepted exactly when
+/// `valid`.
+fn p384EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: bool, valid: bool) -> bool {
+    let pub = unhex(publicKey);
+    let key = P384PublicKey.fromBytes(pub.view()) ?? { return false; };
+    let m = unhex(msg);
+    let s = unhex(sig);
+    let digest = Sha384.of(m.view());
+    let accepted = if (der) key.verifyDer(digest[..], s.view()) else key.verify(digest[..], s.view());
+    return accepted == valid;
+}

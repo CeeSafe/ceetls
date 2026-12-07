@@ -1,0 +1,595 @@
+// P-384 (NIST secp384r1; SEC 1, FIPS 186-5): its field, its scalars, its points, ECDH and ECDSA.
+//
+// Written as P-256 is (p256.cee), on six 64-bit limbs: Montgomery arithmetic (CIOS) for both moduli with the limb
+// helpers of p256.cee, no branch on a secret and no `+`, `-` or `*` on one (ADR 0001 §6); projective points with
+// the complete formulas of Renes, Costello and Batina (2016) for a = -3; a scalar multiplication of 96 windows of
+// 4 bits, each a lookup that reads all 16 entries. ECDSA signs with RFC 6979's nonce under HMAC-SHA-384 (the
+// generator of ecdsa.cee). Nothing allocates.
+
+/// p = 2^384 - 2^128 - 2^96 + 2^32 - 1, least significant limb first.
+const P384_P: [u64; 6] = [
+    0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff,
+];
+/// -p^-1 mod 2^64.
+const P384_P0: u64 = 0x0000000100000001;
+/// 2^768 mod p: `montMul6(x, R2)` puts x in Montgomery form.
+const P384_R2P: [u64; 6] = [
+    0xfffffffe00000001, 0x0000000200000000, 0xfffffffe00000000, 0x0000000200000000, 0x0000000000000001,
+    0x0000000000000000,
+];
+/// 2^384 mod p: 1 in Montgomery form.
+const P384_ONE_P: [u64; 6] = [
+    0xffffffff00000001, 0x00000000ffffffff, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000,
+];
+/// p - 2, the exponent of an inverse.
+const P384_P_MINUS_2: [u64; 6] = [
+    0x00000000fffffffd, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff,
+];
+/// The curve's b, in Montgomery form.
+const P384_B: [u64; 6] = [
+    0x081188719d412dcc, 0xf729add87a4c32ec, 0x77f2209b1920022e, 0xe3374bee94938ae2, 0xb62b21f41f022094,
+    0xcd08114b604fbff9,
+];
+/// The base point's coordinates, in Montgomery form.
+const P384_GX: [u64; 6] = [
+    0x3dd0756649c0b528, 0x20e378e2a0d6ce38, 0x879c3afc541b4d6e, 0x6454868459a30eff, 0x812ff723614ede2b,
+    0x4d3aadc2299e1513,
+];
+const P384_GY: [u64; 6] = [
+    0x23043dad4b03a4fe, 0xa1bfa8bf7bb4a9ac, 0x8bade7562e83b050, 0xc6c3521968f4ffd9, 0xdd8002263969a840,
+    0x2b78abc25a15c5e9,
+];
+
+/// n, the order of the base point.
+const P384_N: [u64; 6] = [
+    0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff,
+];
+/// -n^-1 mod 2^64.
+const P384_N0: u64 = 0x6ed46089e88fdc45;
+/// 2^768 mod n.
+const P384_R2N: [u64; 6] = [
+    0x2d319b2419b409a9, 0xff3d81e5df1aa419, 0xbc3e483afcb82947, 0xd40d49174aab1cc5, 0x3fb05b7a28266895,
+    0x0c84ee012b39bf21,
+];
+/// 2^384 mod n: 1 in Montgomery form.
+const P384_ONE_N: [u64; 6] = [
+    0x1313e695333ad68d, 0xa7e5f24db74f5885, 0x389cb27e0bc8d220, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000,
+];
+/// n - 2.
+const P384_N_MINUS_2: [u64; 6] = [
+    0xecec196accc52971, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff,
+];
+
+// ---- Six-limb arithmetic ----
+
+/// `a` where `mask` is all ones, `b` where it is zero.
+fn select6(mask: u64, a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    var r = [0u64; 6];
+    for (i in 0..6usize) {
+        r[i] = (a[i] & mask) | (b[i] & ~mask);
+    }
+    return r;
+}
+
+/// All ones when the six limbs are 0, else 0.
+fn isZero6(a: [u64; 6]) -> u64 => zeroMask(a[0] | a[1] | a[2] | a[3] | a[4] | a[5]);
+
+/// All ones when a = b, else 0.
+fn equal6(a: [u64; 6], b: [u64; 6]) -> u64 {
+    var d: u64 = 0;
+    for (i in 0..6usize) {
+        d = d | (a[i] ^ b[i]);
+    }
+    return zeroMask(d);
+}
+
+/// a - m when a is at least m (with `top`, a's bit 384, 0 or 1), else a: for a below 2m.
+fn reduceOnce6(a: [u64; 6], top: u64, m: [u64; 6]) -> [u64; 6] {
+    var d = [0u64; 6];
+    var owing: u64 = 0;
+    for (i in 0..6usize) {
+        let (di, bi) = sbb(a[i], m[i], owing);
+        d[i] = di;
+        owing = bi;
+    }
+    // Keep the difference when there was a bit 384 or no owing.
+    let take = 0u64.wrappingSub(top | (owing ^ 1));
+    return select6(take, d, a);
+}
+
+/// a · b · 2^-384 mod m (Montgomery multiplication, CIOS), for a and b below m; `m0` is -m^-1 mod 2^64.
+fn montMul6(a: [u64; 6], b: [u64; 6], m: [u64; 6], m0: u64) -> [u64; 6] {
+    var t = [0u64; 8];
+    for (i in 0..6usize) {
+        // t += a · b[i]
+        var c: u64 = 0;
+        for (j in 0..6usize) {
+            let (lo, hi) = mac(t[j], a[j], b[i], c);
+            t[j] = lo;
+            c = hi;
+        }
+        let (s6, c6) = adc(t[6], c, 0);
+        t[6] = s6;
+        t[7] = c6;
+        // t = (t + q · m) / 2^64, with q chosen so that the low limb is 0
+        let q = t[0].wrappingMul(m0);
+        let (zero, h0) = mac(t[0], q, m[0], 0);
+        c = h0;
+        for (j in 1..6usize) {
+            let (lo, hi) = mac(t[j], q, m[j], c);
+            t[j - 1] = lo;
+            c = hi;
+        }
+        let (s5, c5) = adc(t[6], c, 0);
+        t[5] = s5;
+        t[6] = t[7].wrappingAdd(c5);
+    }
+    let r = reduceOnce6([t[0], t[1], t[2], t[3], t[4], t[5]], t[6], m);
+    Secret.wipe(mut t);
+    return r;
+}
+
+/// a + b mod m, for a and b below m.
+fn modAdd6(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6] {
+    var s = [0u64; 6];
+    var carry: u64 = 0;
+    for (i in 0..6usize) {
+        let (si, ci) = adc(a[i], b[i], carry);
+        s[i] = si;
+        carry = ci;
+    }
+    return reduceOnce6(s, carry, m);
+}
+
+/// a - b mod m, for a and b below m.
+fn modSub6(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6] {
+    var d = [0u64; 6];
+    var owing: u64 = 0;
+    for (i in 0..6usize) {
+        let (di, bi) = sbb(a[i], b[i], owing);
+        d[i] = di;
+        owing = bi;
+    }
+    // Add m back when it borrowed.
+    let mask = 0u64.wrappingSub(owing);
+    var e = [0u64; 6];
+    var carry: u64 = 0;
+    for (i in 0..6usize) {
+        let (ei, ci) = adc(d[i], m[i] & mask, carry);
+        e[i] = ei;
+        carry = ci;
+    }
+    return e;
+}
+
+/// a^e in Montgomery form (`one` is 1 in that form). The exponent is public (p - 2 or n - 2).
+fn montPow6(a: [u64; 6], e: [u64; 6], m: [u64; 6], m0: u64, one: [u64; 6]) -> [u64; 6] {
+    var r = one;
+    var limb: usize = 6;
+    while (limb > 0) {
+        limb -= 1;
+        var bit: u64 = 64;
+        while (bit > 0) {
+            bit -= 1;
+            r = montMul6(r, r, m, m0);
+            if (((e[limb] >> bit) & 1) == 1) {
+                r = montMul6(r, a, m, m0);
+            }
+        }
+    }
+    return r;
+}
+
+/// Whether a < m, as all ones or 0.
+fn lessMask6(a: [u64; 6], m: [u64; 6]) -> u64 {
+    var owing: u64 = 0;
+    for (i in 0..6usize) {
+        let (di, bi) = sbb(a[i], m[i], owing);
+        owing = bi;
+    }
+    return 0u64.wrappingSub(owing);
+}
+
+/// The 48 big-endian bytes at `at` of `s`, as limbs.
+fn limbs6FromBytes(s: Slice<u8>, at: usize) -> [u64; 6] {
+    var r = [0u64; 6];
+    for (i in 0..6usize) {
+        r[i] = s.readBE<u64>(at + 40 - 8 * i);
+    }
+    return r;
+}
+
+/// The limbs as 48 big-endian bytes, written at `at` of `out`.
+fn limbs6ToBytes(a: [u64; 6], out: SliceMut<u8>, at: usize) {
+    for (i in 0..6usize) {
+        out.writeBE(at + 40 - 8 * i, a[i]);
+    }
+}
+
+// ---- The field ----
+
+fn p384FpMul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => montMul6(a, b, P384_P, P384_P0);
+fn p384FpSquare(a: [u64; 6]) -> [u64; 6] => montMul6(a, a, P384_P, P384_P0);
+fn p384FpAdd(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => modAdd6(a, b, P384_P);
+fn p384FpSub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => modSub6(a, b, P384_P);
+fn p384FpToMont(a: [u64; 6]) -> [u64; 6] => montMul6(a, P384_R2P, P384_P, P384_P0);
+fn p384FpFromMont(a: [u64; 6]) -> [u64; 6] => montMul6(a, [1, 0, 0, 0, 0, 0], P384_P, P384_P0);
+/// 1 / a (0 for 0), by Fermat.
+fn p384FpInvert(a: [u64; 6]) -> [u64; 6] => montPow6(a, P384_P_MINUS_2, P384_P, P384_P0, P384_ONE_P);
+
+// ---- The scalars, modulo n ----
+
+fn p384FnMul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => montMul6(a, b, P384_N, P384_N0);
+fn p384FnAdd(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => modAdd6(a, b, P384_N);
+fn p384FnToMont(a: [u64; 6]) -> [u64; 6] => montMul6(a, P384_R2N, P384_N, P384_N0);
+fn p384FnFromMont(a: [u64; 6]) -> [u64; 6] => montMul6(a, [1, 0, 0, 0, 0, 0], P384_N, P384_N0);
+/// 1 / a mod n (0 for 0), by Fermat; a and the result in Montgomery form.
+fn p384FnInvert(a: [u64; 6]) -> [u64; 6] => montPow6(a, P384_N_MINUS_2, P384_N, P384_N0, P384_ONE_N);
+/// a mod n, for a below 2^384 (and so below 2n).
+fn p384FnReduce(a: [u64; 6]) -> [u64; 6] => reduceOnce6(a, 0, P384_N);
+
+// ---- Points ----
+
+/// A point in projective coordinates (X : Y : Z), each in Montgomery form; (0 : 1 : 0) is the point at infinity.
+struct P384Point {
+    x: [u64; 6];
+    y: [u64; 6];
+    z: [u64; 6];
+
+    fn infinity() -> P384Point => P384Point { x: [0u64; 6], y: P384_ONE_P, z: [0u64; 6] };
+
+    fn generator() -> P384Point => P384Point { x: P384_GX, y: P384_GY, z: P384_ONE_P };
+}
+
+/// P + Q: Renes, Costello and Batina (2016), algorithm 4 (complete addition, a = -3), step by step.
+fn p384Add(p: P384Point, q: P384Point) -> P384Point {
+    var t0 = p384FpMul(p.x, q.x);
+    var t1 = p384FpMul(p.y, q.y);
+    var t2 = p384FpMul(p.z, q.z);
+    var t3 = p384FpAdd(p.x, p.y);
+    var t4 = p384FpAdd(q.x, q.y);
+    t3 = p384FpMul(t3, t4);
+    t4 = p384FpAdd(t0, t1);
+    t3 = p384FpSub(t3, t4);
+    t4 = p384FpAdd(p.y, p.z);
+    var x3 = p384FpAdd(q.y, q.z);
+    t4 = p384FpMul(t4, x3);
+    x3 = p384FpAdd(t1, t2);
+    t4 = p384FpSub(t4, x3);
+    x3 = p384FpAdd(p.x, p.z);
+    var y3 = p384FpAdd(q.x, q.z);
+    x3 = p384FpMul(x3, y3);
+    y3 = p384FpAdd(t0, t2);
+    y3 = p384FpSub(x3, y3);
+    var z3 = p384FpMul(P384_B, t2);
+    x3 = p384FpSub(y3, z3);
+    z3 = p384FpAdd(x3, x3);
+    x3 = p384FpAdd(x3, z3);
+    z3 = p384FpSub(t1, x3);
+    x3 = p384FpAdd(t1, x3);
+    y3 = p384FpMul(P384_B, y3);
+    t1 = p384FpAdd(t2, t2);
+    t2 = p384FpAdd(t1, t2);
+    y3 = p384FpSub(y3, t2);
+    y3 = p384FpSub(y3, t0);
+    t1 = p384FpAdd(y3, y3);
+    y3 = p384FpAdd(t1, y3);
+    t1 = p384FpAdd(t0, t0);
+    t0 = p384FpAdd(t1, t0);
+    t0 = p384FpSub(t0, t2);
+    t1 = p384FpMul(t4, y3);
+    t2 = p384FpMul(t0, y3);
+    y3 = p384FpMul(x3, z3);
+    y3 = p384FpAdd(y3, t2);
+    x3 = p384FpMul(t3, x3);
+    x3 = p384FpSub(x3, t1);
+    z3 = p384FpMul(t4, z3);
+    t1 = p384FpMul(t3, t0);
+    z3 = p384FpAdd(z3, t1);
+    return P384Point { x: x3, y: y3, z: z3 };
+}
+
+/// 2P: Renes, Costello and Batina (2016), algorithm 6 (doubling, a = -3), step by step.
+fn p384Double(p: P384Point) -> P384Point {
+    var t0 = p384FpSquare(p.x);
+    var t1 = p384FpSquare(p.y);
+    var t2 = p384FpSquare(p.z);
+    var t3 = p384FpMul(p.x, p.y);
+    t3 = p384FpAdd(t3, t3);
+    var z3 = p384FpMul(p.x, p.z);
+    z3 = p384FpAdd(z3, z3);
+    var y3 = p384FpMul(P384_B, t2);
+    y3 = p384FpSub(y3, z3);
+    var x3 = p384FpAdd(y3, y3);
+    y3 = p384FpAdd(x3, y3);
+    x3 = p384FpSub(t1, y3);
+    y3 = p384FpAdd(t1, y3);
+    y3 = p384FpMul(x3, y3);
+    x3 = p384FpMul(x3, t3);
+    t3 = p384FpAdd(t2, t2);
+    t2 = p384FpAdd(t2, t3);
+    z3 = p384FpMul(P384_B, z3);
+    z3 = p384FpSub(z3, t2);
+    z3 = p384FpSub(z3, t0);
+    t3 = p384FpAdd(z3, z3);
+    z3 = p384FpAdd(z3, t3);
+    t3 = p384FpAdd(t0, t0);
+    t0 = p384FpAdd(t3, t0);
+    t0 = p384FpSub(t0, t2);
+    t0 = p384FpMul(t0, z3);
+    y3 = p384FpAdd(y3, t0);
+    t0 = p384FpMul(p.y, p.z);
+    t0 = p384FpAdd(t0, t0);
+    z3 = p384FpMul(t0, z3);
+    x3 = p384FpSub(x3, z3);
+    z3 = p384FpMul(t0, t1);
+    z3 = p384FpAdd(z3, z3);
+    z3 = p384FpAdd(z3, z3);
+    return P384Point { x: x3, y: y3, z: z3 };
+}
+
+/// k·P for a scalar of six limbs (any value below 2^384), in 96 windows of 4 bits from the top: four doublings,
+/// then the addition of the table's entry for the window, read by a mask from all 16 entries.
+fn p384ScalarMul(k: [u64; 6], p: P384Point) -> P384Point {
+    var table = [P384Point.infinity(); 16];
+    table[1] = p;
+    for (i in 2..16usize) {
+        table[i] = p384Add(table[i - 1], p);
+    }
+    var r = P384Point.infinity();
+    var window: usize = 96;
+    while (window > 0) {
+        window -= 1;
+        r = p384Double(p384Double(p384Double(p384Double(r))));
+        let digit = (k[window / 16] >> ((window % 16) * 4) as u64) & 15;
+        var chosen = P384Point.infinity();
+        for (i in 0..16usize) {
+            let mask = zeroMask(digit ^ (i as u64));
+            chosen.x = select6(mask, table[i].x, chosen.x);
+            chosen.y = select6(mask, table[i].y, chosen.y);
+            chosen.z = select6(mask, table[i].z, chosen.z);
+        }
+        r = p384Add(r, chosen);
+    }
+    Secret.wipe(mut table);
+    return r;
+}
+
+/// The affine coordinates (Montgomery form) of `p`, and all ones when it is the point at infinity (then they are
+/// 0 and 0).
+fn p384ToAffine(p: P384Point) -> ([u64; 6], [u64; 6], u64) {
+    let zInverse = p384FpInvert(p.z);
+    return (p384FpMul(p.x, zInverse), p384FpMul(p.y, zInverse), isZero6(p.z));
+}
+
+/// Whether (x, y), in Montgomery form, is on the curve: y² = x³ - 3x + b.
+fn p384OnCurve(x: [u64; 6], y: [u64; 6]) -> bool {
+    let left = p384FpSquare(y);
+    let x3 = p384FpMul(p384FpSquare(x), x);
+    let threeX = p384FpAdd(p384FpAdd(x, x), x);
+    let right = p384FpAdd(p384FpSub(x3, threeX), P384_B);
+    return equal6(left, right) != 0;
+}
+
+// ---- ECDSA ----
+
+/// The leftmost 384 bits of a digest as an integer, reduced mod n (RFC 6979 §2.3.2, §2.3.4). A digest shorter than
+/// 48 bytes is taken as it is, as a smaller number.
+fn p384DigestToScalar(digest: Slice<u8>) -> [u64; 6] {
+    var bytes = [0u8; 48];
+    if (digest.length >= 48) {
+        bytes[..].copyFrom(digest[..48]);
+    } else {
+        bytes[48 - digest.length..].copyFrom(digest);
+    }
+    let e = p384FnReduce(limbs6FromBytes(bytes[..], 0));
+    Secret.wipe(mut bytes);
+    return e;
+}
+
+/// Signs a digest: r ‖ s, 96 bytes, with RFC 6979's nonce under HMAC-SHA-384 (qlen = hlen = 384: one V per
+/// candidate).
+fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>) -> [u8; 96] {
+    let e = p384DigestToScalar(digest);
+    var x = [0u8; 48];
+    limbs6ToBytes(d, mut x[..], 0);
+    var h1 = [0u8; 48];
+    limbs6ToBytes(e, mut h1[..], 0);
+    var nonces = NonceGenerator.create(true, x[..], h1[..]);
+    let dMont = p384FnToMont(d);
+    let eMont = p384FnToMont(e);
+    var out = [0u8; 96];
+    while (true) {
+        var k = nonces.candidate384();
+        // Whether a candidate is refused depends only on it, and the next one is independent of it.
+        if ((lessMask6(k, P384_N) & ~isZero6(k)) == 0) {
+            nonces.reject();
+            continue;
+        }
+        let (rx, ry, infinity) = p384ToAffine(p384ScalarMul(k, P384Point.generator()));
+        let r = p384FnReduce(p384FpFromMont(rx));
+        // r and s are the signature: testing them for 0 reveals nothing more.
+        if (isZero6(r) != 0) {
+            nonces.reject();
+            continue;
+        }
+        // s = k^-1 (e + r d) mod n
+        let kInverse = p384FnInvert(p384FnToMont(k));
+        let rd = p384FnMul(p384FnToMont(r), dMont);
+        let s = p384FnFromMont(p384FnMul(kInverse, p384FnAdd(eMont, rd)));
+        Secret.wipe(mut k);
+        if (isZero6(s) != 0) {
+            nonces.reject();
+            continue;
+        }
+        limbs6ToBytes(r, mut out[..], 0);
+        limbs6ToBytes(s, mut out[..], 48);
+        break;
+    }
+    Secret.wipe(mut x);
+    return out;
+}
+
+/// Verifies (r, s) over a digest: r and s from 1 to n - 1, then R = (e·w)·G + (r·w)·Q with w = s^-1, and x(R)
+/// mod n = r. Everything here is public.
+fn p384EcdsaVerify(q: P384Point, digest: Slice<u8>, r: [u64; 6], s: [u64; 6]) -> bool {
+    let inRange = lessMask6(r, P384_N) & ~isZero6(r) & lessMask6(s, P384_N) & ~isZero6(s);
+    if (inRange == 0) {
+        return false;
+    }
+    let e = p384DigestToScalar(digest);
+    let w = p384FnInvert(p384FnToMont(s));
+    let u1 = p384FnFromMont(p384FnMul(p384FnToMont(e), w));
+    let u2 = p384FnFromMont(p384FnMul(p384FnToMont(r), w));
+    let point = p384Add(p384ScalarMul(u1, P384Point.generator()), p384ScalarMul(u2, q));
+    let (x, y, infinity) = p384ToAffine(point);
+    if (infinity != 0) {
+        return false;
+    }
+    return equal6(p384FnReduce(p384FpFromMont(x)), r) != 0;
+}
+
+// ---- Keys ----
+
+/// A P-384 public key: a point on the curve other than the point at infinity, checked when it is made.
+public struct P384PublicKey {
+    x: [u64; 6]; // Montgomery form
+    y: [u64; 6];
+
+    /// The key of an uncompressed point (SEC 1 §2.3.4): 0x04, then x and y as 48 big-endian bytes each. Null for
+    /// any other length or first byte, for a coordinate not below p, and for a point not on the curve.
+    public fn fromBytes(bytes: Slice<u8>) -> P384PublicKey? {
+        if (bytes.length != 97 || bytes[0] != 4) {
+            return null;
+        }
+        let x = limbs6FromBytes(bytes, 1);
+        let y = limbs6FromBytes(bytes, 49);
+        if (lessMask6(x, P384_P) == 0 || lessMask6(y, P384_P) == 0) {
+            return null;
+        }
+        let key = P384PublicKey { x: p384FpToMont(x), y: p384FpToMont(y) };
+        if (!p384OnCurve(key.x, key.y)) {
+            return null;
+        }
+        return key;
+    }
+
+    /// The uncompressed point: 0x04, x and y.
+    public fn toBytes(borrow this) -> [u8; 97] {
+        var out = [0u8; 97];
+        out[0] = 4;
+        limbs6ToBytes(p384FpFromMont(this.x), mut out[..], 1);
+        limbs6ToBytes(p384FpFromMont(this.y), mut out[..], 49);
+        return out;
+    }
+
+    fn point(borrow this) -> P384Point => P384Point { x: this.x, y: this.y, z: P384_ONE_P };
+
+    /// Whether `signature`, 96 bytes r ‖ s (IEEE P1363), is this key's over `digest`, a hash of any length (its
+    /// leftmost 384 bits are used). False for any other length, and for r or s not from 1 to n - 1.
+    public fn verify(borrow this, digest: Slice<u8>, signature: Slice<u8>) -> bool {
+        if (signature.length != 96) {
+            return false;
+        }
+        return p384EcdsaVerify(this.point(), digest, limbs6FromBytes(signature, 0), limbs6FromBytes(signature, 48));
+    }
+
+    /// Whether `der`, a DER `ECDSA-Sig-Value`, is this key's signature over `digest`. The encoding must be DER
+    /// exactly, as for P-256.
+    public fn verifyDer(borrow this, digest: Slice<u8>, der: Slice<u8>) -> bool {
+        let raw = P384.signatureFromDer(der) ?? { return false; };
+        return this.verify(digest, raw[..]);
+    }
+}
+
+/// A P-384 private key: a scalar from 1 to n - 1, wiped when the value is dropped.
+public struct P384PrivateKey {
+    d: [u64; 6]; // plain, not Montgomery form
+
+    /// Another owner of the same key; each copy is wiped when dropped.
+    public fn duplicate(borrow this) -> P384PrivateKey => P384PrivateKey { d: this.d };
+
+    /// A new key from the system's random source (48 random bytes, drawn again while they are 0 or not below n);
+    /// null where there is no source.
+    public fn generate() -> P384PrivateKey? {
+        var bytes = [0u8; 48];
+        while (true) {
+            if (Random.fill(mut bytes[..]).isErr()) {
+                return null;
+            }
+            let key = P384PrivateKey.fromBytes(bytes[..]);
+            if (key.isSome()) {
+                Secret.wipe(mut bytes);
+                return key;
+            }
+        }
+        return null;
+    }
+
+    /// The key of a 48-byte big-endian scalar; null unless there are 48 bytes and the scalar is from 1 to n - 1.
+    public fn fromBytes(bytes: Slice<u8>) -> P384PrivateKey? {
+        if (bytes.length != 48) {
+            return null;
+        }
+        var d = limbs6FromBytes(bytes, 0);
+        let valid = lessMask6(d, P384_N) & ~isZero6(d);
+        if (valid == 0) {
+            Secret.wipe(mut d);
+            return null;
+        }
+        let key = P384PrivateKey { d: d };
+        Secret.wipe(mut d);
+        return key;
+    }
+
+    /// The public key: d·G.
+    public fn publicKey(borrow this) -> P384PublicKey {
+        let (x, y, infinity) = p384ToAffine(p384ScalarMul(this.d, P384Point.generator()));
+        return P384PublicKey { x: x, y: y };
+    }
+
+    /// The ECDH shared secret (SEC 1 §3.3.1): the x coordinate of d·Q, 48 big-endian bytes. The curve's order is
+    /// prime and `peer` was checked, so the product is never the point at infinity.
+    public fn sharedSecret(borrow this, peer: borrow P384PublicKey) -> [u8; 48] {
+        let (x, y, infinity) = p384ToAffine(p384ScalarMul(this.d, peer.point()));
+        var out = [0u8; 48];
+        limbs6ToBytes(p384FpFromMont(x), mut out[..], 0);
+        return out;
+    }
+
+    /// ECDSA with SHA-384 (`ecdsa_secp384r1_sha384`): the signature of a SHA-384 digest, as r ‖ s, with RFC
+    /// 6979's deterministic nonce.
+    public fn signSha384(borrow this, digest: [u8; 48]) -> [u8; 96] => p384EcdsaSign(this.d, digest[..]);
+
+    drop {
+        Secret.wipe(mut this.d);
+    }
+}
+
+/// The signature encodings for P-384.
+public struct P384 {
+    /// The DER `ECDSA-Sig-Value` of a 96-byte r ‖ s, written into `out` (104 bytes are always enough); its
+    /// length. Null when `raw` is not 96 bytes or `out` is shorter than 104.
+    public fn signatureToDer(raw: Slice<u8>, out: SliceMut<u8>) -> usize? {
+        if (raw.length != 96 || out.length < 104) {
+            return null;
+        }
+        return ecdsaSignatureToDer(raw, 48, out);
+    }
+
+    /// The 96-byte r ‖ s of a DER `ECDSA-Sig-Value`; null unless it is exactly DER, each INTEGER positive, minimal
+    /// and at most 384 bits, and nothing after it.
+    public fn signatureFromDer(der: Slice<u8>) -> [u8; 96]? {
+        var raw = [0u8; 96];
+        if (!ecdsaSignatureFromDer(der, 48, mut raw[..])) {
+            return null;
+        }
+        return raw;
+    }
+}

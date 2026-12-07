@@ -307,3 +307,9 @@ signing carry the risk.
   - The DER reader taken from cee-proxy's `cp_tls` in stage 2 is the owner's own code, and comes under the same
     licence.
   - Next: 3a, starting with SHA-512, P-384 and RSA verification (§2.4).
+- 2026-12-07: SHA-512, on SHA-384's engine (FIPS 180-4's examples and the padding's edges).
+- 2026-12-07: P-384, ECDH and ECDSA (§2.4), as P-256 on six limbs.
+  - RFC 6979 §A.2.6's key and signatures match.
+  - Wycheproof's 1 574 P-384 cases pass (ECDH, and ECDSA as DER and raw).
+  - The assembly scan finds no new branch.
+  - The timing test passes (max |t| 2.31 on arm64, 10 000 samples).
