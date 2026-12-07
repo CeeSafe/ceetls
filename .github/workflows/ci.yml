@@ -60,19 +60,28 @@ jobs:
   # ADR 0002 §3.3: a million mutated client flights fed to the server, from a new seed each run (the run number), so
   # that the runs together cover more. A failure prints its seed and input; CEETLS_FUZZ_SEED repeats it.
   fuzz:
-    name: fuzz (a million inputs)
+    name: fuzz (a million inputs each)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Install ceesafec
         run: |
           curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
           echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
-      - name: Fuzz
+      - name: Fuzz the server
         run: >-
           CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
           ceesafec test --filter fuzzServerInput --timeout 3000 --show-output
+      # ADR 0003 §3: the client, fed mutated server flights, and the X.509 reader and chain checker.
+      - name: Fuzz the client
+        run: >-
+          CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
+          ceesafec test --filter fuzzClientInput --timeout 3000 --show-output
+      - name: Fuzz X.509
+        run: >-
+          CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
+          ceesafec test --filter fuzzX509 --timeout 3000 --show-output
 
   # ADR 0003 §3: x509-limbo's path-validation cases within ceetls's scope (tools/limbo.py, which fetches limbo.json
   # at a pinned commit). A case that differs from limbo's expectation must be listed, with why, in

@@ -431,3 +431,16 @@ signing carry the risk.
   - Tests: the server's lines for RFC 8448 §3 carry the trace's own secrets; a client's lines equal its server's;
     no lines without the setting; in `ceetls_web`, both sides' files agree, and an unopenable path is refused.
   - Every function of `web_tls`'s API that §2.1 keeps is now in `ceetls_web`.
+- 2026-12-07: the client and X.509 fuzzed (§3).
+  - `fuzzClientInput` (tests/tls_client_fuzz_tests.cee) turns stage 2's generator on the client: the seeds are
+    RFC 8448's five server flights, each fed to a client replaying its side of the trace, so mutations reach every
+    client state. The invariants are the server's (an alert on every error, `Closed` after it, bounded buffers),
+    plus at most 1 MiB written and no write after close.
+  - `fuzzX509` (tests/x509_fuzz_tests.cee) mutates the DER of four chains that verify (web_tls's server and client
+    certificates, a leaf through an intermediate, an RSA-PSS leaf): whatever still parses must give its text and
+    answer names without panicking, and a chain whose bytes changed must never verify.
+  - `mutate` now takes a pool of flights, so both TLS fuzzers share it; the trace tests' §5, §6 and §7 clients are
+    helpers both use.
+  - CI's fuzz job runs a million inputs of each (timeout 180 minutes). 200 000 of each, seed 11, found nothing:
+    the client's run sent alerts 10, 20, 22, 47, 50, 70, 80, 109 and 110, and 1 900 unchanged chains verified.
+  - Both fuzzers pass the allocation sweep at 40 inputs, and pass interpreted.

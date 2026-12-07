@@ -44,8 +44,17 @@ fn serverReplaysClientAuthentication() -> Result<void, TestFailure> {
     );
 }
 
-@test
-fn clientReplaysClientAuthentication() -> Result<void, TestFailure> {
+/// Trusts `der` in `config`: running out of memory as an AllocError, for the allocation sweep.
+fn trustedFor(config: borrow mut ClientConfig, der: Slice<u8>) -> Result<void, AllocError> {
+    return match (config.trustDer(der)) {
+        Ok(_) => Ok(),
+        Err(CertificateError.OutOfMemory) => Err(AllocError.OutOfMemory),
+        Err(_) => panic("§6's server certificate"),
+    };
+}
+
+/// §6's client, with its certificate and recorded RSA-PSS signature.
+fn certifiedClientConfig() -> ClientConfig {
     let T = RFC8448_CLIENT_AUTH;
     var config = replayingClientConfig(T, 1, clientEntropy(T).view());
     // §6's server certificate is P-256 and self-signed, with no subjectAltName: trusted as it is, with no name
@@ -53,10 +62,7 @@ fn clientReplaysClientAuthentication() -> Result<void, TestFailure> {
     config.replayServerKey.clear();
     config.clockMillis = 1600000000000; // 2020, inside its validity
     let serverCert = leafOf(trace1(T, "server construct a Certificate", "Certificate").view());
-    match (config.trustDer(serverCert.view())) {
-        Ok(_) => {}
-        Err(_) => { return Check.fail("§6's server certificate"); }
-    }
+    trustedFor(mut config, serverCert.view())!;
     // The client's certificate, with its recorded RSA-PSS signature.
     let cv = trace1(T, "client construct a CertificateVerify", "CertificateVerify");
     var chain = Vector<Vector<u8>>.create();
@@ -67,7 +73,13 @@ fn clientReplaysClientAuthentication() -> Result<void, TestFailure> {
         replayScheme: cv.view().readBE<u16>(4),
         replaySignature: joined(cv.view()[8..], []),
     };
-    var client = match (ClientConnection.create(Arc.create(config)!, "", null)) {
+    return config;
+}
+
+@test
+fn clientReplaysClientAuthentication() -> Result<void, TestFailure> {
+    let T = RFC8448_CLIENT_AUTH;
+    var client = match (ClientConnection.create(Arc.create(certifiedClientConfig())!, "", null)) {
         Ok(c) => c,
         Err(_) => { return Check.fail("no client"); }
     };

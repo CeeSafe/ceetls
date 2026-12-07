@@ -1,0 +1,240 @@
+// The client fuzzed (ADR 0003 §3): the stage 2 generator (tests/tls_fuzz_tests.cee) turned on the client. The seeds
+// are RFC 8448's server flights, each fed to a client replaying its side of the trace (§3, §4's resumption, §5's
+// HelloRetryRequest, §6's client authentication and §7's compatibility mode), so that a mutation can land in any of
+// the client's states. Each input is mutated as the server's are, and fed in random pieces.
+//
+// The invariants, checked after every piece:
+//   - no panic, and none from running out of memory (the allocation sweep runs this test too);
+//   - an error leaves its alert in the output, and every later call is refused with `Closed`;
+//   - never more than 64 KiB of handshake input is taken, nor more than a record and a 64 KiB message held, nor more
+//     than 1 MiB written;
+//   - a connected client can write, and after close it cannot.
+//
+// CEETLS_FUZZ_INPUTS and CEETLS_FUZZ_SEED as for the server's. A long run:
+//   CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=7 ceesafec test --filter fuzzClientInput --timeout 3600 --show-output
+
+/// A client to make, and the server records that make its seed flight.
+struct ClientScenario {
+    /// RFC 8448's section.
+    section: u8;
+    config: Arc<ClientConfig>;
+    /// The session it resumes, copied for each input.
+    session: TlsSession?;
+    records: Vector<Vector<u8>>;
+}
+
+/// The server's records of `trace` whose action contains `action`, in order.
+fn serverRecords(trace: StringView, into: borrow mut Vector<Vector<u8>>) {
+    var seen: usize = 0;
+    for (line in trace.split("\n")) {
+        var fields = Vector<StringView>.withCapacity(3)!;
+        for (field in line.split("|")) {
+            fields.push(field)!;
+        }
+        if (fields.length == 3 && fields[1] == "complete record" && fields[0].startsWith("server send")) {
+            into.push(unhex(fields[2]))!;
+            seen += 1;
+        }
+    }
+    if (seen == 0) {
+        panic("no server records");
+    }
+}
+
+/// Every section's client connects to "server", except §6's, whose certificate names no host.
+fn hostOf(section: u8) -> StringView => if (section == 6) "" else "server";
+
+fn clientScenario(section: u8, trace: StringView, config: ClientConfig, session: TlsSession?) -> ClientScenario {
+    var s = ClientScenario {
+        section: section,
+        config: Arc.create(config)!,
+        session: session,
+        records: Vector<Vector<u8>>.create(),
+    };
+    serverRecords(trace, mut s.records);
+    return s;
+}
+
+fn clientScenarios() -> Result<Vector<ClientScenario>, TestFailure> {
+    var all = Vector<ClientScenario>.create();
+    let S = RFC8448_SIMPLE;
+    all.push(clientScenario(
+        3, S, replayingClientConfig(S, 1, clientEntropy(S).view()), null,
+    ))!;
+    // §4 resumes §3's ticket.
+    var sessions = Vector<TlsSession>.create();
+    clientSimpleHandshake(mut sessions)?;
+    let R = RFC8448_RESUMED;
+    all.push(clientScenario(
+        4, R, replayingClientConfig(R, 1, clientEntropy(R).view()), sessions.remove(0),
+    ))!;
+    all.push(clientScenario(5, RFC8448_RETRY, retryingClientConfig(), null))!;
+    all.push(clientScenario(6, RFC8448_CLIENT_AUTH, certifiedClientConfig(), null))!;
+    all.push(clientScenario(7, RFC8448_COMPATIBILITY, compatibleClientConfig(), null))!;
+    return Ok(all);
+}
+
+/// Feeds `stream` to a new client of scenario `s` in random pieces, checking the invariants after each: 0, or the
+/// code of the first one broken (`brokenText`).
+fn runClient(
+    r: borrow mut FuzzRandom,
+    s: borrow ClientScenario,
+    stream: Slice<u8>,
+    counts: borrow mut FuzzCounts,
+) -> u8 {
+    let session = match (borrow s.session) {
+        Some(t) => Some(t.copy()!),
+        null => null,
+    };
+    var client = match (ClientConnection.create(s.config.clone(), hostOf(s.section), session)) {
+        Ok(c) => c,
+        Err(_) => { return 3; }
+    };
+    var failed = false;
+    var at: usize = 0;
+    var sink = [0u8; 4096];
+    var output: usize = 0;
+    while (client.pendingOutput() > 0) {
+        output += client.takeOutput(mut sink[..]);
+    }
+    let whole = r.chance(40);
+    let small = r.chance(50);
+    while (at < stream.length) {
+        let left = stream.length - at;
+        let piece = if (whole) left else 1 + r.below(if (small) (if (left < 8) left else 8) else left);
+        let result = client.feed(stream[at..at + piece]);
+        at += piece;
+        if (failed) {
+            match (result) {
+                Err(TlsError.Closed) => {}
+                _ => { return 1; }
+            }
+            continue;
+        }
+        match (result) {
+            Ok(_) => {}
+            Err(TlsError.Alert(a)) => {
+                failed = true;
+                if (client.pendingOutput() == 0) {
+                    return 2;
+                }
+                counts.alerts[alertCode(a) as usize] += 1;
+            }
+            Err(TlsError.PeerCertificate(_)) => {
+                failed = true;
+                if (client.pendingOutput() == 0) {
+                    return 2;
+                }
+                counts.alerts[0] += 1;
+            }
+            Err(TlsError.PeerAlert(_)) => {
+                failed = true;
+                counts.peerAlerts += 1;
+            }
+            Err(TlsError.OutOfMemory) => {
+                failed = true;
+            }
+            Err(_) => { return 3; }
+        }
+        if (!failed && client.isClosed()) {
+            return 10;
+        }
+        if (client.handshakeTotal > 65536) {
+            return 4;
+        }
+        if (client.input.length > RECORD_HEADER + RECORD_CIPHERTEXT_MAX) {
+            return 5;
+        }
+        if (client.handshake.length > 4 + 65536) {
+            return 6;
+        }
+        while (client.pendingOutput() > 0) {
+            output += client.takeOutput(mut sink[..]);
+        }
+        if (output > 1048576) {
+            return 7;
+        }
+        while (client.next().isSome()) {}
+        while (client.takeSession().isSome()) {}
+    }
+    if (client.isHandshakeDone()) {
+        counts.handshakes += 1;
+        let _ = client.read(mut sink[..]);
+        if (!failed && !client.isClosed() && client.write("x".bytes()).isErr()) {
+            return 8;
+        }
+    } else if (!failed) {
+        counts.waiting += 1;
+    }
+    client.close();
+    match (client.write("x".bytes())) {
+        Err(TlsError.Closed) => {}
+        _ => { return 9; }
+    }
+    let _ = client.feed([22u8][..]);
+    return 0;
+}
+
+@test
+fn fuzzClientInput() -> Result<void, TestFailure> {
+    let inputs = settingOf("CEETLS_FUZZ_INPUTS", 40);
+    let seed = settingOf("CEETLS_FUZZ_SEED", 1);
+    var r = FuzzRandom.seeded(seed);
+    let all = clientScenarios()?;
+    var pool = Vector<Vector<Vector<u8>>>.create();
+    for (s in all.view()) {
+        var copy = Vector<Vector<u8>>.create();
+        for (record in s.records.view()) {
+            copy.push(joined(record.view(), []))!;
+        }
+        pool.push(copy)!;
+    }
+    var counts = FuzzCounts { inputs: 0, handshakes: 0, alerts: [0u64; 256], waiting: 0, peerAlerts: 0 };
+    for (n in 0..inputs) {
+        let s = r.below(all.length);
+        var records = Vector<Vector<u8>>.create();
+        for (record in all[s].records.view()) {
+            records.push(joined(record.view(), []))!;
+        }
+        // A fifth of the inputs are the seed itself, unchanged: the rest take one to four mutations.
+        if (!r.chance(20)) {
+            for (k in 0..1 + r.below(4)) {
+                mutate(mut r, mut records, pool);
+            }
+        }
+        var stream = Vector<u8>.create();
+        for (record in records.view()) {
+            stream.extend(record.view())!;
+        }
+        counts.inputs += 1;
+        let broken = runClient(mut r, all[s], stream.view(), mut counts);
+        if (broken != 0) {
+            printCount("fuzz: seed ", seed);
+            printCount("fuzz: failing input ", n);
+            printCount("fuzz: RFC 8448 section ", all[s].section as u64);
+            var w = Vector<u8>.create();
+            for (b in stream.view()) {
+                let digits = "0123456789abcdef".bytes();
+                w.push(digits[(b >> 4) as usize])!;
+                w.push(digits[(b & 15) as usize])!;
+            }
+            Console.writeLine(StringView.fromUtf8(w.view()) ?? "");
+            return Check.fail(brokenText(broken));
+        }
+    }
+    printCount("fuzz: seed ", seed);
+    printCount("fuzz: inputs ", counts.inputs);
+    printCount("fuzz: completed handshakes ", counts.handshakes);
+    printCount("fuzz: waiting for more ", counts.waiting);
+    printCount("fuzz: ended by the peer's fatal alert ", counts.peerAlerts);
+    printCount("fuzz: refused for the server's certificate ", counts.alerts[0]);
+    for (code in 1..256) {
+        if (counts.alerts[code] > 0) {
+            Console.write("fuzz: alert ");
+            Console.write(code);
+            Console.write(" sent ");
+            Console.writeLine(counts.alerts[code]);
+        }
+    }
+    return Ok();
+}

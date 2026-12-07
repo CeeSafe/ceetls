@@ -147,8 +147,8 @@ fn clientReplaysResumption() -> Result<void, TestFailure> {
     return Check.isTrue(client.peerCertificates().length == 0, "no certificate");
 }
 
-@test
-fn clientReplaysHelloRetry() -> Result<void, TestFailure> {
+/// §5's client: it offers three groups and a share of x25519 only, and its randomness has the P-256 key too.
+fn retryingClientConfig() -> ClientConfig {
     let T = RFC8448_RETRY;
     let entropy = joined(clientEntropy(T).view(), trace1(T, "client create an ephemeral P-256", "private key").view());
     var c = replayingClientConfig(T, 2, entropy.view());
@@ -156,7 +156,24 @@ fn clientReplaysHelloRetry() -> Result<void, TestFailure> {
     for (g in [0x001du16, 0x0017, 0x0018]) {
         c.offeredGroups.push(g)!;
     }
-    var client = match (ClientConnection.create(Arc.create(c)!, "server", null)) {
+    return c;
+}
+
+/// §7's client: compatibility mode, its randomness the random, the session ID, then the x25519 key.
+fn compatibleClientConfig() -> ClientConfig {
+    let T = RFC8448_COMPATIBILITY;
+    let ch = trace1(T, "client construct a ClientHello", "ClientHello");
+    var entropy = joined(ch.view()[6..38], ch.view()[39..71]);
+    entropy.extend(trace1(T, "client create an ephemeral x25519", "private key").view())!;
+    var c = replayingClientConfig(T, 1, entropy.view());
+    c.compatibility = true;
+    return c;
+}
+
+@test
+fn clientReplaysHelloRetry() -> Result<void, TestFailure> {
+    let T = RFC8448_RETRY;
+    var client = match (ClientConnection.create(Arc.create(retryingClientConfig())!, "server", null)) {
         Ok(made) => made,
         Err(_) => { return Check.fail("no client"); }
     };
@@ -184,13 +201,7 @@ fn clientReplaysHelloRetry() -> Result<void, TestFailure> {
 @test
 fn clientReplaysCompatibilityMode() -> Result<void, TestFailure> {
     let T = RFC8448_COMPATIBILITY;
-    let ch = trace1(T, "client construct a ClientHello", "ClientHello");
-    // The randomness: the random, the session ID, then the x25519 key.
-    var entropy = joined(ch.view()[6..38], ch.view()[39..71]);
-    entropy.extend(trace1(T, "client create an ephemeral x25519", "private key").view())!;
-    var c = replayingClientConfig(T, 1, entropy.view());
-    c.compatibility = true;
-    var client = match (ClientConnection.create(Arc.create(c)!, "server", null)) {
+    var client = match (ClientConnection.create(Arc.create(compatibleClientConfig())!, "server", null)) {
         Ok(made) => made,
         Err(_) => { return Check.fail("no client"); }
     };
