@@ -720,6 +720,20 @@ public struct Certificate {
     /// The issuer Name's DER, tag included.
     fn issuerDer(borrow this) -> Slice<u8> => this.bytes.view()[this.f.issuer.start..this.f.issuer.end];
 
+    /// Appends the subject in RFC 2253's form, as OpenSSL writes it ("CN=test client,O=Example"): the form web_tls's
+    /// `peerIdentity` gives.
+    public fn subjectText(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        let der = this.bytes.view();
+        let name = derRead(der, this.f.subject.start, this.f.subject.end) ?? { return Ok(); };
+        let _ = appendName(out, der, name.start, name.end, false)?;
+        return Ok();
+    }
+
+    /// Appends the subjectAltName's names as OpenSSL writes them ("DNS:localhost, IP Address:127.0.0.1"); nothing
+    /// when there is none.
+    public fn namesText(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> =>
+        appendGeneralNames(out, this.bytes.view(), this.f.subjectAltName.start, this.f.subjectAltName.end);
+
     /// The time from which it is valid, in seconds since 1970-01-01 UTC.
     public fn notBefore(borrow this) -> i64 => this.f.validFrom;
 

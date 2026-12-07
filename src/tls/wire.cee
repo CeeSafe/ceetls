@@ -26,8 +26,8 @@ public enum AlertDescription {
     NoApplicationProtocol,
 }
 
-/// The alert's code on the wire.
-fn alertCode(a: AlertDescription) -> u8 => match (a) {
+/// The alert's code on the wire (RFC 8446 §6).
+public fn alertCode(a: AlertDescription) -> u8 => match (a) {
     AlertDescription.CloseNotify => 0,
     AlertDescription.UnexpectedMessage => 10,
     AlertDescription.BadRecordMac => 20,

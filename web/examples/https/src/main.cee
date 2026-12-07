@@ -85,10 +85,10 @@ fn fileBytes(path: StringView) -> Vector<u8> {
     }
 }
 
-async fn serve(app: App<Site>, listener: borrow Listener, config: CeeTlsConfig) -> Result<ServerReport, NetError> {
+async fn serve(app: App<Site>, listener: borrow Listener, config: TlsConfig) -> Result<ServerReport, NetError> {
     let drain = Drain.create()?;
     let limits = ConnectionLimits.defaults();
-    let tls = match (CeeTlsAcceptor.create(config)) {
+    let tls = match (TlsAcceptor.create(config)) {
         Ok(a) => a,
         Err(_) => { return Err(NetError.OutOfMemory); }
     };
@@ -112,7 +112,7 @@ fn main() {
         Some(p) => p.parseInt<u16>() ?? 8443,
         null => 8443,
     };
-    var config = match (CeeTlsConfig.server(fileBytes(certPath).view(), fileBytes(keyPath).view())) {
+    var config = match (TlsConfig.server(fileBytes(certPath).view(), fileBytes(keyPath).view())) {
         Ok(c) => c,
         Err(_) => {
             Console.writeLine("https: the certificate or key was refused");

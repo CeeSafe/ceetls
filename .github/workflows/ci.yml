@@ -54,6 +54,8 @@ jobs:
         run: ceesafec test --deny-warnings
       - name: Allocation sweep
         run: ceesafec test --sweep alloc
+      - name: ceetls_web, web_tls's tests (ADR 0003 §2.1)
+        run: cd web && ceesafec test --deny-warnings
 
   # ADR 0002 §3.3: a million mutated client flights fed to the server, from a new seed each run (the run number), so
   # that the runs together cover more. A failure prints its seed and input; CEETLS_FUZZ_SEED repeats it.

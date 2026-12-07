@@ -202,7 +202,7 @@ fn brokenText(code: u8) -> StringView => match (code) {
     7 => "more than 1 MiB of output",
     8 => "a connected server could not write",
     10 => "the connection closed without an error",
-    _ => "a call after close was not refused with Closed",
+    _ => "a write after close was not refused with Closed",
 };
 
 /// Feeds `stream` to a server on `config` in random pieces, checking the invariants after each: 0, or the code of
@@ -279,11 +279,13 @@ fn run(
     } else if (!failed) {
         counts.waiting += 1;
     }
+    // After close, nothing more is written; the peer's records may still be read (RFC 8446 §6.1).
     server.close();
-    match (server.feed([22u8][..])) {
+    match (server.write("x".bytes())) {
         Err(TlsError.Closed) => {}
         _ => { return 9; }
     }
+    let _ = server.feed([22u8][..]);
     return 0;
 }
 

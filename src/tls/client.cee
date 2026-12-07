@@ -36,6 +36,26 @@ public struct TlsSession {
     /// The protocol ALPN chose on the connection that received it, empty for none.
     public fn alpn(borrow this) -> Slice<u8> => this.protocol.view();
 
+    /// A copy, to resume more than one connection from (a server may accept a ticket more than once).
+    public fn copy(borrow this) -> Result<TlsSession, AllocError> {
+        var ticket = Vector<u8>.create();
+        ticket.extend(this.ticket.view())?;
+        var serverName = Vector<u8>.create();
+        serverName.extend(this.serverName.view())?;
+        var protocol = Vector<u8>.create();
+        protocol.extend(this.protocol.view())?;
+        return Ok(TlsSession {
+            suite: this.suite,
+            psk: HashValue.of(this.psk.view()),
+            ticket: ticket,
+            ageAdd: this.ageAdd,
+            receivedMillis: this.receivedMillis,
+            lifetime: this.lifetime,
+            serverName: serverName,
+            protocol: protocol,
+        });
+    }
+
     /// Whether it may still be offered at `nowMillis`.
     fn usable(borrow this, nowMillis: u64) -> bool {
         if (nowMillis < this.receivedMillis) {
@@ -255,6 +275,7 @@ public struct ClientConnection {
     sentChangeCipherSpec: bool;
     sawChangeCipherSpec: bool;
     peerClosed: bool;
+    sentClose: bool; // this side sent close_notify: it writes nothing more, and may still read (§6.1)
     failure: TlsError?;
 
     /// A connection to `host` (a DNS name, sent as SNI, or an IP address), with its ClientHello waiting in the
@@ -327,6 +348,7 @@ public struct ClientConnection {
             sentChangeCipherSpec: false,
             sawChangeCipherSpec: false,
             peerClosed: false,
+            sentClose: false,
             failure: null,
         };
         var random = [0u8; 32];
@@ -401,7 +423,7 @@ public struct ClientConnection {
 
     /// Seals application data for the peer. Only once the handshake is done.
     public fn write(borrow mut this, data: Slice<u8>) -> Result<void, TlsError> {
-        if (this.failure.isSome() || !this.isHandshakeDone()) {
+        if (this.failure.isSome() || !this.isHandshakeDone() || this.sentClose) {
             return Err(TlsError.Closed);
         }
         var at: usize = 0;
@@ -415,10 +437,16 @@ public struct ClientConnection {
 
     /// Sends close_notify; the connection takes no more data either way.
     public fn close(borrow mut this) {
-        if (!this.isClosed() && this.failure.isNull()) {
+        if (!this.isClosed() && this.failure.isNull() && !this.sentClose) {
             let _ = this.sendAlert(AlertDescription.CloseNotify);
         }
-        this.state = ClientState.Closed;
+        this.sentClose = true;
+        // Connected, only the writing ends: the peer's records still read, until its own close_notify (§6.1). During
+        // the handshake, the connection ends.
+        match (this.state) {
+            ClientState.Connected => {}
+            _ => { this.state = ClientState.Closed; }
+        }
     }
 
     public fn isHandshakeDone(borrow this) -> bool => match (this.state) {
@@ -1362,7 +1390,7 @@ public struct ClientConnection {
         }
         this.serverTrafficSecret = nextTrafficSecret(this.sha384, this.serverTrafficSecret.view());
         this.reading = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
-        if (message[4] == 1) {
+        if (message[4] == 1 && !this.sentClose) {
             this.updateWriteKeys(false)?;
         }
         return Ok();

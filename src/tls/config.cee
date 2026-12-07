@@ -31,7 +31,8 @@ public enum TlsSetupError {
     UnsupportedKey,
     /// The leaf is malformed, its key is not P-256, or it is not the key's public key.
     BadCertificate,
-    /// The name is empty, too long, or a wildcard other than a leading "*.".
+    /// The name is empty, too long, or not a host name: letters, digits, hyphens and dots, after one leading "*." at
+    /// most.
     BadName,
     OutOfMemory,
 }
@@ -121,6 +122,8 @@ public struct ServerConfig {
     /// The SNI table: exact names, then `*.` ones; an unknown name gets `certificate`.
     names: Vector<NamedKey>;
     alpn: Vector<Vector<u8>>;
+    /// With no protocol in common, go on without ALPN instead of refusing with no_application_protocol.
+    alpnFallback: bool;
     suites: Vector<CipherSuite>;
     /// The key exchange groups, the server's preference first: x25519, then secp256r1.
     groups: Vector<u16>;
@@ -191,8 +194,15 @@ public struct ServerConfig {
         let bytes = name.bytes();
         let wildcard = bytes.length > 2 && bytes[0] == 0x2a && bytes[1] == 0x2e;
         let host = if (wildcard) bytes[2..] else bytes;
-        if (host.length == 0 || host.length > 253 || host.indexOf("*".bytes()).isSome()) {
+        if (host.length == 0 || host.length > 253) {
             return Err(TlsSetupError.BadName);
+        }
+        // A host name's characters only: letters, digits, hyphens and dots.
+        for (b in host) {
+            let letter = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a);
+            if (!letter && !(b >= 0x30 && b <= 0x39) && b != 0x2d && b != 0x2e) {
+                return Err(TlsSetupError.BadName);
+            }
         }
         let certified = certifiedFromPem(chainPem, keyPem)?;
         let lowered = setupMemory(lowerName(host))?;
@@ -252,6 +262,7 @@ public struct ServerConfig {
             certificate: certificate,
             names: Vector<NamedKey>.create(),
             alpn: Vector<Vector<u8>>.create(),
+            alpnFallback: false,
             suites: suites,
             groups: preference,
             advertisedGroups: groups,
@@ -329,6 +340,7 @@ public struct ServerConfig {
             certificate: this.certificate.copy()?,
             names: names,
             alpn: copyAll(this.alpn.view())?,
+            alpnFallback: this.alpnFallback,
             suites: suites,
             groups: copyU16(this.groups.view())?,
             advertisedGroups: copyU16(this.advertisedGroups.view())?,
@@ -368,6 +380,13 @@ public struct ServerConfig {
             return this.clockMillis;
         }
         return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+
+    /// Whether a client that offers ALPN but none of the server's protocols is let in without one, as servers on
+    /// OpenSSL do (web_tls among them), rather than refused with no_application_protocol as RFC 7301 §3.2 says.
+    /// Off at first.
+    public fn setAlpnFallback(borrow mut this, on: bool) {
+        this.alpnFallback = on;
     }
 
     /// The application protocols the server speaks, its preference first ("h2", "http/1.1"): it chooses the first

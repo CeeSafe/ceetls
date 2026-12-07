@@ -235,3 +235,66 @@ fn clientRefusesWithoutRoots() -> Result<void, TestFailure> {
         _ => false,
     }, "no root");
 }
+
+@test
+fn readingGoesOnAfterClose() -> Result<void, TestFailure> {
+    // RFC 8446 §6.1: close_notify ends one direction. The client closes, and still reads what the server sends.
+    let client = Arc.create(webClientConfig()!)!;
+    var p = pairOf(client, "localhost", null, webServer(webServerPem(), webServerKey())!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    p.client.close();
+    Check.isTrue(p.client.write("x".bytes()).isErr(), "no writing after close")?;
+    let _ = pumped(mut p);
+    match (p.server.write("late".bytes())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the server writes after the client's close_notify"); }
+    }
+    let _ = pumped(mut p);
+    var got = [0u8; 16];
+    let n = p.client.read(mut got[..]);
+    return Check.equalBytes(got[..n], "late".bytes());
+}
+
+@test
+fn alpnWithNothingInCommon() -> Result<void, TestFailure> {
+    var server = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(s) => s,
+        Err(_) => { return Check.fail("the server"); }
+    };
+    server.clockMillis = 1800000000000;
+    let _ = server.setAlpn(["h2"][..])!;
+    var client = webClientConfig()!;
+    let _ = client.setAlpn(["http/1.1"][..])!;
+    let shared = Arc.create(client)!;
+    // RFC 7301 §3.2: refused, by default.
+    var strict = match (server.copy()) {
+        Ok(s) => s,
+        Err(_) => { return Check.fail("a copy"); }
+    };
+    var refused = pairOf(shared.clone(), "localhost", null, Arc.create(strict)!)!;
+    Check.isTrue(!pumped(mut refused), "no_application_protocol")?;
+    // With the fallback, as servers on OpenSSL do: no ALPN.
+    server.setAlpnFallback(true);
+    var lenient = pairOf(shared.clone(), "localhost", null, Arc.create(server)!)!;
+    Check.isTrue(pumped(mut lenient), "the handshake")?;
+    return Check.equalU64(lenient.client.alpn().length as u64, 0);
+}
+
+@test
+fn sniNamesAreHostNames() -> Result<void, TestFailure> {
+    var server = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(s) => s,
+        Err(_) => { return Check.fail("the server"); }
+    };
+    for (bad in ["bad name!", "a*b.test", "*.", "*.*.test", "a_b.test", ""]) {
+        let refused = match (server.addName(bad, webServerPem().bytes(), webServerKey().bytes())) {
+            Err(TlsSetupError.BadName) => true,
+            _ => false,
+        };
+        Check.isTrue(refused, bad)?;
+    }
+    for (good in ["api.test", "*.wild.test", "API-1.Example.COM"]) {
+        Check.isTrue(server.addName(good, webServerPem().bytes(), webServerKey().bytes()).isOk(), good)?;
+    }
+    return Ok();
+}

@@ -1,0 +1,585 @@
+// TlsTransport (web_tls's, ADR 0003 §2.1): TLS over a PlainStream. ceetls's connections do no I/O; this type moves
+// their bytes: what is read from the stream is fed to the connection, and what the connection has for the peer is
+// written. A failed write poisons the transport, as for every transport (Web ADR 0001 §3.4).
+import ceetls;
+import web_core;
+import web_transport;
+
+/// What reads take from the stream at once: one record's ciphertext, with its header.
+const READ_BYTES: usize = 16640 + 5;
+
+/// One connection of either side.
+enum Engine {
+    Server(ServerConnection),
+    Client(ClientConnection),
+}
+
+/// A TLS connection over a plain stream.
+public struct TlsTransport {
+    plain: PlainStream;
+    engine: Engine;
+    incoming: Vector<u8>;
+    outgoing: Vector<u8>;
+    negotiated: Alpn;
+    handshaken: bool;
+    peerClosed: bool;
+    poisoned: bool;
+    /// The latest session the server sent this client, to resume with.
+    ticket: ceetls.TlsSession?;
+    /// The failure the stream reported, when it was not the connection's: a handshake cut short.
+    cutShort: bool;
+    /// The connection reported its handshake done (it may have closed since, in the same read).
+    doneSeen: bool;
+
+    /// A server connection over `stream` with `config`, its handshake finished by `deadline`.
+    public async fn accept(
+        stream: PlainStream,
+        config: borrow TlsConfig,
+        deadline: Deadline,
+    ) -> Result<TlsTransport, NetError> {
+        let shared = config.serverSnapshot() ?? { return Err(NetError.Tls(TlsReason.Internal)); };
+        return await TlsTransport.acceptWith(stream, shared, deadline);
+    }
+
+    async fn acceptWith(
+        stream: PlainStream,
+        config: Arc<ServerConfig>,
+        deadline: Deadline,
+    ) -> Result<TlsTransport, NetError> {
+        var t = TlsTransport.wrap(stream, Engine.Server(ServerConnection.create(config)))?;
+        await t.handshake(deadline)?;
+        return Ok(t);
+    }
+
+    /// A client connection over `stream` to `host` (a DNS name or an IP address, verified against the server's
+    /// certificate), its handshake finished by `deadline`.
+    public async fn connect(
+        stream: PlainStream,
+        config: borrow TlsConfig,
+        host: StringView,
+        deadline: Deadline,
+    ) -> Result<TlsTransport, NetError> =>
+        await TlsTransport.connectWith(stream, config, host, null, deadline);
+
+    /// A client connection as `connect`, offering `session` for resumption; the server may decline it, and the
+    /// handshake is then a full one.
+    public async fn connectResuming(
+        stream: PlainStream,
+        config: borrow TlsConfig,
+        host: StringView,
+        session: borrow TlsSession,
+        deadline: Deadline,
+    ) -> Result<TlsTransport, NetError> {
+        let offered = match (session.inner.copy()) {
+            Ok(s) => s,
+            Err(_) => { return Err(NetError.OutOfMemory); }
+        };
+        return await TlsTransport.connectWith(stream, config, host, offered, deadline);
+    }
+
+    async fn connectWith(
+        stream: PlainStream,
+        config: borrow TlsConfig,
+        host: StringView,
+        session: ceetls.TlsSession?,
+        deadline: Deadline,
+    ) -> Result<TlsTransport, NetError> {
+        if (host.length == 0) {
+            return Err(NetError.Tls(TlsReason.Certificate)); // nothing to verify against
+        }
+        let shared = config.clientShared() ?? { return Err(NetError.Tls(TlsReason.Internal)); };
+        let conn = match (ClientConnection.create(shared, host, session)) {
+            Ok(c) => c,
+            Err(e) => { return Err(netError(e, false)); }
+        };
+        var t = TlsTransport.wrap(stream, Engine.Client(conn))?;
+        await t.handshake(deadline)?;
+        return Ok(t);
+    }
+
+    fn wrap(stream: PlainStream, engine: Engine) -> Result<TlsTransport, NetError> {
+        var incoming = Vector<u8>.create();
+        if (incoming.resize(READ_BYTES, 0).isErr()) {
+            return Err(NetError.OutOfMemory);
+        }
+        return Ok(TlsTransport {
+            plain: stream,
+            engine: engine,
+            incoming: incoming,
+            outgoing: Vector<u8>.create(),
+            negotiated: Alpn.None,
+            handshaken: false,
+            peerClosed: false,
+            poisoned: false,
+            ticket: null,
+            cutShort: false,
+            doneSeen: false,
+        });
+    }
+
+    /// Sends the client's first flight, if any, then reads until the handshake is done.
+    async fn handshake(borrow mut this, deadline: Deadline) -> Result<void, NetError> {
+        await this.sendOutput(deadline)?;
+        while (!this.doneSeen && !this.isHandshakeDone()) {
+            if (!await this.pull(deadline)?) {
+                this.cutShort = true;
+                return Err(NetError.Tls(TlsReason.Handshake)); // the stream ended mid-handshake
+            }
+        }
+        await this.sendOutput(deadline)?;
+        this.handshaken = true;
+        this.negotiated = alpnOf(this.agreedAlpn());
+        return Ok();
+    }
+
+    /// This client connection's session, to resume a later connection with; null if it cannot be resumed (TLS 1.3
+    /// sends its tickets after the handshake: read from the connection first).
+    public fn session(borrow this) -> TlsSession? {
+        let latest = match (borrow this.ticket) {
+            Some(s) => s,
+            null => { return null; },
+        };
+        let copy = latest.copy().ok() ?? { return null; };
+        return TlsSession { inner: copy };
+    }
+
+    /// Whether the handshake resumed a session.
+    public fn resumed(borrow this) -> bool => match (borrow this.engine) {
+        Engine.Server(s) => s.resumed(),
+        Engine.Client(c) => c.resumed(),
+    };
+
+    /// The TLS version agreed: 0x0304 (1.3), or 0 before the handshake.
+    public fn version(borrow this) -> u32 => if (this.handshaken) 0x0304 else 0;
+
+    /// The text of the last TLS failure in `out`; its length (0 when there was none).
+    public fn failure(borrow this, out: SliceMut<u8>) -> usize {
+        var text = Vector<u8>.create();
+        let e = match (borrow this.engine) {
+            Engine.Server(s) => s.error(),
+            Engine.Client(c) => c.error(),
+        };
+        let written = match (e) {
+            Some(err) => describe(mut text, err),
+            null => if (this.cutShort) text.extend("the stream ended during the handshake".bytes()) else Ok(),
+        };
+        if (written.isErr()) {
+            return 0;
+        }
+        let n = text.length.min(out.length);
+        out[..n].copyFrom(text.view()[..n]);
+        return n;
+    }
+
+    /// This connection as a reader and a writer that may run at once, in two tasks of one thread (Web ADR 0023). TCP
+    /// only; a mock, a poisoned transport, or a stream whose writing was shut is `Err(NetError.Closed)`.
+    public fn split(this) -> Result<TlsSplit, NetError> {
+        if (this.poisoned) {
+            return Err(NetError.Closed);
+        }
+        let tcp = this.plain.intoTcp() ?? { return Err(NetError.Closed); };
+        let stream = tcp.intoStream() ?? { return Err(NetError.Closed); };
+        return TlsSplit.over(stream, this.engine, this.peerClosed, this.negotiated);
+    }
+
+    fn isHandshakeDone(borrow this) -> bool => match (borrow this.engine) {
+        Engine.Server(s) => s.isHandshakeDone(),
+        Engine.Client(c) => c.isHandshakeDone(),
+    };
+
+    fn agreedAlpn(borrow this) -> Slice<u8> => match (borrow this.engine) {
+        Engine.Server(s) => s.alpn(),
+        Engine.Client(c) => c.alpn(),
+    };
+
+    /// One read from the stream by `deadline`, fed to the connection; what the connection then has for the peer
+    /// (its flight, an alert) is written. False at the end of the stream.
+    async fn pull(borrow mut this, deadline: Deadline) -> Result<bool, NetError> {
+        let n = await readPlain(mut this.plain, this.incoming.viewMut(), deadline)?;
+        if (n == 0) {
+            return Ok(false);
+        }
+        let fed = engineFeed(mut this.engine, this.incoming.view()[..n]);
+        // The alert for a failure is in the output: send it before reporting the failure.
+        let sent = await this.sendOutput(deadline);
+        match (fed) {
+            Ok(_) => {}
+            Err(e) => { return Err(netError(e, this.handshaken)); }
+        }
+        sent?;
+        let (done, closed) = engineEvents(mut this.engine);
+        this.doneSeen = done || this.doneSeen;
+        this.peerClosed = closed || this.peerClosed;
+        match (engineTakeSession(mut this.engine)) {
+            Some(s) => { this.ticket = Some(s); }
+            null => {}
+        }
+        return Ok(true);
+    }
+
+    /// Writes everything the connection has for the peer.
+    async fn sendOutput(borrow mut this, deadline: Deadline) -> Result<void, NetError> {
+        let pending = enginePending(this.engine);
+        if (pending == 0) {
+            return Ok();
+        }
+        if (this.poisoned) {
+            return Err(NetError.Closed);
+        }
+        this.outgoing.clear();
+        if (this.outgoing.resize(pending, 0).isErr()) {
+            this.poisoned = true;
+            return Err(NetError.OutOfMemory);
+        }
+        let n = engineTake(mut this.engine, this.outgoing.viewMut());
+        match (await writePlain(mut this.plain, this.outgoing.view()[..n], deadline)) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                this.poisoned = true;
+                return Err(e);
+            }
+        }
+    }
+
+    fn seal(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError> {
+        if (this.poisoned) {
+            return Err(NetError.Closed);
+        }
+        match (engineWrite(mut this.engine, bytes)) {
+            Ok(_) => { return Ok(); }
+            Err(e) => {
+                this.poisoned = true;
+                return Err(netError(e, true));
+            }
+        }
+    }
+}
+
+fn engineFeed(e: borrow mut Engine, bytes: Slice<u8>) -> Result<void, TlsError> => match (e) {
+    Engine.Server(s) => s.feed(bytes),
+    Engine.Client(c) => c.feed(bytes),
+};
+
+fn enginePending(e: borrow Engine) -> usize => match (e) {
+    Engine.Server(s) => s.pendingOutput(),
+    Engine.Client(c) => c.pendingOutput(),
+};
+
+fn engineTake(e: borrow mut Engine, into: SliceMut<u8>) -> usize => match (e) {
+    Engine.Server(s) => s.takeOutput(into),
+    Engine.Client(c) => c.takeOutput(into),
+};
+
+fn engineRead(e: borrow mut Engine, into: SliceMut<u8>) -> usize => match (e) {
+    Engine.Server(s) => s.read(into),
+    Engine.Client(c) => c.read(into),
+};
+
+fn engineWrite(e: borrow mut Engine, bytes: Slice<u8>) -> Result<void, TlsError> => match (e) {
+    Engine.Server(s) => s.write(bytes),
+    Engine.Client(c) => c.write(bytes),
+};
+
+fn engineClose(e: borrow mut Engine) {
+    match (e) {
+        Engine.Server(s) => { s.close(); }
+        Engine.Client(c) => { c.close(); }
+    }
+}
+
+/// Takes the connection's events: whether the handshake finished, and whether the peer closed.
+fn engineEvents(e: borrow mut Engine) -> (bool, bool) {
+    var done = false;
+    var closed = false;
+    while (true) {
+        let event = match (e) {
+            Engine.Server(s) => s.next(),
+            Engine.Client(c) => c.next(),
+        };
+        match (event) {
+            Some(TlsEvent.PeerClosed) => { closed = true; }
+            Some(TlsEvent.HandshakeDone) => { done = true; }
+            null => { break; }
+        }
+    }
+    return (done, closed);
+}
+
+fn engineTakeSession(e: borrow mut Engine) -> ceetls.TlsSession? => match (e) {
+    Engine.Server(_) => null,
+    Engine.Client(c) => c.takeSession(),
+};
+
+/// The peer's leaf certificate, verified: a client's under client authentication, a server's always.
+fn engineLeaf(e: borrow Engine) -> Slice<u8> {
+    let chain = match (e) {
+        Engine.Server(s) => s.peerCertificates(),
+        Engine.Client(c) => c.peerCertificates(),
+    };
+    if (chain.length == 0) {
+        return [];
+    }
+    return chain[0].view();
+}
+
+/// web_core's error for one of ceetls's, as web_tls classifies OpenSSL's: a certificate that did not verify, an alert
+/// from the peer, else a handshake failure before the handshake is done and a protocol error after it.
+fn netError(e: TlsError, handshaken: bool) -> NetError => match (e) {
+    TlsError.OutOfMemory => NetError.OutOfMemory,
+    TlsError.Closed => NetError.Closed,
+    TlsError.PeerAlert(_) => NetError.Tls(TlsReason.Alert),
+    TlsError.PeerCertificate(_) => if (handshaken) NetError.Tls(TlsReason.Protocol) else NetError.Tls(
+        TlsReason.Certificate,
+    ),
+    TlsError.Alert(AlertDescription.InternalError) => NetError.Tls(TlsReason.Internal),
+    TlsError.Alert(_) => if (handshaken) NetError.Tls(TlsReason.Protocol) else NetError.Tls(TlsReason.Handshake),
+};
+
+/// Appends a failure's text.
+fn describe(out: borrow mut Vector<u8>, e: TlsError) -> Result<void, AllocError> {
+    match (e) {
+        TlsError.OutOfMemory => { out.extend("out of memory".bytes())?; }
+        TlsError.Closed => { out.extend("the connection is closed".bytes())?; }
+        TlsError.PeerAlert(code) => {
+            out.extend("alert from the peer: ".bytes())?;
+            out.extend(alertText(code).bytes())?;
+        }
+        TlsError.PeerCertificate(c) => {
+            out.extend("certificate: ".bytes())?;
+            out.extend(chainText(c).bytes())?;
+        }
+        TlsError.Alert(a) => {
+            out.extend("alert sent: ".bytes())?;
+            out.extend(alertText(alertCode(a)).bytes())?;
+        }
+    }
+    return Ok();
+}
+
+fn chainText(e: ChainError) -> StringView => match (e) {
+    ChainError.NoCertificate => "no certificate",
+    ChainError.BadCertificate(_) => "a certificate that cannot be read",
+    ChainError.UnknownIssuer => "unable to get local issuer certificate",
+    ChainError.BadSignature => "certificate signature failure",
+    ChainError.Expired => "certificate has expired",
+    ChainError.NotYetValid => "certificate is not yet valid",
+    ChainError.NotCa => "invalid CA certificate",
+    ChainError.PathTooLong => "path length constraint exceeded",
+    ChainError.KeyUsage => "key usage does not include certificate signing",
+    ChainError.Purpose => "unsupported certificate purpose",
+    ChainError.NameMismatch => "hostname mismatch",
+    _ => "the chain was refused",
+};
+
+fn alertText(code: u8) -> StringView => match (code) {
+    0 => "close_notify",
+    10 => "unexpected_message",
+    20 => "bad_record_mac",
+    22 => "record_overflow",
+    40 => "handshake_failure",
+    42 => "bad_certificate",
+    43 => "unsupported_certificate",
+    44 => "certificate_revoked",
+    45 => "certificate_expired",
+    46 => "certificate_unknown",
+    47 => "illegal_parameter",
+    48 => "unknown_ca",
+    49 => "access_denied",
+    50 => "decode_error",
+    51 => "decrypt_error",
+    70 => "protocol_version",
+    71 => "insufficient_security",
+    80 => "internal_error",
+    86 => "inappropriate_fallback",
+    90 => "user_canceled",
+    109 => "missing_extension",
+    110 => "unsupported_extension",
+    112 => "unrecognized_name",
+    113 => "bad_certificate_status_response",
+    115 => "unknown_psk_identity",
+    116 => "certificate_required",
+    120 => "no_application_protocol",
+    _ => "an alert",
+};
+
+impl Transport for TlsTransport {
+    /// Decrypted bytes: at least one, or 0 at the end (the peer's close_notify, or the stream ending without one:
+    /// HTTP's own framing finds a body cut short).
+    async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, NetError> {
+        if (buffer.length == 0) {
+            return Err(NetError.LimitExceeded);
+        }
+        loop {
+            let n = engineRead(mut this.engine, buffer);
+            if (n > 0) {
+                return Ok(n);
+            }
+            if (this.peerClosed) {
+                return Ok(0);
+            }
+            if (!await this.pull(Deadline.never())?) {
+                return Ok(0);
+            }
+        }
+    }
+
+    async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError> {
+        this.seal(bytes)?;
+        return await this.sendOutput(Deadline.never());
+    }
+
+    /// Seals every part, then writes the records at once: all of `parts`, or an error.
+    async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError> {
+        var total: usize = 0;
+        for (i in 0..parts.count()) {
+            let p = parts.part(i);
+            this.seal(p)?;
+            total += p.length;
+        }
+        await this.sendOutput(Deadline.never())?;
+        return Ok(total);
+    }
+
+    /// The file through a buffer, sealed and written (`Transports.copyFile`): the kernel cannot encrypt.
+    async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError> {
+        if (this.poisoned) {
+            return Err(NetError.Closed);
+        }
+        match (await Transports.copyFile(this, file, offset, length)) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                this.poisoned = true; // some of the bytes may have gone, so no close_notify after them
+                return Err(e);
+            }
+        }
+    }
+
+    /// Sends close_notify, then ends the stream's writing.
+    async fn shutdownWrite(borrow mut this) -> Result<void, NetError> {
+        if (this.poisoned) {
+            return Err(NetError.Closed);
+        }
+        engineClose(mut this.engine);
+        await this.sendOutput(Deadline.never())?;
+        return await this.plain.shutdownWrite();
+    }
+
+    @effects()
+    fn alpn(borrow this) -> Alpn => this.negotiated;
+
+    @effects()
+    fn peerAddress(borrow this) -> SocketAddress? => this.plain.peerAddress();
+
+    @effects()
+    fn localAddress(borrow this) -> SocketAddress? => this.plain.localAddress();
+
+    /// The verified certificate the peer presented: a client's under client authentication, a server's always. Its
+    /// DER, and its subject and names as web_tls writes them (ADR 0003 §2.6).
+    @effects(alloc)
+    fn peerIdentity(borrow this, into: borrow mut PeerIdentity) -> bool => identityOf(engineLeaf(this.engine), into);
+}
+
+/// Fills `into` from the peer's leaf `der`; false when there is none or it cannot be stored.
+@effects(alloc)
+fn identityOf(der: Slice<u8>, into: borrow mut PeerIdentity) -> bool {
+    if (der.length == 0) {
+        return false;
+    }
+    let c = Certificate.parse(der).ok() ?? { return false; };
+    if (into.certificateBuffer().extend(der).isErr()) {
+        return false;
+    }
+    if (c.subjectText(into.subjectBuffer()).isErr()) {
+        return false;
+    }
+    return c.namesText(into.namesBuffer()).isOk();
+}
+
+/// Reads from the plain stream by `deadline`, calling `PlainStream` directly, as web_tls does (through `dyn` the
+/// frame could contain itself, N0343).
+async fn readPlain(plain: borrow mut PlainStream, into: SliceMut<u8>, deadline: Deadline) -> Result<usize, NetError> {
+    if (deadline.isNever()) {
+        return await plain.read(into);
+    }
+    if (deadline.isExpired()) {
+        return Err(NetError.TimedOut);
+    }
+    return await Async.deadline(deadline.instant(), NetError.TimedOut, async () => await plain.read(into));
+}
+
+/// Writes all of `bytes` to the plain stream by `deadline`, as `readPlain`.
+async fn writePlain(plain: borrow mut PlainStream, bytes: Slice<u8>, deadline: Deadline) -> Result<void, NetError> {
+    if (deadline.isNever()) {
+        return await plain.write(bytes);
+    }
+    if (deadline.isExpired()) {
+        return Err(NetError.TimedOut);
+    }
+    return await Async.deadline(deadline.instant(), NetError.TimedOut, async () => await plain.write(bytes));
+}
+
+/// The acceptor for TLS servers: a handshake with its configuration on every accepted stream.
+public struct TlsAcceptor {
+    config: TlsConfig;
+
+    /// Its configuration, for `reload`, `addName` and `rotateTicketKeys` while it serves.
+    public fn configuration(borrow this) -> borrow TlsConfig => borrow this.config;
+
+    /// An acceptor presenting `config` (a server configuration).
+    public fn create(config: TlsConfig) -> Result<TlsAcceptor, TlsSetupError> {
+        if (!config.isServer()) {
+            return Err(TlsSetupError.Internal);
+        }
+        return Ok(TlsAcceptor { config: config });
+    }
+}
+
+impl Acceptor for TlsAcceptor {
+    async fn accept(borrow this, stream: PlainStream, deadline: Deadline) -> Result<Box<dyn Transport>, NetError> {
+        let t = await TlsTransport.accept(stream, this.config, deadline)?;
+        match (Box.create(t)) {
+            Ok(b) => {
+                let d: Box<dyn Transport> = b;
+                return Ok(d);
+            }
+            Err(_) => { return Err(NetError.OutOfMemory); }
+        }
+    }
+}
+
+/// The connector for TLS clients: a handshake with its configuration, verifying the host.
+public struct TlsConnector {
+    config: TlsConfig;
+
+    /// A connector with `config` (a client configuration).
+    public fn create(config: TlsConfig) -> Result<TlsConnector, TlsSetupError> {
+        if (config.isServer()) {
+            return Err(TlsSetupError.Internal);
+        }
+        return Ok(TlsConnector { config: config });
+    }
+}
+
+impl Connector for TlsConnector {
+    async fn connect(
+        borrow this,
+        stream: PlainStream,
+        host: StringView,
+        deadline: Deadline,
+    ) -> Result<Box<dyn Transport + Send>, NetError> {
+        let t = await TlsTransport.connect(stream, this.config, host, deadline)?;
+        match (Box.create(t)) {
+            Ok(b) => {
+                let d: Box<dyn Transport + Send> = b;
+                return Ok(d);
+            }
+            Err(_) => { return Err(NetError.OutOfMemory); }
+        }
+    }
+}
+
+/// A client's TLS session, kept to resume a later connection to the same server (`TlsTransport.connectResuming`): a
+/// shorter handshake without the certificate exchange.
+public struct TlsSession {
+    inner: ceetls.TlsSession;
+}

@@ -1,0 +1,63 @@
+// A certificate's subject and names as text (ADR 0003 §2.6), against OpenSSL's: `openssl x509 -nameopt RFC2253`
+// for the subject, and GENERAL_NAME_print's forms for the names (its DirName in XN_FLAG_ONELINE's form).
+
+/// A certificate with a multi-valued RDN, RFC 2253's escapes, a non-ASCII character, and every common kind of
+/// subjectAltName (made with `openssl req -multivalue-rdn`).
+fn trickyPem() -> StringView => """
+-----BEGIN CERTIFICATE-----
+MIIDMDCCAtagAwIBAgIUDOip+cNekyKrd7kjXX29mtTPqlgwCgYIKoZIzj0EAwIw
+gbYxFzAVBgoJkiaJk/IsZAEZFgdleGFtcGxlMRMwEQYKCZImiZPyLGQBGRYDY29t
+MQswCQYDVQQGEwJVUzEeMBwGA1UEChQVRXgsICJhbXBsZSIgPENvPjsgYStiMRww
+GgYDVQQLFBMjaGFzaCBhbmQgdHJhaWxpbmcgMR0wCQYDVQQFEwI0MjAQBgNVBAMU
+CWNhZukgdGVzdDEcMBoGCSqGSIb3DQEJARYNYUBleGFtcGxlLmNvbTAeFw0yNjEy
+MDcwOTUwMjNaFw0yNzAxMDYwOTUwMjNaMIG2MRcwFQYKCZImiZPyLGQBGRYHZXhh
+bXBsZTETMBEGCgmSJomT8ixkARkWA2NvbTELMAkGA1UEBhMCVVMxHjAcBgNVBAoU
+FUV4LCAiYW1wbGUiIDxDbz47IGErYjEcMBoGA1UECxQTI2hhc2ggYW5kIHRyYWls
+aW5nIDEdMAkGA1UEBRMCNDIwEAYDVQQDFAljYWbpIHRlc3QxHDAaBgkqhkiG9w0B
+CQEWDWFAZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARqh0Br
+Hi8uMepS/6V5O8Wm/MIZ40bMcVCTADCht2UMefMsVtIphXf3Jad09tDrPloimQLW
+N5mc7b4cTCnfTbvso4G/MIG8MIGaBgNVHREEgZIwgY+CCWEuZXhhbXBsZYILKi5i
+LmV4YW1wbGWHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAGHECABDbgAAAAAAAD/AABC
+gymBDXhAZXhhbXBsZS5jb22GFWh0dHBzOi8vZXhhbXBsZS5jb20vcIgDKgMEpCAw
+HjEOMAwGA1UEAxMFaW5uZXIxDDAKBgNVBAoTA09yZzAdBgNVHQ4EFgQUT6GrVATE
+gRTYUtCP1tWSc9HPKD4wCgYIKoZIzj0EAwIDSAAwRQIhAJN2EaAcJTTl7dKDHbBt
+zHrsuVpSD/gYbRotCGwSilnRAiBcABokHi1pHEZAJ0kfIW4mZnP65M8v6a9tHxiZ
+J8my/Q==
+-----END CERTIFICATE-----
+""";
+
+/// `pem`'s certificate's subject and names, as text.
+fn textsOf(pem: StringView, subject: borrow mut Vector<u8>, names: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    let c = match (Certificate.parse(certificateDerOf(pem).view())) {
+        Ok(c) => c,
+        Err(CertificateError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the certificate"); }
+    };
+    c.subjectText(subject)?;
+    return c.namesText(names);
+}
+
+@test
+fn subjectAndNamesAsOpenSslWritesThem() -> Result<void, TestFailure> {
+    var subject = Vector<u8>.create();
+    var names = Vector<u8>.create();
+    textsOf(trickyPem(), mut subject, mut names)!;
+    Check.equalBytes(
+        subject.view(),
+        "emailAddress=a@example.com,CN=caf\\C3\\A9 test+serialNumber=42,OU=\\#hash and trailing\\ ,O=Ex\\, \\\"ample\\\" \\<Co\\>\\; a\\+b,C=US,DC=com,DC=example".bytes(),
+    )?;
+    Check.equalBytes(
+        names.view(),
+        "DNS:a.example, DNS:*.b.example, IP Address:127.0.0.1, IP Address:0:0:0:0:0:0:0:1, IP Address:2001:DB8:0:0:0:FF00:42:8329, email:x@example.com, URI:https://example.com/p, Registered ID:1.2.3.4, DirName:CN = inner, O = Org".bytes(),
+    )?;
+    var serverSubject = Vector<u8>.create();
+    var serverNames = Vector<u8>.create();
+    textsOf(webServerPem(), mut serverSubject, mut serverNames)!;
+    Check.equalBytes(serverSubject.view(), "CN=localhost".bytes())?;
+    Check.equalBytes(serverNames.view(), "DNS:localhost, IP Address:127.0.0.1, IP Address:0:0:0:0:0:0:0:1".bytes())?;
+    var clientSubject = Vector<u8>.create();
+    var clientNames = Vector<u8>.create();
+    textsOf(webClientPem(), mut clientSubject, mut clientNames)!;
+    Check.equalBytes(clientSubject.view(), "CN=test client".bytes())?;
+    return Check.equalU64(clientNames.length as u64, 0);
+}

@@ -12,7 +12,9 @@ CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
   resumption with stateless tickets, SNI, ALPN and certificates from PEM. Through `ceetls_web` (in `web/`) it serves
   HTTPS for httpserver, and curl, OpenSSL's s_client and h2load talk to it.
 - Stage 3 so far: SHA-512, P-384, RSA verification, an X.509 reader with path building (checked against
-  x509-limbo), and a TLS 1.3 client, which talks to OpenSSL's s_server.
+  x509-limbo), a TLS 1.3 client, which talks to OpenSSL's s_server, client certificates on both sides, and the
+  system's roots with Mozilla's list built in. `ceetls_web` has `web_tls`'s API (`TlsConfig`, `TlsAcceptor`,
+  `TlsConnector`, `TlsTransport`, `TlsSplit`, `TlsSession`), and `web_tls`'s 21 tests pass on it.
 
 The plans are in [docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md),
 [docs/decisions/0002-stage-2-tls13-server.md](docs/decisions/0002-stage-2-tls13-server.md) and
@@ -58,8 +60,10 @@ HTTPS with httpserver, without OpenSSL (`web/examples/https`; ADR 0002 §2.4):
 web/examples/https/out/https cert.pem key.pem 8443     # a P-256 key, PKCS#8 or SEC 1
 ```
 
-In a server of your own, pass `CeeTlsAcceptor.create(CeeTlsConfig.server(chainPem, keyPem)?)` to `app.run` in place
-of `PlainAcceptor {}`. The interop run of ADR 0002 §3 is `tools/interop.sh` (OpenSSL 3, curl and h2load).
+`ceetls_web` has `web_tls`'s API, so an application that uses `web_tls` switches by depending on `ceetls_web`
+instead and importing it in place of `web_tls`. `quicContext` and `opensslVersion`, OpenSSL's own, are left out
+(ADR 0003 §2.1). In a server of your own, pass `TlsAcceptor.create(TlsConfig.server(chainPem, keyPem)?)` to
+`app.run` in place of `PlainAcceptor {}`. The interop run of ADR 0002 §3 is `tools/interop.sh` (OpenSSL 3, curl and h2load).
 
 `ceesafec` 0.95.59 or later.
 

@@ -99,6 +99,7 @@ public struct ServerConnection {
     earlySkipped: usize;
     retryPrefix: Vector<u8>; // after a HelloRetryRequest: message_hash and the HelloRetryRequest, for binders
     peerClosed: bool;        // the peer sent close_notify: its later input is ignored (§6.1), the server may still write
+    sentClose: bool;         // this side sent close_notify: it writes nothing more, and may still read (§6.1)
     certificateRequested: bool;
     clientChain: Vector<Vector<u8>>; // the client's certificates (DER, the leaf first); its leaf after a resumption
     failure: TlsError?;
@@ -147,6 +148,7 @@ public struct ServerConnection {
             earlySkipped: 0,
             retryPrefix: Vector<u8>.create(),
             peerClosed: false,
+            sentClose: false,
             certificateRequested: false,
             clientChain: Vector<Vector<u8>>.create(),
             failure: null,
@@ -209,7 +211,7 @@ public struct ServerConnection {
     /// Seals application data for the peer, in records of at most the peer's limit. Only once the handshake is
     /// done.
     public fn write(borrow mut this, data: Slice<u8>) -> Result<void, TlsError> {
-        if (this.failure.isSome() || this.isClosed()) {
+        if (this.failure.isSome() || this.isClosed() || this.sentClose) {
             return Err(TlsError.Closed);
         }
         match (this.state) {
@@ -227,10 +229,16 @@ public struct ServerConnection {
 
     /// Sends close_notify; the connection takes no more data either way.
     public fn close(borrow mut this) {
-        if (!this.isClosed() && this.failure.isNull()) {
+        if (!this.isClosed() && this.failure.isNull() && !this.sentClose) {
             let _ = this.sendAlert(AlertDescription.CloseNotify);
         }
-        this.state = ServerState.Closed;
+        this.sentClose = true;
+        // Connected, only the writing ends: the peer's records still read, until its own close_notify (§6.1). During
+        // the handshake, the connection ends.
+        match (this.state) {
+            ServerState.Connected => {}
+            _ => { this.state = ServerState.Closed; }
+        }
     }
 
     public fn isHandshakeDone(borrow this) -> bool => match (this.state) {
@@ -705,7 +713,7 @@ public struct ServerConnection {
                     }
                 }
             }
-            if (this.chosenAlpn.length == 0) {
+            if (this.chosenAlpn.length == 0 && !c.alpnFallback) {
                 return Err(TlsError.Alert(AlertDescription.NoApplicationProtocol));
             }
         }
@@ -1081,7 +1089,7 @@ public struct ServerConnection {
         }
         this.clientTrafficSecret = nextTrafficSecret(this.sha384, this.clientTrafficSecret.view());
         this.reading = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
-        if (message[4] == 1) {
+        if (message[4] == 1 && !this.sentClose) {
             this.updateWriteKeys(false)?;
         }
         return Ok();

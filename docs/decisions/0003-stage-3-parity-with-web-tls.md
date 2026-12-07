@@ -399,3 +399,27 @@ signing carry the risk.
   - Reading a certificate now checks an RSA key's modulus and exponent without making the key (its Montgomery
     constants), which waits until a signature is verified. Loading the list interpreted went from minutes to 16
     seconds.
+- 2026-12-07: `web_tls`'s API in `ceetls_web`, and its 21 tests passing on it (§2.1, §2.9).
+  - `ceetls_web` now has `web_tls`'s types: `TlsConfig`, `TlsAcceptor`, `TlsConnector`, `TlsTransport`, `TlsSplit`,
+    `TlsSession` and `TlsSetupError`, with its functions and errors. `CeeTlsConfig` and `CeeTlsAcceptor` are gone;
+    the https example uses the new names.
+  - A server's configuration changes on a copy that replaces the whole, as in stage 2. The lock is held only to
+    take the configuration or swap in the next, with `tryLock`, since async code calls both; a version number makes
+    a change that raced another start again.
+  - `peerIdentity` gives the leaf's DER, its subject as OpenSSL's RFC 2253 form, and its names as
+    `GENERAL_NAME_print` writes them, checked against OpenSSL's output on a certificate made to be awkward
+    (`Certificate.subjectText`, `namesText`).
+  - Failures are classified as `web_tls` classifies OpenSSL's: a chain that did not verify is `Certificate`, an
+    alert from the peer `Alert`, our own refusal `Handshake` before the handshake ends and `Protocol` after it.
+  - `version()` is 0x0304, `failure(out)` gives the alert or the chain's reason as text, and `session()` gives the
+    latest ticket the server sent.
+  - Changes to ceetls that the tests found:
+    - `close()` on a connected connection now ends only the writing (RFC 8446 §6.1): the peer's records still
+      read. `web_tls`'s client reads the server's end after its own close_notify.
+    - `addName` takes host names only (letters, digits, hyphens and dots), as `web_tls` does.
+    - `ServerConfig.setAlpnFallback`: with no protocol in common, go on without ALPN, as servers on OpenSSL do,
+      instead of no_application_protocol. Off by default; `ceetls_web` turns it on, since `web_tls`'s test expects it.
+    - `TlsSession.copy`, and `alertCode` made public.
+  - The tests are `web_tls`'s files unchanged, except `bad_configurations`, which loses its three lines on
+    `opensslVersion`. They run in CI. `roots.cee` reads `web/c/roots_mozilla.pem`, a copy of `web_tls`'s.
+  - Left for the next step: `writeKeyLog`.

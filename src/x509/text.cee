@@ -1,0 +1,395 @@
+// A certificate's subject and names as text (ADR 0003 §2.6), in the forms web_tls's `peerIdentity` gives, so that
+// handlers see the same strings:
+//   - the subject as OpenSSL's `X509_NAME_print_ex` with XN_FLAG_RFC2253 writes it (RFC 2253): the RDNs last first,
+//     "," between them and "+" within one, short attribute names, and RFC 2253's escapes, with control characters
+//     and every byte of a non-ASCII character as \XX;
+//   - the subjectAltName as `GENERAL_NAME_print` writes each name, joined by ", ": "DNS:a.example",
+//     "IP Address:127.0.0.1", "email:x@example", "URI:https://example".
+// An attribute whose type OpenSSL names and this table does not is written with its OID in dotted form.
+
+/// The short name OpenSSL gives an attribute type, by its OID's content bytes; empty when unknown.
+fn attributeName(oid: Slice<u8>) -> StringView {
+    if (oid.length == 3 && oid[0] == 0x55 && oid[1] == 0x04) {
+        return match (oid[2]) {
+            3 => "CN",
+            4 => "SN",
+            5 => "serialNumber",
+            6 => "C",
+            7 => "L",
+            8 => "ST",
+            9 => "street",
+            10 => "O",
+            11 => "OU",
+            12 => "title",
+            13 => "description",
+            15 => "businessCategory",
+            17 => "postalCode",
+            41 => "name",
+            42 => "GN",
+            43 => "initials",
+            44 => "generationQualifier",
+            46 => "dnQualifier",
+            65 => "pseudonym",
+            97 => "organizationIdentifier",
+            _ => "",
+        };
+    }
+    let email: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01];
+    if (oid == email[..]) {
+        return "emailAddress";
+    }
+    let pilot: [u8; 9] = [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01];
+    if (oid.length == 10 && oid[..9] == pilot[..]) {
+        return match (oid[9]) {
+            1 => "UID",
+            25 => "DC",
+            _ => "",
+        };
+    }
+    let jurisdiction: [u8; 10] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x3c, 0x02, 0x01];
+    if (oid.length == 11 && oid[..10] == jurisdiction[..]) {
+        return match (oid[10]) {
+            1 => "jurisdictionL",
+            2 => "jurisdictionST",
+            3 => "jurisdictionC",
+            _ => "",
+        };
+    }
+    return "";
+}
+
+/// Appends `n` in decimal.
+fn appendDecimal(out: borrow mut Vector<u8>, n: u64) -> Result<void, AllocError> {
+    var digits = [0u8; 20];
+    var count: usize = 0;
+    var v = n;
+    while (true) {
+        digits[count] = 0x30 + truncate<u8>(v % 10);
+        count += 1;
+        v = v / 10;
+        if (v == 0) {
+            break;
+        }
+    }
+    while (count > 0) {
+        count -= 1;
+        out.push(digits[count])?;
+    }
+    return Ok();
+}
+
+/// Appends `n` in upper-case hexadecimal, without leading zeros.
+fn appendHex(out: borrow mut Vector<u8>, n: u64) -> Result<void, AllocError> {
+    let hex = "0123456789ABCDEF".bytes();
+    var shift: u64 = 60;
+    var started = false;
+    while (true) {
+        let d = truncate<usize>((n >> shift) & 0xf);
+        if (d != 0 || started || shift == 0) {
+            out.push(hex[d])?;
+            started = true;
+        }
+        if (shift == 0) {
+            break;
+        }
+        shift -= 4;
+    }
+    return Ok();
+}
+
+/// Appends `b` as two upper-case hexadecimal digits.
+fn appendByteHex(out: borrow mut Vector<u8>, b: u8) -> Result<void, AllocError> {
+    let hex = "0123456789ABCDEF".bytes();
+    out.push(hex[(b >> 4) as usize])?;
+    out.push(hex[(b & 0xf) as usize])?;
+    return Ok();
+}
+
+/// Appends an OID's content bytes in dotted form ("2.5.4.3"); false when they are not a well-formed OID.
+fn appendOid(out: borrow mut Vector<u8>, oid: Slice<u8>) -> Result<bool, AllocError> {
+    if (oid.length == 0 || (oid[oid.length - 1] & 0x80) != 0) {
+        return Ok(false);
+    }
+    var value: u64 = 0;
+    var first = true;
+    for (b in oid) {
+        if (value > 0x01ffffffffffffff) {
+            return Ok(false);
+        }
+        value = (value << 7) | (b & 0x7f) as u64;
+        if ((b & 0x80) != 0) {
+            continue;
+        }
+        if (first) {
+            let top: u64 = if (value < 40) 0 else if (value < 80) 1 else 2;
+            appendDecimal(out, top)?;
+            out.push(0x2e)?;
+            appendDecimal(out, value - 40 * top)?;
+            first = false;
+        } else {
+            out.push(0x2e)?;
+            appendDecimal(out, value)?;
+        }
+        value = 0;
+    }
+    return Ok(true);
+}
+
+/// Appends one byte of a value with RFC 2253's escapes: "\" before `,+"\<>;`, before "#" or " " first and " " last,
+/// and \XX for control characters and bytes of non-ASCII characters.
+fn appendEscaped(out: borrow mut Vector<u8>, b: u8, first: bool, last: bool) -> Result<void, AllocError> {
+    let special = b == 0x2c || b == 0x2b || b == 0x22 || b == 0x5c || b == 0x3c || b == 0x3e || b == 0x3b;
+    if (special || (first && (b == 0x23 || b == 0x20)) || (last && b == 0x20)) {
+        out.push(0x5c)?;
+        out.push(b)?;
+    } else if (b < 0x20 || b >= 0x7f) {
+        out.push(0x5c)?;
+        appendByteHex(out, b)?;
+    } else {
+        out.push(b)?;
+    }
+    return Ok();
+}
+
+/// Appends the code point `c` as UTF-8, each byte escaped as `appendEscaped` does.
+fn appendCodePoint(out: borrow mut Vector<u8>, c: u32, first: bool, last: bool) -> Result<void, AllocError> {
+    var bytes = [0u8; 4];
+    var n: usize = 0;
+    if (c < 0x80) {
+        bytes[0] = truncate<u8>(c);
+        n = 1;
+    } else if (c < 0x800) {
+        bytes[0] = 0xc0 | truncate<u8>(c >> 6);
+        bytes[1] = 0x80 | truncate<u8>(c & 0x3f);
+        n = 2;
+    } else if (c < 0x10000) {
+        bytes[0] = 0xe0 | truncate<u8>(c >> 12);
+        bytes[1] = 0x80 | truncate<u8>((c >> 6) & 0x3f);
+        bytes[2] = 0x80 | truncate<u8>(c & 0x3f);
+        n = 3;
+    } else {
+        bytes[0] = 0xf0 | truncate<u8>((c >> 18) & 0x07);
+        bytes[1] = 0x80 | truncate<u8>((c >> 12) & 0x3f);
+        bytes[2] = 0x80 | truncate<u8>((c >> 6) & 0x3f);
+        bytes[3] = 0x80 | truncate<u8>(c & 0x3f);
+        n = 4;
+    }
+    for (i in 0..n) {
+        appendEscaped(out, bytes[i], first, last)?;
+    }
+    return Ok();
+}
+
+/// Appends an attribute's value, `der[e.at..e.next]`: a string type's characters escaped, any other as "#" and its
+/// DER in hexadecimal.
+fn appendValue(out: borrow mut Vector<u8>, der: Slice<u8>, e: borrow DerElement) -> Result<void, AllocError> {
+    let width: usize = match (e.tag) {
+        // UTF8String's bytes are already UTF-8: one at a time, as OpenSSL does.
+        DER_UTF8_STRING => 1,
+        0x12 => 1, // NumericString
+        DER_PRINTABLE_STRING => 1,
+        DER_IA5_STRING => 1,
+        0x1a => 1, // VisibleString
+        DER_UTC_TIME => 1,
+        DER_GENERALIZED_TIME => 1,
+        DER_T61_STRING => 9, // one byte a character, Latin-1
+        DER_BMP_STRING => 2,
+        DER_UNIVERSAL_STRING => 4,
+        _ => 0,
+    };
+    let content = der[e.start..e.end];
+    if (width == 0 || (width == 2 && content.length % 2 != 0) || (width == 4 && content.length % 4 != 0)) {
+        out.push(0x23)?;
+        for (b in der[e.at..e.next]) {
+            appendByteHex(out, b)?;
+        }
+        return Ok();
+    }
+    let step: usize = if (width == 9) 1 else width;
+    var at: usize = 0;
+    while (at < content.length) {
+        let first = at == 0;
+        let last = at + step >= content.length;
+        if (width == 1) {
+            appendEscaped(out, content[at], first, last)?;
+        } else if (width == 9) {
+            appendCodePoint(out, content[at] as u32, first, last)?;
+        } else {
+            var c: u32 = 0;
+            for (k in 0..step) {
+                c = (c << 8) | content[at + k] as u32;
+            }
+            appendCodePoint(out, c, first, last)?;
+        }
+        at += step;
+    }
+    return Ok();
+}
+
+/// Appends a Name, `der[start..end]` (the SEQUENCE's content): in RFC 2253's form, the RDNs last first, or, when
+/// `oneline`, in OpenSSL's XN_FLAG_ONELINE form ("CN = inner, O = Org", first first, a value with a character to
+/// escape in quotes). False when it is not a well-formed Name.
+fn appendName(
+    out: borrow mut Vector<u8>,
+    der: Slice<u8>,
+    start: usize,
+    end: usize,
+    oneline: bool,
+) -> Result<bool, AllocError> {
+    // Where each RDN begins, to walk them backwards.
+    var rdns = Vector<usize>.create();
+    var at = start;
+    while (at < end) {
+        let set = derExpect(der, at, end, DER_SET) ?? { return Ok(false); };
+        rdns.push(at)?;
+        at = set.next;
+    }
+    for (r in 0..rdns.length) {
+        let i = if (oneline) r else rdns.length - 1 - r;
+        let set = derExpect(der, rdns[i], end, DER_SET) ?? { return Ok(false); };
+        if (r > 0) {
+            out.extend(if (oneline) ", ".bytes() else ",".bytes())?;
+        }
+        // The attributes of one RDN, also last first.
+        var attributes = Vector<usize>.create();
+        var a = set.start;
+        while (a < set.end) {
+            let attribute = derExpect(der, a, set.end, DER_SEQUENCE) ?? { return Ok(false); };
+            attributes.push(a)?;
+            a = attribute.next;
+        }
+        for (k in 0..attributes.length) {
+            let j = if (oneline) k else attributes.length - 1 - k;
+            let attribute = derExpect(der, attributes[j], set.end, DER_SEQUENCE) ?? { return Ok(false); };
+            let oid = derExpect(der, attribute.start, attribute.end, DER_OID) ?? { return Ok(false); };
+            let value = derRead(der, oid.next, attribute.end) ?? { return Ok(false); };
+            if (k > 0) {
+                out.extend(if (oneline) " + ".bytes() else "+".bytes())?;
+            }
+            let name = attributeName(der[oid.start..oid.end]);
+            if (name.length > 0) {
+                out.extend(name.bytes())?;
+            } else if (!appendOid(out, der[oid.start..oid.end])?) {
+                return Ok(false);
+            }
+            if (oneline) {
+                out.extend(" = ".bytes())?;
+                var text = Vector<u8>.create();
+                appendValue(mut text, der, value)?;
+                appendQuoted(out, text.view())?;
+            } else {
+                out.push(0x3d)?;
+                appendValue(out, der, value)?;
+            }
+        }
+    }
+    return Ok(true);
+}
+
+/// Appends an RFC 2253-escaped value as XN_FLAG_ONELINE writes it: in quotes, without the backslashes before
+/// `,+<>;#` and spaces, when it had any; else as it is.
+fn appendQuoted(out: borrow mut Vector<u8>, escaped: Slice<u8>) -> Result<void, AllocError> {
+    var quote = false;
+    var i: usize = 0;
+    while (i + 1 < escaped.length) {
+        if (escaped[i] == 0x5c) {
+            let c = escaped[i + 1];
+            if (c != 0x5c && c != 0x22 && !isHexDigit(c)) {
+                quote = true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if (!quote) {
+        return out.extend(escaped);
+    }
+    out.push(0x22)?;
+    i = 0;
+    while (i < escaped.length) {
+        if (escaped[i] == 0x5c && i + 1 < escaped.length && escaped[i + 1] != 0x5c && escaped[i + 1] != 0x22 &&
+            !isHexDigit(escaped[i + 1])) {
+            i += 1;
+        }
+        out.push(escaped[i])?;
+        i += 1;
+    }
+    return out.push(0x22);
+}
+
+fn isHexDigit(c: u8) -> bool => (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46);
+
+/// Appends an iPAddress's text: IPv4 dotted, IPv6 as eight upper-case hexadecimal groups, else "<invalid>".
+fn appendAddress(out: borrow mut Vector<u8>, address: Slice<u8>) -> Result<void, AllocError> {
+    if (address.length == 4) {
+        for (i in 0..4) {
+            if (i > 0) {
+                out.push(0x2e)?;
+            }
+            appendDecimal(out, address[i] as u64)?;
+        }
+    } else if (address.length == 16) {
+        for (i in 0..8) {
+            if (i > 0) {
+                out.push(0x3a)?;
+            }
+            appendHex(out, ((address[2 * i] as u64) << 8) | address[2 * i + 1] as u64)?;
+        }
+    } else {
+        out.extend("<invalid>".bytes())?;
+    }
+    return Ok();
+}
+
+/// Appends the subjectAltName's GeneralNames, `der[start..end]`, as `GENERAL_NAME_print` writes them, ", " between.
+fn appendGeneralNames(
+    out: borrow mut Vector<u8>,
+    der: Slice<u8>,
+    start: usize,
+    end: usize,
+) -> Result<void, AllocError> {
+    var at = start;
+    var count: usize = 0;
+    while (at < end) {
+        let name = derRead(der, at, end) ?? { return Ok(); };
+        if (count > 0) {
+            out.extend(", ".bytes())?;
+        }
+        count += 1;
+        let content = der[name.start..name.end];
+        match (name.tag) {
+            0xa0 => { out.extend("othername:<unsupported>".bytes())?; }
+            NAME_EMAIL => {
+                out.extend("email:".bytes())?;
+                out.extend(content)?;
+            }
+            NAME_DNS => {
+                out.extend("DNS:".bytes())?;
+                out.extend(content)?;
+            }
+            0xa3 => { out.extend("X400Name:<unsupported>".bytes())?; }
+            0xa4 => {
+                out.extend("DirName:".bytes())?;
+                let inner = derExpect(der, name.start, name.end, DER_SEQUENCE) ?? { return Ok(); };
+                let _ = appendName(out, der, inner.start, inner.end, true)?;
+            }
+            0xa5 => { out.extend("EdiPartyName:<unsupported>".bytes())?; }
+            NAME_URI => {
+                out.extend("URI:".bytes())?;
+                out.extend(content)?;
+            }
+            NAME_IP => {
+                out.extend("IP Address:".bytes())?;
+                appendAddress(out, content)?;
+            }
+            0x88 => {
+                out.extend("Registered ID:".bytes())?;
+                let _ = appendOid(out, content)?;
+            }
+            _ => {}
+        }
+        at = name.next;
+    }
+    return Ok();
+}
