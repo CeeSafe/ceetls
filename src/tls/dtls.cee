@@ -1,0 +1,1260 @@
+// DTLS 1.2 (RFC 6347) as WebRTC uses it (RFC 8827, ADR 0004 §2.6), without I/O: datagrams in (`feed`), datagrams
+// out (`takeDatagram`), and the time given by the caller (`tick`). One suite, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+// on P-256; both sides present a certificate, and the server asks for the client's; the extended master secret is
+// required (RFC 7627); the server sends a cookie first (HelloVerifyRequest, §4.2.1); use_srtp with
+// SRTP_AES128_CM_HMAC_SHA1_80 (RFC 5764); no renegotiation and no resumption. A peer's certificate is not checked
+// against any root: WebRTC's application compares its fingerprint with the one the signalling gave.
+//
+// Records carry an epoch and a 48-bit sequence number; those that do not open, or that repeat, are dropped without
+// an alert (§4.1.2.7). Handshake messages are fragmented to fit `DTLS_MTU`, reassembled in any order, and each
+// flight is sent again when its answer is late, from 1 s doubling to 60 s (§4.2.4), or when the peer sends its own
+// last flight again.
+
+/// DTLS 1.2's version on the wire.
+const DTLS12: u16 = 0xfefd;
+/// DTLS 1.0's, which a first ClientHello's record may carry.
+const DTLS10: u16 = 0xfeff;
+/// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.
+const DTLS_SUITE: u16 = 0xc02b;
+/// ecdsa_secp256r1_sha256.
+const DTLS_SCHEME: u16 = 0x0403;
+const DTLS_RECORD_HEADER: usize = 13;
+const DTLS_HANDSHAKE_HEADER: usize = 12;
+/// What AES-GCM adds to a record: the explicit nonce and the tag.
+const DTLS_SEAL_OVERHEAD: usize = 24;
+/// The largest datagram an endpoint sends: under IPv6's minimum MTU with room for TURN's framing.
+public const DTLS_MTU: usize = 1200;
+const HANDSHAKE_HELLO_VERIFY_REQUEST: u8 = 3;
+const EXT_USE_SRTP: u16 = 14;
+const SRTP_AES128_CM_HMAC_SHA1_80: u16 = 0x0001;
+/// The largest handshake message taken: a certificate chain far larger than WebRTC's one certificate.
+const DTLS_MESSAGE_MAX: usize = 16384;
+/// How far past the next expected message a fragment may be and still be kept.
+const DTLS_MESSAGES_AHEAD: u16 = 8;
+const DTLS_TIMEOUT_FIRST: u64 = 1000;
+const DTLS_TIMEOUT_MAX: u64 = 60000;
+/// HelloVerifyRequests a client follows before it gives up.
+const DTLS_COOKIES_MAX: u8 = 8;
+/// The last sequence number of an epoch (2^48 - 1).
+const DTLS_SEQUENCE_MAX: u64 = 0xFFFFFFFFFFFF;
+
+/// Why a DTLS session stopped.
+public enum DtlsFailure {
+    OutOfMemory,
+    /// This side refused the handshake, and sent this alert.
+    Alert(AlertDescription),
+    /// The peer sent this fatal alert.
+    PeerAlert(u8),
+    /// The session is closed.
+    Closed,
+}
+
+enum DtlsState {
+    ClientStart,
+    ClientExpectServerHello,
+    ClientExpectCertificate,
+    ClientExpectKeyExchange,
+    ClientExpectHelloDone,
+    ExpectChangeCipherSpec,
+    ExpectFinished,
+    ServerExpectHello,
+    ServerExpectCertificate,
+    ServerExpectKeyExchange,
+    ServerExpectVerify,
+    Connected,
+}
+
+/// One part of a flight as sent: a handshake message whole, with its 12-byte header, or a ChangeCipherSpec.
+struct DtlsFlightPart {
+    contentType: u8;
+    epoch: u16;
+    data: Vector<u8>;
+}
+
+/// A handshake message coming in fragments: its bytes, and which of them have come.
+struct DtlsIncoming {
+    sequence: u16;
+    kind: u8;
+    body: Vector<u8>;
+    have: Vector<u8>;
+    missing: usize;
+}
+
+fn dtlsMemory<T>(r: Result<T, AllocError>) -> Result<T, DtlsFailure> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(DtlsFailure.OutOfMemory),
+};
+
+/// One side of a DTLS 1.2 session.
+@noncopy
+public struct DtlsConnection {
+    public client: bool;
+    public connected: bool;
+    public closed: bool;
+    state: DtlsState;
+    key: P256PrivateKey;
+    certificate: Vector<u8>;
+    entropy: Entropy;
+    cookieSecret: [u8; 32];
+    cookie: Vector<u8>;
+    cookies: u8;
+    clientRandom: [u8; 32];
+    serverRandom: [u8; 32];
+    ephemeral: [u8; 32];
+    peerShare: Vector<u8>;
+    peerDer: Vector<u8>;
+    certificateRequested: bool;
+    canSign: bool;
+    cookieReady: bool;
+    srtp: bool;
+    transcript: Vector<u8>;
+    master: [u8; 48];
+    // Records: epoch 0 is plaintext, epoch 1 under the keys of this handshake.
+    writeEpoch: u16;
+    writeSequences: [u64; 2];
+    writing: RecordProtection?;
+    readEpoch: u16;
+    reading: RecordProtection?;
+    pendingRead: RecordProtection?;
+    readHighest: u64;
+    readMask: u64;
+    readAny: bool;
+    // Handshake messages.
+    sendSequence: u16;
+    receiveSequence: u16;
+    incoming: Vector<DtlsIncoming>;
+    flight: Vector<DtlsFlightPart>;
+    awaiting: bool;
+    timeout: u64;
+    deadline: u64;
+    now: u64;
+    outgoing: Vector<Vector<u8>>;
+
+    /// A session presenting `certificate` (DER) with `key`, its P-256 key: the DTLS client or the server.
+    public fn create(
+        key: borrow P256PrivateKey,
+        certificate: Slice<u8>,
+        client: bool,
+    ) -> Result<DtlsConnection, AllocError> {
+        var c = DtlsConnection {
+            client: client,
+            connected: false,
+            closed: false,
+            state: if (client) DtlsState.ClientStart else DtlsState.ServerExpectHello,
+            key: key.duplicate(),
+            certificate: Vector<u8>.create(),
+            entropy: Entropy.system(),
+            cookieSecret: [0u8; 32],
+            cookie: Vector<u8>.create(),
+            cookies: 0,
+            clientRandom: [0u8; 32],
+            serverRandom: [0u8; 32],
+            ephemeral: [0u8; 32],
+            peerShare: Vector<u8>.create(),
+            peerDer: Vector<u8>.create(),
+            certificateRequested: false,
+            canSign: false,
+            cookieReady: false,
+            srtp: false,
+            transcript: Vector<u8>.create(),
+            master: [0u8; 48],
+            writeEpoch: 0,
+            writeSequences: [0u64; 2],
+            writing: null,
+            readEpoch: 0,
+            reading: null,
+            pendingRead: null,
+            readHighest: 0,
+            readMask: 0,
+            readAny: false,
+            sendSequence: 0,
+            receiveSequence: 0,
+            incoming: Vector<DtlsIncoming>.create(),
+            flight: Vector<DtlsFlightPart>.create(),
+            awaiting: false,
+            timeout: DTLS_TIMEOUT_FIRST,
+            deadline: 0,
+            now: 0,
+            outgoing: Vector<Vector<u8>>.create(),
+        };
+        c.certificate.extend(certificate)?;
+        return Ok(c);
+    }
+
+    /// Gives the session recorded randomness (the fuzzers' and tests' replays) instead of the system's.
+    fn replayEntropy(borrow mut this, bytes: Slice<u8>) -> Result<void, AllocError> {
+        this.entropy.replay.extend(bytes)?;
+        this.entropy.replaying = true;
+        return Ok();
+    }
+
+    /// Starts the handshake at `now` (milliseconds, any origin): a client's ClientHello; nothing for a server.
+    public fn start(borrow mut this, now: u64) -> Result<void, DtlsFailure> {
+        this.now = now;
+        if (this.closed) {
+            return Err(DtlsFailure.Closed);
+        }
+        if (this.state != DtlsState.ClientStart) {
+            return Ok();
+        }
+        if (!this.entropy.fill(mut this.clientRandom[..])) {
+            return Err(this.refuse(AlertDescription.InternalError));
+        }
+        this.state = DtlsState.ClientExpectServerHello;
+        return this.sendClientHello();
+    }
+
+    /// A datagram from the peer at `now`: Ok(true) once the handshake is done. After it, what the peer sends is
+    /// read and dropped (WebRTC's media is SRTP, beside DTLS), but for a close.
+    public fn feed(borrow mut this, datagram: Slice<u8>, now: u64) -> Result<bool, DtlsFailure> {
+        this.now = now;
+        if (this.closed) {
+            return Err(DtlsFailure.Closed);
+        }
+        if (this.state == DtlsState.ClientStart) {
+            return Ok(false); // a client that has not started reads nothing
+        }
+        var resend = false;
+        var at: usize = 0;
+        while (at + DTLS_RECORD_HEADER <= datagram.length) {
+            let length = datagram.readBE<u16>(at + 11) as usize;
+            if (at + DTLS_RECORD_HEADER + length > datagram.length) {
+                break; // a record cut short: the rest of the datagram is dropped
+            }
+            let header = datagram[at..at + DTLS_RECORD_HEADER];
+            let body = datagram[at + DTLS_RECORD_HEADER..at + DTLS_RECORD_HEADER + length];
+            at += DTLS_RECORD_HEADER + length;
+            if (this.record(header, body, mut resend)?) {
+                break; // closed by the peer
+            }
+        }
+        if (resend && !this.closed && this.flight.length > 0) {
+            dtlsMemory(this.sendFlight())?;
+        }
+        return Ok(this.connected);
+    }
+
+    /// Sends the last flight again if its answer is late (§4.2.4); call it every 50 ms or so with the time.
+    public fn tick(borrow mut this, now: u64) -> Result<void, DtlsFailure> {
+        this.now = now;
+        if (this.closed || !this.awaiting || now < this.deadline) {
+            return Ok();
+        }
+        this.timeout = if (this.timeout >= DTLS_TIMEOUT_MAX / 2) DTLS_TIMEOUT_MAX else this.timeout * 2;
+        return dtlsMemory(this.sendFlight());
+    }
+
+    /// Sends close_notify, once connected, and closes.
+    public fn close(borrow mut this) {
+        if (this.connected && !this.closed) {
+            let _ = this.sendAlert(1, 0);
+        }
+        this.closed = true;
+        this.awaiting = false;
+    }
+
+    /// The next datagram to send: whole records, at most `DTLS_MTU` bytes.
+    public fn takeDatagram(borrow mut this) -> Vector<u8>? {
+        if (this.outgoing.length == 0) {
+            return null;
+        }
+        return this.outgoing.remove(0);
+    }
+
+    /// The peer's certificate (DER), once it came.
+    public fn peerCertificate(borrow this) -> Slice<u8>? {
+        if (this.peerDer.length == 0) {
+            return null;
+        }
+        return this.peerDer.view();
+    }
+
+    /// Whether use_srtp was agreed.
+    public fn srtpAgreed(borrow this) -> bool => this.connected && this.srtp;
+
+    /// Keying material from the master secret (RFC 5705, with no context), once connected: for SRTP's keys,
+    /// `"EXTRACTOR-dtls_srtp"` and 60 bytes (RFC 5764 §4.2). False before then.
+    public fn exportKeyingMaterial(borrow this, label: StringView, out: SliceMut<u8>) -> bool {
+        if (!this.connected) {
+            return false;
+        }
+        prf12(false, this.master[..], label, this.clientRandom[..], this.serverRandom[..], mut out);
+        return true;
+    }
+
+    // ---- Records ----
+
+    /// One record of a datagram. True when the session closed on it.
+    fn record(
+        borrow mut this,
+        header: Slice<u8>,
+        body: Slice<u8>,
+        resend: borrow mut bool,
+    ) -> Result<bool, DtlsFailure> {
+        let version = header.readBE<u16>(1);
+        if (version != DTLS12 && version != DTLS10) {
+            return Ok(false);
+        }
+        let epoch = header.readBE<u16>(3);
+        let sequence = header.readBE<u64>(3) & DTLS_SEQUENCE_MAX;
+        if (epoch != this.readEpoch || !this.fresh(sequence)) {
+            return Ok(false); // another epoch's, or seen before (§4.1.2.6)
+        }
+        var plain = dtlsMemory(Vector<u8>.withCapacity(body.length))?;
+        dtlsMemory(plain.extend(body))?;
+        var from: usize = 0;
+        var length = body.length;
+        if (epoch > 0) {
+            let opened = match (this.reading.asBorrow()) {
+                Some(reading) => reading.openDtls(header, plain.viewMut()),
+                null => null,
+            };
+            let (f, l) = opened ?? { return Ok(false); };
+            from = f;
+            length = l;
+        }
+        this.saw(sequence);
+        let content = plain.view()[from..from + length];
+        let contentType = header[0];
+        if (contentType == CONTENT_HANDSHAKE) {
+            this.handshakeRecord(content, mut resend)?;
+            return Ok(false);
+        }
+        if (contentType == CONTENT_CHANGE_CIPHER_SPEC) {
+            if (content.length == 1 && content[0] == 1 && this.state == DtlsState.ExpectChangeCipherSpec &&
+                this.incoming.length == 0) {
+                this.reading = replace(mut this.pendingRead, null);
+                this.readEpoch = 1;
+                this.readAny = false;
+                this.readHighest = 0;
+                this.readMask = 0;
+                this.state = DtlsState.ExpectFinished;
+            }
+            return Ok(false);
+        }
+        if (contentType == CONTENT_ALERT) {
+            if (content.length != 2) {
+                return Ok(false);
+            }
+            if (content[1] == 0) {
+                this.closed = true; // close_notify
+                this.awaiting = false;
+                return Ok(true);
+            }
+            if (content[0] == 2) {
+                this.closed = true;
+                this.awaiting = false;
+                return Err(DtlsFailure.PeerAlert(content[1]));
+            }
+            return Ok(false); // a warning
+        }
+        return Ok(false); // application data, which WebRTC does not use, and anything else
+    }
+
+    /// Whether `sequence` is new in this epoch's window of 64 (§4.1.2.6).
+    fn fresh(borrow this, sequence: u64) -> bool {
+        if (!this.readAny || sequence > this.readHighest) {
+            return true;
+        }
+        let behind = this.readHighest - sequence;
+        return behind < 64 && (this.readMask & (1u64 << truncate<u64>(behind))) == 0;
+    }
+
+    /// Marks `sequence` seen.
+    fn saw(borrow mut this, sequence: u64) {
+        if (!this.readAny) {
+            this.readAny = true;
+            this.readHighest = sequence;
+            this.readMask = 1;
+            return;
+        }
+        if (sequence > this.readHighest) {
+            let ahead = sequence - this.readHighest;
+            this.readMask = if (ahead >= 64) 0 else this.readMask << truncate<u64>(ahead);
+            this.readMask = this.readMask | 1;
+            this.readHighest = sequence;
+            return;
+        }
+        this.readMask = this.readMask | (1u64 << truncate<u64>(this.readHighest - sequence));
+    }
+
+    /// Appends one record to `datagram`: plaintext in epoch 0, sealed in epoch 1.
+    fn writeRecord(
+        borrow mut this,
+        contentType: u8,
+        epoch: u16,
+        data: Slice<u8>,
+        datagram: borrow mut Vector<u8>,
+    ) -> Result<void, AllocError> {
+        let index: usize = if (epoch == 0) 0 else 1;
+        let sequence = this.writeSequences[index];
+        if (sequence >= DTLS_SEQUENCE_MAX) {
+            return Ok(); // an epoch's numbers are spent: nothing more is sent in it
+        }
+        this.writeSequences[index] = sequence + 1;
+        let epochSequence = ((epoch as u64) << 48) | sequence;
+        if (epoch == 0) {
+            datagram.push(contentType)?;
+            datagram.push(0xfe)?;
+            datagram.push(0xfd)?;
+            var es = [0u8; 8];
+            es[..].writeBE(0, epochSequence);
+            datagram.extend(es[..])?;
+            datagram.push(truncate<u8>(data.length >> 8))?;
+            datagram.push(truncate<u8>(data.length))?;
+            datagram.extend(data)?;
+            return Ok();
+        }
+        return match (this.writing.asBorrowMut()) {
+            Some(writing) => writing.sealDtls(contentType, epochSequence, data, mut datagram),
+            null => Ok(),
+        };
+    }
+
+    /// Sends a lone alert at the current write epoch.
+    fn sendAlert(borrow mut this, level: u8, code: u8) -> Result<void, AllocError> {
+        var datagram = Vector<u8>.create();
+        let alert = [level, code];
+        this.writeRecord(CONTENT_ALERT, this.writeEpoch, alert[..], mut datagram)?;
+        this.outgoing.push(datagram)?;
+        return Ok();
+    }
+
+    /// Refuses the handshake with a fatal alert, and closes: the failure to return.
+    fn refuse(borrow mut this, a: AlertDescription) -> DtlsFailure {
+        let sent = this.closed || this.sendAlert(2, alertCode(a)).isOk();
+        this.closed = true;
+        this.awaiting = false;
+        return if (sent) DtlsFailure.Alert(a) else DtlsFailure.OutOfMemory;
+    }
+
+    // ---- Flights ----
+
+    /// Starts a new flight.
+    fn newFlight(borrow mut this) {
+        this.flight.clear();
+        this.timeout = DTLS_TIMEOUT_FIRST;
+    }
+
+    /// Adds a handshake message to the flight and to the transcript: its 12-byte header, message_seq the next.
+    fn addMessage(borrow mut this, kind: u8, body: Slice<u8>, epoch: u16) -> Result<void, AllocError> {
+        var data = Vector<u8>.withCapacity(DTLS_HANDSHAKE_HEADER + body.length)?;
+        data.push(kind)?;
+        dtlsU24(mut data, body.length)?;
+        data.push(truncate<u8>(this.sendSequence >> 8))?;
+        data.push(truncate<u8>(this.sendSequence))?;
+        dtlsU24(mut data, 0)?;
+        dtlsU24(mut data, body.length)?;
+        data.extend(body)?;
+        this.sendSequence += 1;
+        this.transcript.extend(data.view())?;
+        this.flight.push(DtlsFlightPart { contentType: CONTENT_HANDSHAKE, epoch: epoch, data: data })?;
+        return Ok();
+    }
+
+    /// Adds a ChangeCipherSpec to the flight.
+    fn addChangeCipherSpec(borrow mut this) -> Result<void, AllocError> {
+        var data = Vector<u8>.withCapacity(1)?;
+        data.push(1)?;
+        this.flight.push(DtlsFlightPart { contentType: CONTENT_CHANGE_CIPHER_SPEC, epoch: 0, data: data })?;
+        return Ok();
+    }
+
+    /// Sends the flight, in as few datagrams as fit `DTLS_MTU`, fragmenting what must be; then waits for its answer
+    /// if one is due.
+    fn sendFlight(borrow mut this) -> Result<void, AllocError> {
+        var datagram = Vector<u8>.create();
+        for (p in 0..this.flight.length) {
+            let contentType = this.flight[p].contentType;
+            let epoch = this.flight[p].epoch;
+            let overhead = DTLS_RECORD_HEADER + (if (epoch > 0) DTLS_SEAL_OVERHEAD else 0);
+            var data = Vector<u8>.create();
+            data.extend(this.flight[p].data.view())?;
+            if (contentType != CONTENT_HANDSHAKE) {
+                if (datagram.length + overhead + data.length > DTLS_MTU) {
+                    this.outgoing.push(datagram)?;
+                    datagram = Vector<u8>.create();
+                }
+                this.writeRecord(contentType, epoch, data.view(), mut datagram)?;
+                continue;
+            }
+            let total = data.length - DTLS_HANDSHAKE_HEADER;
+            var offset: usize = 0;
+            let need = overhead + DTLS_HANDSHAKE_HEADER;
+            loop {
+                // A fragment of fewer than 64 bytes starts a new datagram instead, unless it is the message's end.
+                let left = total - offset;
+                let least = if (left < 64) left else 64;
+                if (datagram.length > 0 && DTLS_MTU - datagram.length < need + least) {
+                    this.outgoing.push(datagram)?;
+                    datagram = Vector<u8>.create();
+                }
+                let room = DTLS_MTU - datagram.length - need;
+                let take = if (total - offset < room) total - offset else room;
+                var fragment = Vector<u8>.withCapacity(DTLS_HANDSHAKE_HEADER + take)?;
+                fragment.extend(data.view()[..6])?; // type, length, message_seq
+                dtlsU24(mut fragment, offset)?;
+                dtlsU24(mut fragment, take)?;
+                fragment.extend(data.view()[DTLS_HANDSHAKE_HEADER + offset..DTLS_HANDSHAKE_HEADER + offset + take])?;
+                this.writeRecord(CONTENT_HANDSHAKE, epoch, fragment.view(), mut datagram)?;
+                offset += take;
+                if (offset >= total) {
+                    break;
+                }
+            }
+        }
+        if (datagram.length > 0) {
+            this.outgoing.push(datagram)?;
+        }
+        this.deadline = this.now + this.timeout;
+        return Ok();
+    }
+
+    // ---- Handshake messages ----
+
+    /// The fragments of one handshake record, kept until their messages are whole, and those messages handled in
+    /// order.
+    fn handshakeRecord(borrow mut this, content: Slice<u8>, resend: borrow mut bool) -> Result<void, DtlsFailure> {
+        var at: usize = 0;
+        while (at + DTLS_HANDSHAKE_HEADER <= content.length) {
+            let kind = content[at];
+            let length = dtlsReadU24(content, at + 1);
+            let sequence = content.readBE<u16>(at + 4);
+            let offset = dtlsReadU24(content, at + 6);
+            let fragmentLength = dtlsReadU24(content, at + 9);
+            let from = at + DTLS_HANDSHAKE_HEADER;
+            if (from + fragmentLength > content.length || length > DTLS_MESSAGE_MAX ||
+                offset + fragmentLength > length) {
+                return Ok(); // malformed: the rest of the record is dropped (§4.1.2.7)
+            }
+            at = from + fragmentLength;
+            let fragment = content[from..from + fragmentLength];
+            // A new handshake's first message takes whatever message_seq the peer gives it: a server's first
+            // ClientHello, and a client's HelloVerifyRequest or ServerHello (§4.2.2).
+            let opening = (this.state == DtlsState.ServerExpectHello && kind == HANDSHAKE_CLIENT_HELLO) ||
+                (this.state == DtlsState.ClientExpectServerHello &&
+                    (kind == HANDSHAKE_HELLO_VERIFY_REQUEST || kind == HANDSHAKE_SERVER_HELLO));
+            if (opening && sequence != this.receiveSequence) {
+                this.incoming.clear();
+                this.receiveSequence = sequence;
+            }
+            if (sequence < this.receiveSequence) {
+                resend = true; // the peer sent its last flight again: ours did not reach it
+                continue;
+            }
+            if (sequence >= this.receiveSequence + DTLS_MESSAGES_AHEAD) {
+                continue;
+            }
+            dtlsMemory(this.keepFragment(kind, length, sequence, offset, fragment))?;
+        }
+        return this.handleReady();
+    }
+
+    /// Keeps a fragment of message `sequence`; a fragment that disagrees with the message's kind or length is
+    /// dropped.
+    fn keepFragment(
+        borrow mut this,
+        kind: u8,
+        length: usize,
+        sequence: u16,
+        offset: usize,
+        fragment: Slice<u8>,
+    ) -> Result<void, AllocError> {
+        var index = this.incoming.length;
+        for (i in 0..this.incoming.length) {
+            if (this.incoming[i].sequence == sequence) {
+                index = i;
+            }
+        }
+        if (index == this.incoming.length) {
+            var body = Vector<u8>.withCapacity(length)?;
+            body.resize(length, 0)?;
+            var have = Vector<u8>.withCapacity(length)?;
+            have.resize(length, 0)?;
+            this.incoming.push(DtlsIncoming {
+                sequence: sequence,
+                kind: kind,
+                body: body,
+                have: have,
+                missing: length,
+            })?;
+        }
+        if (this.incoming[index].kind != kind || this.incoming[index].body.length != length) {
+            return Ok();
+        }
+        for (i in 0..fragment.length) {
+            if (this.incoming[index].have[offset + i] == 0) {
+                this.incoming[index].have[offset + i] = 1;
+                this.incoming[index].body[offset + i] = fragment[i];
+                this.incoming[index].missing -= 1;
+            }
+        }
+        return Ok();
+    }
+
+    /// Handles each whole message that is next in order.
+    fn handleReady(borrow mut this) -> Result<void, DtlsFailure> {
+        loop {
+            var index = this.incoming.length;
+            for (i in 0..this.incoming.length) {
+                if (this.incoming[i].sequence == this.receiveSequence && this.incoming[i].missing == 0) {
+                    index = i;
+                }
+            }
+            if (index == this.incoming.length || this.closed) {
+                return Ok();
+            }
+            let m = this.incoming.remove(index);
+            // The message as the transcript has it: whole, as one fragment (§4.2.6).
+            var whole = dtlsMemory(Vector<u8>.withCapacity(DTLS_HANDSHAKE_HEADER + m.body.length))?;
+            dtlsMemory(whole.push(m.kind))?;
+            dtlsMemory(dtlsU24(mut whole, m.body.length))?;
+            dtlsMemory(whole.push(truncate<u8>(m.sequence >> 8)))?;
+            dtlsMemory(whole.push(truncate<u8>(m.sequence)))?;
+            dtlsMemory(dtlsU24(mut whole, 0))?;
+            dtlsMemory(dtlsU24(mut whole, m.body.length))?;
+            dtlsMemory(whole.extend(m.body.view()))?;
+            this.receiveSequence += 1;
+            this.message(m.kind, m.body.view(), whole.view())?;
+        }
+    }
+
+    /// One whole handshake message, in order.
+    fn message(borrow mut this, kind: u8, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        return match (this.state) {
+            DtlsState.ClientExpectServerHello => {
+                if (kind == HANDSHAKE_HELLO_VERIFY_REQUEST) {
+                    this.helloVerifyRequest(body)
+                } else if (kind == HANDSHAKE_SERVER_HELLO) {
+                    this.serverHello(body, whole)
+                } else {
+                    Err(this.refuse(AlertDescription.UnexpectedMessage))
+                }
+            },
+            DtlsState.ClientExpectCertificate => this.expect(kind, HANDSHAKE_CERTIFICATE, body, whole),
+            DtlsState.ClientExpectKeyExchange => this.expect(kind, HANDSHAKE_SERVER_KEY_EXCHANGE, body, whole),
+            DtlsState.ClientExpectHelloDone => {
+                if (kind == HANDSHAKE_CERTIFICATE_REQUEST && !this.certificateRequested) {
+                    this.certificateRequest(body, whole)
+                } else {
+                    this.expect(kind, HANDSHAKE_SERVER_HELLO_DONE, body, whole)
+                }
+            },
+            DtlsState.ServerExpectHello => this.expect(kind, HANDSHAKE_CLIENT_HELLO, body, whole),
+            DtlsState.ServerExpectCertificate => this.expect(kind, HANDSHAKE_CERTIFICATE, body, whole),
+            DtlsState.ServerExpectKeyExchange => this.expect(kind, HANDSHAKE_CLIENT_KEY_EXCHANGE, body, whole),
+            DtlsState.ServerExpectVerify => this.expect(kind, HANDSHAKE_CERTIFICATE_VERIFY, body, whole),
+            DtlsState.ExpectFinished => this.expect(kind, HANDSHAKE_FINISHED, body, whole),
+            // A message before the ChangeCipherSpec that should come first, or after the handshake.
+            _ => Err(this.refuse(AlertDescription.UnexpectedMessage)),
+        };
+    }
+
+    /// The message the state expects, or unexpected_message.
+    fn expect(borrow mut this, kind: u8, wanted: u8, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        if (kind != wanted) {
+            return Err(this.refuse(AlertDescription.UnexpectedMessage));
+        }
+        if (kind == HANDSHAKE_CLIENT_HELLO) {
+            return this.clientHello(body, whole);
+        }
+        if (kind == HANDSHAKE_CERTIFICATE) {
+            return this.peerCertificateMessage(body, whole);
+        }
+        if (kind == HANDSHAKE_SERVER_KEY_EXCHANGE) {
+            return this.serverKeyExchange(body, whole);
+        }
+        if (kind == HANDSHAKE_SERVER_HELLO_DONE) {
+            return this.serverHelloDone(body, whole);
+        }
+        if (kind == HANDSHAKE_CLIENT_KEY_EXCHANGE) {
+            return this.clientKeyExchange(body, whole);
+        }
+        if (kind == HANDSHAKE_CERTIFICATE_VERIFY) {
+            return this.certificateVerify(body, whole);
+        }
+        return this.finished(body, whole);
+    }
+
+    /// Adds a received message to the transcript.
+    fn hash(borrow mut this, whole: Slice<u8>) -> Result<void, DtlsFailure> =>
+        dtlsMemory(this.transcript.extend(whole));
+
+    // ---- The client ----
+
+    /// The ClientHello, with the cookie if the server gave one.
+    fn sendClientHello(borrow mut this) -> Result<void, DtlsFailure> {
+        var w = Writer.create();
+        dtlsMemory(w.u16(DTLS12))?;
+        dtlsMemory(w.put(this.clientRandom[..]))?;
+        dtlsMemory(w.u8(0))?; // no session id
+        dtlsMemory(w.u8(truncate<u8>(this.cookie.length)))?;
+        dtlsMemory(w.put(this.cookie.view()))?;
+        dtlsMemory(w.u16(4))?;
+        dtlsMemory(w.u16(DTLS_SUITE))?;
+        dtlsMemory(w.u16(SCSV_RENEGOTIATION))?;
+        dtlsMemory(w.u8(1))?;
+        dtlsMemory(w.u8(0))?; // null compression
+        let exts = dtlsMemory(w.open(2))?;
+        dtlsMemory(w.put([0x00u8, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x17][..]))?;       // supported_groups: P-256
+        dtlsMemory(w.put([0x00u8, 0x0b, 0x00, 0x02, 0x01, 0x00][..]))?;                   // ec_point_formats: uncompressed
+        dtlsMemory(w.put([0x00u8, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03][..]))?;       // signature_algorithms
+        dtlsMemory(w.put([0x00u8, 0x0e, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00][..]))?; // use_srtp
+        dtlsMemory(w.put([0x00u8, 0x17, 0x00, 0x00][..]))?;                               // extended_master_secret
+        w.close(exts, 2);
+        this.newFlight();
+        // The transcript starts at the ClientHello the server answers with its ServerHello (§4.2.1).
+        this.transcript.clear();
+        dtlsMemory(this.addMessage(HANDSHAKE_CLIENT_HELLO, w.bytes.view(), 0))?;
+        this.awaiting = true;
+        return dtlsMemory(this.sendFlight());
+    }
+
+    /// A HelloVerifyRequest: the ClientHello again, with the cookie.
+    fn helloVerifyRequest(borrow mut this, body: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        let _ = r.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let cookie = r.vector(body, 1, 1, 255) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if (!r.finished()) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        this.cookies += 1;
+        if (this.cookies > DTLS_COOKIES_MAX) {
+            return Err(this.refuse(AlertDescription.HandshakeFailure));
+        }
+        this.cookie.clear();
+        dtlsMemory(this.cookie.extend(body[cookie.at..cookie.end]))?;
+        return this.sendClientHello();
+    }
+
+    /// The ServerHello: DTLS 1.2, the one suite, the extended master secret, and use_srtp if the server agreed.
+    fn serverHello(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        let version = r.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let random = r.take(32) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let _ = r.vector(body, 1, 0, 32) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let suite = r.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let compression = r.u8(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if (version != DTLS12) {
+            return Err(this.refuse(AlertDescription.ProtocolVersion));
+        }
+        if (suite != DTLS_SUITE || compression != 0) {
+            return Err(this.refuse(AlertDescription.IllegalParameter));
+        }
+        this.serverRandom[..].copyFrom(body[random.at..random.end]);
+        var ems = false;
+        if (!r.finished()) {
+            var exts = r.vector(body, 2, 0, 65535) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+            if (!r.finished()) {
+                return Err(this.refuse(AlertDescription.DecodeError));
+            }
+            var seen = Vector<u16>.create();
+            while (!exts.finished()) {
+                let kind = exts.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+                let data = exts.vector(body, 2, 0, 65535) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+                for (k in seen.view()) {
+                    if (k == kind) {
+                        return Err(this.refuse(AlertDescription.IllegalParameter));
+                    }
+                }
+                dtlsMemory(seen.push(kind))?;
+                let ext = body[data.at..data.end];
+                if (kind == EXT_EXTENDED_MASTER_SECRET) {
+                    if (ext.length != 0) {
+                        return Err(this.refuse(AlertDescription.DecodeError));
+                    }
+                    ems = true;
+                } else if (kind == EXT_USE_SRTP) {
+                    // One profile, the one offered, and no MKI (RFC 5764 §4.1.1).
+                    if (ext != [0x00u8, 0x02, 0x00, 0x01, 0x00][..]) {
+                        return Err(this.refuse(AlertDescription.IllegalParameter));
+                    }
+                    this.srtp = true;
+                } else if (kind == EXT_RENEGOTIATION_INFO) {
+                    if (ext != [0x00u8][..]) {
+                        return Err(this.refuse(AlertDescription.HandshakeFailure));
+                    }
+                } else if (kind != EXT_EC_POINT_FORMATS) {
+                    return Err(this.refuse(AlertDescription.UnsupportedExtension));
+                }
+            }
+        }
+        if (!ems) {
+            return Err(this.refuse(AlertDescription.HandshakeFailure)); // RFC 7627 §5.3: required
+        }
+        this.hash(whole)?;
+        this.state = DtlsState.ClientExpectCertificate;
+        return Ok();
+    }
+
+    /// The server's ServerKeyExchange: its P-256 share, signed by its certificate's key.
+    fn serverKeyExchange(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        let curveType = r.u8(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let group = r.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let point = r.vector(body, 1, 1, 255) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let paramsEnd = r.at;
+        let scheme = r.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let signature = r.vector(body, 2, 1, 65535) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if (!r.finished()) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        if (curveType != 3 || group != GROUP_SECP256R1 || scheme != DTLS_SCHEME) {
+            return Err(this.refuse(AlertDescription.IllegalParameter));
+        }
+        if (P256PublicKey.fromBytes(body[point.at..point.end]).isNull()) {
+            return Err(this.refuse(AlertDescription.IllegalParameter));
+        }
+        var content = dtlsMemory(Vector<u8>.withCapacity(64 + paramsEnd))?;
+        dtlsMemory(content.extend(this.clientRandom[..]))?;
+        dtlsMemory(content.extend(this.serverRandom[..]))?;
+        dtlsMemory(content.extend(body[..paramsEnd]))?;
+        if (!this.verifyPeer(content.view(), body[signature.at..signature.end])?) {
+            return Err(this.refuse(AlertDescription.DecryptError));
+        }
+        this.peerShare.clear();
+        dtlsMemory(this.peerShare.extend(body[point.at..point.end]))?;
+        this.hash(whole)?;
+        this.state = DtlsState.ClientExpectHelloDone;
+        return Ok();
+    }
+
+    /// A CertificateRequest: answered with the certificate when it allows ECDSA with SHA-256, else with none.
+    fn certificateRequest(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        let types = r.vector(body, 1, 1, 255) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let schemes = r.vector(body, 2, 2, 65534) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let _ = r.vector(body, 2, 0, 65535) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if (!r.finished() || (schemes.end - schemes.at) % 2 != 0) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        var ecdsa = false;
+        for (i in types.at..types.end) {
+            if (body[i] == 64) {
+                ecdsa = true;
+            }
+        }
+        var scheme = false;
+        var at = schemes.at;
+        while (at < schemes.end) {
+            if (body.readBE<u16>(at) == DTLS_SCHEME) {
+                scheme = true;
+            }
+            at += 2;
+        }
+        this.certificateRequested = true;
+        this.canSign = ecdsa && scheme;
+        this.hash(whole)?;
+        return Ok();
+    }
+
+    /// ServerHelloDone: the client's flight (RFC 5246 §7.4).
+    fn serverHelloDone(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        if (body.length != 0) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        this.hash(whole)?;
+        this.newFlight();
+        let signs = this.certificateRequested && this.canSign;
+        if (this.certificateRequested) {
+            var list = Writer.create();
+            let all = dtlsMemory(list.open(3))?;
+            if (signs) {
+                dtlsMemory(list.u24(this.certificate.length))?;
+                dtlsMemory(list.put(this.certificate.view()))?;
+            }
+            list.close(all, 3);
+            dtlsMemory(this.addMessage(HANDSHAKE_CERTIFICATE, list.bytes.view(), 0))?;
+        }
+        let ephemeral = this.newEphemeral() ?? { return Err(this.refuse(AlertDescription.InternalError)); };
+        let share = ephemeral.publicKey().toBytes();
+        var exchange = dtlsMemory(Vector<u8>.withCapacity(66))?;
+        dtlsMemory(exchange.push(65))?;
+        dtlsMemory(exchange.extend(share[..]))?;
+        dtlsMemory(this.addMessage(HANDSHAKE_CLIENT_KEY_EXCHANGE, exchange.view(), 0))?;
+        let peer = P256PublicKey.fromBytes(this.peerShare.view()) ?? {
+            return Err(this.refuse(AlertDescription.IllegalParameter));
+        };
+        var preMaster = ephemeral.sharedSecret(borrow peer);
+        this.keys(preMaster[..]);
+        Secret.wipe(mut preMaster);
+        if (signs) {
+            var verify = this.signTranscript()?;
+            dtlsMemory(this.addMessage(HANDSHAKE_CERTIFICATE_VERIFY, verify.view(), 0))?;
+            verify.clear();
+        }
+        dtlsMemory(this.addChangeCipherSpec())?;
+        let verifyData = finished12(false, this.master[..], true, Sha256.of(this.transcript.view())[..]);
+        dtlsMemory(this.addMessage(HANDSHAKE_FINISHED, verifyData[..], 1))?;
+        this.writeEpoch = 1;
+        this.state = DtlsState.ExpectChangeCipherSpec;
+        this.awaiting = true;
+        return dtlsMemory(this.sendFlight());
+    }
+
+    // ---- The server ----
+
+    /// A ClientHello: without the right cookie, a HelloVerifyRequest and no state; with it, the server's flight.
+    fn clientHello(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        let version = r.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let random = r.take(32) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let _ = r.vector(body, 1, 0, 32) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let cookie = r.vector(body, 1, 0, 255) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let suites = r.vector(body, 2, 2, 65534) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let compression = r.vector(body, 1, 1, 255) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if ((suites.end - suites.at) % 2 != 0) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        // DTLS's versions count down: 1.2 is 0xfefd, below 1.0's 0xfeff.
+        if (version > DTLS12) {
+            return Err(this.refuse(AlertDescription.ProtocolVersion));
+        }
+        if (!this.cookieReady) {
+            if (!this.entropy.fill(mut this.cookieSecret[..])) {
+                return Err(this.refuse(AlertDescription.InternalError));
+            }
+            this.cookieReady = true;
+        }
+        let expected = HmacSha256.of(this.cookieSecret[..], body[random.at..random.end]);
+        if (!ConstantTime.equal(body[cookie.at..cookie.end], expected[..])) {
+            // §4.2.1: the cookie, and nothing kept. The ClientHello's message_seq is answered in kind.
+            var w = Writer.create();
+            dtlsMemory(w.u16(DTLS12))?;
+            dtlsMemory(w.u8(32))?;
+            dtlsMemory(w.put(expected[..]))?;
+            this.newFlight();
+            this.sendSequence = this.receiveSequence - 1;
+            this.transcript.clear();
+            dtlsMemory(this.addMessage(HANDSHAKE_HELLO_VERIFY_REQUEST, w.bytes.view(), 0))?;
+            this.transcript.clear();
+            this.awaiting = false;
+            return dtlsMemory(this.sendFlight());
+        }
+        var suite = false;
+        var renegotiation = false;
+        var at = suites.at;
+        while (at < suites.end) {
+            let s = body.readBE<u16>(at);
+            if (s == DTLS_SUITE) {
+                suite = true;
+            } else if (s == SCSV_RENEGOTIATION) {
+                renegotiation = true;
+            }
+            at += 2;
+        }
+        var nullCompression = false;
+        for (i in compression.at..compression.end) {
+            if (body[i] == 0) {
+                nullCompression = true;
+            }
+        }
+        if (!nullCompression) {
+            return Err(this.refuse(AlertDescription.IllegalParameter));
+        }
+        var ems = false;
+        var p256 = true;
+        var scheme = false;
+        var points = false;
+        if (!r.finished()) {
+            var exts = r.vector(body, 2, 0, 65535) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+            if (!r.finished()) {
+                return Err(this.refuse(AlertDescription.DecodeError));
+            }
+            while (!exts.finished()) {
+                let kind = exts.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+                var data = exts.vector(body, 2, 0, 65535) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+                if (kind == EXT_EXTENDED_MASTER_SECRET) {
+                    ems = true;
+                } else if (kind == EXT_RENEGOTIATION_INFO) {
+                    renegotiation = true;
+                } else if (kind == EXT_SUPPORTED_GROUPS) {
+                    let list = data.vector(body, 2, 2, 65534) ?? {
+                        return Err(this.refuse(AlertDescription.DecodeError));
+                    };
+                    p256 = false;
+                    var g = list.at;
+                    while (g + 1 < list.end) {
+                        if (body.readBE<u16>(g) == GROUP_SECP256R1) {
+                            p256 = true;
+                        }
+                        g += 2;
+                    }
+                } else if (kind == EXT_SIGNATURE_ALGORITHMS) {
+                    let list = data.vector(body, 2, 2, 65534) ?? {
+                        return Err(this.refuse(AlertDescription.DecodeError));
+                    };
+                    var s = list.at;
+                    while (s + 1 < list.end) {
+                        if (body.readBE<u16>(s) == DTLS_SCHEME) {
+                            scheme = true;
+                        }
+                        s += 2;
+                    }
+                } else if (kind == EXT_EC_POINT_FORMATS) {
+                    points = true;
+                    let list = data.vector(body, 1, 1, 255) ?? {
+                        return Err(this.refuse(AlertDescription.DecodeError));
+                    };
+                    var uncompressed = false;
+                    for (i in list.at..list.end) {
+                        if (body[i] == 0) {
+                            uncompressed = true;
+                        }
+                    }
+                    if (!uncompressed) {
+                        return Err(this.refuse(AlertDescription.IllegalParameter));
+                    }
+                } else if (kind == EXT_USE_SRTP) {
+                    let list = data.vector(body, 2, 2, 65534) ?? {
+                        return Err(this.refuse(AlertDescription.DecodeError));
+                    };
+                    var s = list.at;
+                    while (s + 1 < list.end) {
+                        if (body.readBE<u16>(s) == SRTP_AES128_CM_HMAC_SHA1_80) {
+                            this.srtp = true;
+                        }
+                        s += 2;
+                    }
+                }
+            }
+        }
+        if (!suite || !p256 || !scheme || !ems) {
+            return Err(this.refuse(AlertDescription.HandshakeFailure));
+        }
+        this.clientRandom[..].copyFrom(body[random.at..random.end]);
+        if (!this.entropy.fill(mut this.serverRandom[..])) {
+            return Err(this.refuse(AlertDescription.InternalError));
+        }
+        this.transcript.clear();
+        this.hash(whole)?;
+        this.newFlight();
+        this.sendSequence = this.receiveSequence - 1;
+        // The ServerHello.
+        var w = Writer.create();
+        dtlsMemory(w.u16(DTLS12))?;
+        dtlsMemory(w.put(this.serverRandom[..]))?;
+        dtlsMemory(w.u8(0))?;
+        dtlsMemory(w.u16(DTLS_SUITE))?;
+        dtlsMemory(w.u8(0))?;
+        let exts = dtlsMemory(w.open(2))?;
+        if (renegotiation) {
+            dtlsMemory(w.put([0xffu8, 0x01, 0x00, 0x01, 0x00][..]))?;
+        }
+        dtlsMemory(w.put([0x00u8, 0x17, 0x00, 0x00][..]))?;
+        if (points) {
+            dtlsMemory(w.put([0x00u8, 0x0b, 0x00, 0x02, 0x01, 0x00][..]))?;
+        }
+        if (this.srtp) {
+            dtlsMemory(w.put([0x00u8, 0x0e, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00][..]))?;
+        }
+        w.close(exts, 2);
+        dtlsMemory(this.addMessage(HANDSHAKE_SERVER_HELLO, w.bytes.view(), 0))?;
+        // The Certificate.
+        var list = Writer.create();
+        let all = dtlsMemory(list.open(3))?;
+        dtlsMemory(list.u24(this.certificate.length))?;
+        dtlsMemory(list.put(this.certificate.view()))?;
+        list.close(all, 3);
+        dtlsMemory(this.addMessage(HANDSHAKE_CERTIFICATE, list.bytes.view(), 0))?;
+        // The ServerKeyExchange: P-256, signed with ECDSA and SHA-256.
+        let ephemeral = this.newEphemeral() ?? { return Err(this.refuse(AlertDescription.InternalError)); };
+        let share = ephemeral.publicKey().toBytes();
+        var params = dtlsMemory(Vector<u8>.withCapacity(69))?;
+        dtlsMemory(params.extend([3u8, 0x00, 0x17, 65][..]))?;
+        dtlsMemory(params.extend(share[..]))?;
+        var content = dtlsMemory(Vector<u8>.withCapacity(64 + params.length))?;
+        dtlsMemory(content.extend(this.clientRandom[..]))?;
+        dtlsMemory(content.extend(this.serverRandom[..]))?;
+        dtlsMemory(content.extend(params.view()))?;
+        let signature = dtlsMemory(dtlsSign(borrow this.key, content.view()))?;
+        var exchange = Writer.create();
+        dtlsMemory(exchange.put(params.view()))?;
+        dtlsMemory(exchange.u16(DTLS_SCHEME))?;
+        dtlsMemory(exchange.u16(truncate<u16>(signature.length)))?;
+        dtlsMemory(exchange.put(signature.view()))?;
+        dtlsMemory(this.addMessage(HANDSHAKE_SERVER_KEY_EXCHANGE, exchange.bytes.view(), 0))?;
+        // The CertificateRequest: an ECDSA certificate, signing with SHA-256, from any authority.
+        dtlsMemory(this.addMessage(
+            HANDSHAKE_CERTIFICATE_REQUEST,
+            [0x01u8, 0x40, 0x00, 0x02, 0x04, 0x03, 0x00, 0x00][..],
+            0,
+        ))?;
+        dtlsMemory(this.addMessage(HANDSHAKE_SERVER_HELLO_DONE, [][..], 0))?;
+        this.state = DtlsState.ServerExpectCertificate;
+        this.awaiting = true;
+        return dtlsMemory(this.sendFlight());
+    }
+
+    /// The client's ClientKeyExchange: its share, then the master secret and the keys.
+    fn clientKeyExchange(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        let point = r.vector(body, 1, 1, 255) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if (!r.finished()) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        let peer = P256PublicKey.fromBytes(body[point.at..point.end]) ?? {
+            return Err(this.refuse(AlertDescription.IllegalParameter));
+        };
+        let ephemeral = P256PrivateKey.fromBytes(this.ephemeral[..]) ?? {
+            return Err(this.refuse(AlertDescription.InternalError));
+        };
+        this.hash(whole)?;
+        var preMaster = ephemeral.sharedSecret(borrow peer);
+        this.keys(preMaster[..]);
+        Secret.wipe(mut preMaster);
+        this.state = DtlsState.ServerExpectVerify;
+        return Ok();
+    }
+
+    /// The client's CertificateVerify: its certificate's key signed every message before it.
+    fn certificateVerify(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        let scheme = r.u16(body) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        let signature = r.vector(body, 2, 1, 65535) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if (!r.finished()) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        if (scheme != DTLS_SCHEME) {
+            return Err(this.refuse(AlertDescription.IllegalParameter));
+        }
+        var signed = dtlsMemory(Vector<u8>.withCapacity(this.transcript.length))?;
+        dtlsMemory(signed.extend(this.transcript.view()))?;
+        if (!this.verifyPeer(signed.view(), body[signature.at..signature.end])?) {
+            return Err(this.refuse(AlertDescription.DecryptError));
+        }
+        this.hash(whole)?;
+        this.state = DtlsState.ExpectChangeCipherSpec;
+        return Ok();
+    }
+
+    // ---- Both ----
+
+    /// The peer's Certificate: one or more, the first a P-256 key's. A server requires the client's.
+    fn peerCertificateMessage(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        var r = Cursor.over(body);
+        var list = r.vector(body, 3, 0, 16777215) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        if (!r.finished()) {
+            return Err(this.refuse(AlertDescription.DecodeError));
+        }
+        if (list.finished()) {
+            return Err(this.refuse(AlertDescription.HandshakeFailure)); // WebRTC's peers always have one
+        }
+        let first = list.vector(body, 3, 1, 16777215) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        while (!list.finished()) {
+            let _ = list.vector(body, 3, 1, 16777215) ?? { return Err(this.refuse(AlertDescription.DecodeError)); };
+        }
+        let der = body[first.at..first.end];
+        let leaf = match (Certificate.parse(der)) {
+            Ok(c) => c,
+            Err(CertificateError.OutOfMemory) => { return Err(DtlsFailure.OutOfMemory); },
+            Err(_) => { return Err(this.refuse(AlertDescription.BadCertificate)); },
+        };
+        if (leaf.keyKind() != CertificateKeyKind.P256) {
+            return Err(this.refuse(AlertDescription.UnsupportedCertificate));
+        }
+        this.peerDer.clear();
+        dtlsMemory(this.peerDer.extend(der))?;
+        this.hash(whole)?;
+        this.state = if (this.client) DtlsState.ClientExpectKeyExchange else DtlsState.ServerExpectKeyExchange;
+        return Ok();
+    }
+
+    /// The peer's Finished; a server answers with its own.
+    fn finished(borrow mut this, body: Slice<u8>, whole: Slice<u8>) -> Result<void, DtlsFailure> {
+        let expected = finished12(false, this.master[..], !this.client, Sha256.of(this.transcript.view())[..]);
+        if (!ConstantTime.equal(body, expected[..])) {
+            return Err(this.refuse(AlertDescription.DecryptError));
+        }
+        this.hash(whole)?;
+        this.state = DtlsState.Connected;
+        this.connected = true;
+        this.awaiting = false;
+        if (this.client) {
+            this.flight.clear();
+            return Ok();
+        }
+        this.newFlight();
+        dtlsMemory(this.addChangeCipherSpec())?;
+        let verifyData = finished12(false, this.master[..], false, Sha256.of(this.transcript.view())[..]);
+        dtlsMemory(this.addMessage(HANDSHAKE_FINISHED, verifyData[..], 1))?;
+        this.writeEpoch = 1;
+        return dtlsMemory(this.sendFlight()); // kept, to send again if the client sends its flight again
+    }
+
+    /// A new ephemeral P-256 key, its scalar kept for the key exchange.
+    fn newEphemeral(borrow mut this) -> P256PrivateKey? {
+        var tries = 0;
+        while (tries < 8) {
+            if (!this.entropy.fill(mut this.ephemeral[..])) {
+                return null;
+            }
+            let k = P256PrivateKey.fromBytes(this.ephemeral[..]);
+            if (k.isSome()) {
+                return k;
+            }
+            tries += 1;
+        }
+        return null;
+    }
+
+    /// The master secret from the pre-master secret and the session hash (RFC 7627 §4), and both directions' keys.
+    fn keys(borrow mut this, preMaster: Slice<u8>) {
+        this.master = masterSecret12(false, preMaster, Sha256.of(this.transcript.view())[..]);
+        let suite = suite12Of(DTLS_SUITE) ?? { panic("the DTLS suite is a TLS 1.2 suite"); };
+        let (clientKeys, serverKeys) = keys12(
+            suite.aead,
+            this.master[..],
+            this.clientRandom[..],
+            this.serverRandom[..],
+        );
+        if (this.client) {
+            this.writing = clientKeys;
+            this.pendingRead = serverKeys;
+        } else {
+            this.writing = serverKeys;
+            this.pendingRead = clientKeys;
+        }
+    }
+
+    /// A CertificateVerify's body: the scheme and the signature over the transcript.
+    fn signTranscript(borrow mut this) -> Result<Vector<u8>, DtlsFailure> {
+        let signature = dtlsMemory(dtlsSign(borrow this.key, this.transcript.view()))?;
+        var w = Writer.create();
+        dtlsMemory(w.u16(DTLS_SCHEME))?;
+        dtlsMemory(w.u16(truncate<u16>(signature.length)))?;
+        dtlsMemory(w.put(signature.view()))?;
+        return Ok(w.bytes);
+    }
+
+    /// Whether the peer's certificate's key made `signature` (ECDSA with SHA-256, DER) over `content`.
+    fn verifyPeer(borrow this, content: Slice<u8>, signature: Slice<u8>) -> Result<bool, DtlsFailure> {
+        let leaf = match (Certificate.parse(this.peerDer.view())) {
+            Ok(c) => c,
+            Err(CertificateError.OutOfMemory) => { return Err(DtlsFailure.OutOfMemory); },
+            Err(_) => { return Ok(false); },
+        };
+        let algorithm = schemeAlgorithm12(DTLS_SCHEME) ?? { panic("ecdsa_secp256r1_sha256 is a TLS 1.2 scheme"); };
+        return Ok(leaf.verifyWith(algorithm, content, signature));
+    }
+}
+
+/// ECDSA with SHA-256 over `content`, DER-encoded.
+fn dtlsSign(key: borrow P256PrivateKey, content: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    let raw = key.signSha256(Sha256.of(content));
+    var der = [0u8; 72];
+    let length = P256.signatureToDer(raw[..], mut der[..]) ?? { panic("an ECDSA signature is 64 bytes"); };
+    var out = Vector<u8>.withCapacity(length)?;
+    out.extend(der[..length])?;
+    return Ok(out);
+}
+
+fn dtlsU24(out: borrow mut Vector<u8>, v: usize) -> Result<void, AllocError> {
+    out.push(truncate<u8>(v >> 16))?;
+    out.push(truncate<u8>(v >> 8))?;
+    out.push(truncate<u8>(v))?;
+    return Ok();
+}
+
+fn dtlsReadU24(data: Slice<u8>, at: usize) -> usize =>
+    ((data[at] as usize) << 16) | ((data[at + 1] as usize) << 8) | (data[at + 2] as usize);

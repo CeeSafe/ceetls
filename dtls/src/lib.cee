@@ -1,0 +1,181 @@
+// CeeSafeLibs' `dtls` API over ceetls (ADR 0004 §2.1): DTLS 1.2 for WebRTC (RFC 8827, 8842, 5764) without OpenSSL and
+// without I/O. A self-signed ECDSA P-256 certificate and its SHA-256 fingerprint; an endpoint, client or server, that
+// takes the datagrams which came and gives those to send (each at most `MTU` bytes, whole records);
+// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 on P-256 only, the cookie exchange on the server side, and the SRTP keys
+// (SRTP_AES128_CM_HMAC_SHA1_80) exported once it is done. `webrtc` switches by changing its `dtls` dependency.
+
+import ceetls;
+
+/// The largest datagram an endpoint gives: under IPv6's minimum MTU with room for TURN's framing.
+public const MTU: usize = 1200;
+
+public enum DtlsError {
+    OutOfMemory,
+    /// The configuration was refused: here, only the system's randomness failing (0).
+    Config(u64),
+    /// The handshake failed: the alert this side sent, or the peer's plus 256.
+    Handshake(u64),
+    /// The peer closed the session, or it failed before.
+    Closed,
+}
+
+fn errorOf(f: DtlsFailure) -> DtlsError => match (f) {
+    DtlsFailure.OutOfMemory => DtlsError.OutOfMemory,
+    DtlsFailure.Alert(a) => DtlsError.Handshake(alertCode(a) as u64),
+    DtlsFailure.PeerAlert(code) => DtlsError.Handshake(256 + code as u64),
+    DtlsFailure.Closed => DtlsError.Closed,
+};
+
+/// Milliseconds on the monotonic clock, the time ceetls's endpoint runs its timers by.
+fn nowMs() -> u64 => Clock.monotonicNanos() / 1000000;
+
+/// A self-signed ECDSA P-256 certificate and its key, made for one call (RFC 8827 §6.5).
+@noncopy
+public struct DtlsCertificate {
+    key: P256PrivateKey;
+    der: Vector<u8>;
+
+    /// A new key and certificate (CN "ceesafe", valid from a day ago for 30 days, a random serial).
+    public fn generate() -> Result<DtlsCertificate, DtlsError> {
+        let key = P256PrivateKey.generate() ?? { return Err(DtlsError.Config(0)); };
+        var serial = [0u8; 4];
+        if (Random.fill(mut serial[..]).isErr()) {
+            return Err(DtlsError.Config(0));
+        }
+        let number = ((((serial[0] & 0x7f) as u64) << 24) | ((serial[1] as u64) << 16) | ((serial[2] as u64) << 8) |
+            (serial[3] as u64)) | 1;
+        let now = Clock.unixMillis() / 1000;
+        let der = match (selfSignedP256(borrow key, "ceesafe", now - 86400, now + 30 * 86400, number)) {
+            Ok(d) => d,
+            Err(_) => { return Err(DtlsError.OutOfMemory); },
+        };
+        return Ok(DtlsCertificate { key: key, der: der });
+    }
+
+    /// The SHA-256 fingerprint for SDP's `a=fingerprint:sha-256`: upper-case hex, colon-separated.
+    public fn fingerprint(borrow this) -> String => fingerprintOf(this.der.view());
+}
+
+/// The local and remote SRTP master keys and salts (RFC 5764 §4.2), from the endpoint's point of view.
+public struct SrtpKeys {
+    public localKey: [u8; 16];
+    public localSalt: [u8; 14];
+    public remoteKey: [u8; 16];
+    public remoteSalt: [u8; 14];
+}
+
+/// One side of a DTLS session, without I/O.
+///
+/// ```ceesafe
+/// var endpoint = DtlsEndpoint.create(borrow certificate, client)?;
+/// endpoint.advance()?;                              // a client's ClientHello
+/// while (endpoint.takeDatagram() is Some(d)) { send(d); }
+/// // for each datagram that comes: endpoint.feed(d)?; then send what takeDatagram gives
+/// // every 50 ms or so: endpoint.tick(), for retransmissions; then send what takeDatagram gives
+/// if (endpoint.connected) { check endpoint.peerFingerprint() against the SDP's; keys = endpoint.srtpKeys(); }
+/// ```
+@noncopy
+public struct DtlsEndpoint {
+    session: DtlsConnection;
+    public client: bool;
+    public connected: bool;
+    public closed: bool;
+
+    /// An endpoint presenting `certificate`: the DTLS client (`setup:active`) or the server.
+    public fn create(certificate: borrow DtlsCertificate, client: bool) -> Result<DtlsEndpoint, DtlsError> {
+        let session = match (DtlsConnection.create(borrow certificate.key, certificate.der.view(), client)) {
+            Ok(s) => s,
+            Err(_) => { return Err(DtlsError.OutOfMemory); },
+        };
+        return Ok(DtlsEndpoint { session: session, client: client, connected: false, closed: false });
+    }
+
+    /// Copies the session's state into the public fields.
+    fn update(borrow mut this) {
+        this.connected = this.session.connected;
+        this.closed = this.session.closed;
+    }
+
+    /// A datagram from the peer, then the session advanced: true once the handshake is complete.
+    public fn feed(borrow mut this, datagram: Slice<u8>) -> Result<bool, DtlsError> {
+        let fed = this.session.feed(datagram, nowMs());
+        this.update();
+        return match (fed) {
+            Ok(done) => Ok(done),
+            Err(f) => Err(errorOf(f)),
+        };
+    }
+
+    /// Moves the handshake on (a client's first call makes its ClientHello): true once it is complete.
+    public fn advance(borrow mut this) -> Result<bool, DtlsError> {
+        if (this.session.closed) {
+            return Err(DtlsError.Closed);
+        }
+        let started = this.session.start(nowMs());
+        this.update();
+        return match (started) {
+            Ok(_) => Ok(this.connected),
+            Err(f) => Err(errorOf(f)),
+        };
+    }
+
+    /// Retransmits a flight whose answer is late (RFC 6347 §4.2.4); call it every 50 ms or so until connected.
+    public fn tick(borrow mut this) {
+        let _ = this.session.tick(nowMs());
+        this.update();
+    }
+
+    /// Sends close_notify (in the output).
+    public fn close(borrow mut this) {
+        this.session.close();
+        this.update();
+    }
+
+    /// The next datagram to send: whole records, at most `MTU` bytes.
+    public fn takeDatagram(borrow mut this) -> Vector<u8>? => this.session.takeDatagram();
+
+    /// The peer's certificate's SHA-256 fingerprint, as `DtlsCertificate.fingerprint` writes one.
+    public fn peerFingerprint(borrow this) -> String? {
+        let der = this.session.peerCertificate() ?? { return null; };
+        return Some(fingerprintOf(der));
+    }
+
+    /// The SRTP keys, once connected with the SRTP profile agreed.
+    public fn srtpKeys(borrow this) -> SrtpKeys? {
+        if (!this.session.srtpAgreed()) {
+            return null;
+        }
+        var material = [0u8; 60];
+        if (!this.session.exportKeyingMaterial("EXTRACTOR-dtls_srtp", mut material[..])) {
+            return null;
+        }
+        // client key | server key | client salt | server salt
+        var keys = SrtpKeys { localKey: [0u8; 16], localSalt: [0u8; 14], remoteKey: [0u8; 16], remoteSalt: [0u8; 14] };
+        let localKeyAt: usize = if (this.client) 0 else 16;
+        let remoteKeyAt: usize = if (this.client) 16 else 0;
+        let localSaltAt: usize = if (this.client) 32 else 46;
+        let remoteSaltAt: usize = if (this.client) 46 else 32;
+        keys.localKey[..].copyFrom(material[localKeyAt..localKeyAt + 16]);
+        keys.remoteKey[..].copyFrom(material[remoteKeyAt..remoteKeyAt + 16]);
+        keys.localSalt[..].copyFrom(material[localSaltAt..localSaltAt + 14]);
+        keys.remoteSalt[..].copyFrom(material[remoteSaltAt..remoteSaltAt + 14]);
+        Secret.wipe(mut material);
+        return Some(keys);
+    }
+}
+
+/// Whether two `a=fingerprint` values are the same, letters in either case.
+public fn sameFingerprint(a: StringView, b: StringView) -> bool => a.trim().equalsIgnoreAsciiCase(b.trim());
+
+/// SHA-256 over a certificate's DER, as upper-case hex pairs joined by colons.
+fn fingerprintOf(der: Slice<u8>) -> String {
+    let digest = Sha256.of(der);
+    var out = String.create();
+    for (k in 0usize..32) {
+        if (k > 0) {
+            let _ = out.append(":");
+        }
+        let _ = out.appendHex(digest[k] as u64, 2, true);
+    }
+    return out;
+}

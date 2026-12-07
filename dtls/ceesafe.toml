@@ -1,0 +1,9 @@
+[package]
+name = "ceetls_dtls"
+version = "0.1.0"
+kind = "library"
+ceesafec = ">=0.95.59"
+tests = ["tests"]
+
+[dependencies]
+ceetls = { path = ".." }

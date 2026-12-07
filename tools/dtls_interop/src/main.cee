@@ -1,0 +1,162 @@
+// ceetls's DTLS 1.2 over UDP on loopback, for tools/dtls_interop.py against OpenSSL (ADR 0004 §3).
+//
+//   dtls_interop client PORT [LOSE]   connects to 127.0.0.1:PORT
+//   dtls_interop server PORT [LOSE]   answers on 127.0.0.1:PORT
+//
+// LOSE, when given, drops every LOSEth datagram this side sends, so that both sides' retransmission is exercised.
+// Once connected it prints "connected", the SRTP keying material ("srtp=" and 60 bytes in hex, RFC 5764 §4.2), and the
+// peer certificate's SHA-256 fingerprint; a client then sends close_notify. A server waits for it ("closed").
+
+import ceetls;
+
+fn io<T>(r: Result<T, IoError>) -> Result<T, AsyncError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(e) => Err(AsyncError.Io(e)),
+};
+
+fn nowMs() -> u64 => Clock.monotonicNanos() / 1000000;
+
+fn hex(out: borrow mut String, bytes: Slice<u8>, colons: bool) {
+    for (i in 0..bytes.length) {
+        if (colons && i > 0) {
+            out.append(":")!;
+        }
+        out.appendHex(bytes[i] as u64, 2, colons)!;
+    }
+}
+
+/// A byte in decimal.
+fn decimal(out: borrow mut String, n: u8) {
+    if (n >= 100) {
+        out.appendHex((n / 100) as u64, 1, false)!;
+    }
+    if (n >= 10) {
+        out.appendHex((n / 10 % 10) as u64, 1, false)!;
+    }
+    out.appendHex((n % 10) as u64, 1, false)!;
+}
+
+fn failureText(out: borrow mut String, f: DtlsFailure) {
+    match (f) {
+        DtlsFailure.OutOfMemory => { out.append("failed: out of memory")!; },
+        DtlsFailure.Alert(a) => {
+            out.append("failed: sent alert ")!;
+            decimal(mut out, alertCode(a));
+        },
+        DtlsFailure.PeerAlert(code) => {
+            out.append("failed: peer alert ")!;
+            decimal(mut out, code);
+        },
+        DtlsFailure.Closed => { out.append("failed: closed")!; },
+    }
+}
+
+struct Outcome {
+    code: i32;
+    text: String;
+}
+
+async fn run(client: bool, port: u16, lose: u64) -> Result<Outcome, AsyncError> {
+    var text = String.create();
+    let key = P256PrivateKey.generate() ?? { panic("a key"); };
+    let der = selfSignedP256(borrow key, "ceesafe", 1796515200 - 86400 * 400, 1796515200 + 86400 * 400, 1)!;
+    var conn = DtlsConnection.create(borrow key, der.view(), client)!;
+    let local = if (client) SocketAddresses.v4Loopback(0) else SocketAddresses.v4Loopback(port);
+    let socket = io(AsyncUdpSocket.bind(local, UdpOptions.defaults()))?;
+    var peer: SocketAddress? = if (client) Some(SocketAddresses.v4Loopback(port)) else null;
+    if (client) {
+        match (conn.start(nowMs())) {
+            Ok(_) => {},
+            Err(f) => {
+                failureText(mut text, f);
+                return Ok(Outcome { code: 1, text: text });
+            },
+        }
+    }
+    var buffer = [0u8; 2048];
+    var sent: u64 = 0;
+    var reported = false;
+    let deadline = nowMs() + 30000;
+    loop {
+        loop {
+            let d = conn.takeDatagram() ?? { break; };
+            sent += 1;
+            if (lose > 0 && sent % lose == 0) {
+                continue;
+            }
+            match (peer) {
+                Some(to) => { await socket.sendTo(d.view(), to)?; },
+                null => {},
+            }
+        }
+        if (conn.connected && !reported) {
+            reported = true;
+            text.append("connected\nsrtp=")!;
+            var material = [0u8; 60];
+            let _ = conn.exportKeyingMaterial("EXTRACTOR-dtls_srtp", mut material[..]);
+            hex(mut text, material[..], false);
+            text.append("\npeer=")!;
+            let fingerprint = Sha256.of(conn.peerCertificate() ?? [][..]);
+            hex(mut text, fingerprint[..], true);
+            text.append("\n")!;
+            if (client) {
+                conn.close();
+                continue; // sends the close_notify
+            }
+        }
+        if (conn.closed) {
+            if (!client) {
+                text.append("closed\n")!;
+            }
+            return Ok(Outcome { code: if (reported) 0 else 1, text: text });
+        }
+        if (nowMs() > deadline) {
+            text.append("timed out\n")!;
+            return Ok(Outcome { code: if (reported) 0 else 1, text: text });
+        }
+        let received = await Async.timeout(50, AsyncError.TimedOut, async () => await socket.recvFrom(mut buffer[..]));
+        match (received) {
+            Ok(d) => {
+                peer = Some(d.from);
+                match (conn.feed(buffer[..d.length], nowMs())) {
+                    Ok(_) => {},
+                    Err(f) => {
+                        failureText(mut text, f);
+                        text.append("\n")!;
+                        loop {
+                            let alert = conn.takeDatagram() ?? { break; };
+                            match (peer) {
+                                Some(to) => { await socket.sendTo(alert.view(), to)?; },
+                                null => {},
+                            }
+                        }
+                        return Ok(Outcome { code: 1, text: text });
+                    },
+                }
+            },
+            Err(AsyncError.TimedOut) => {},
+            Err(e) => { return Err(e); },
+        }
+        let _ = conn.tick(nowMs());
+    }
+}
+
+fn main() {
+    let mode = Process.argument(1) ?? "";
+    let port = (Process.argument(2) ?? "").parseInt<u16>() ?? 0;
+    let lose = (Process.argument(3) ?? "0").parseInt<u64>() ?? 0;
+    if ((mode != "client" && mode != "server") || port == 0) {
+        Console.writeLine("usage: dtls_interop client|server PORT [LOSE]");
+        Process.exit(2);
+    }
+    match (Async.run(run(mode == "client", port, lose))) {
+        Ok(o) => {
+            Console.write(o.text.view());
+            Process.exit(o.code);
+        },
+        Err(_) => {
+            Console.writeLine("failed: I/O");
+            Process.exit(1);
+        },
+    }
+}

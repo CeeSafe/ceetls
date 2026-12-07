@@ -1,0 +1,182 @@
+// DTLS 1.2 (src/tls/dtls.cee): a client and a server in memory, with and without loss, reordering and duplication.
+
+/// A P-256 key from `seed`, and its self-signed certificate.
+struct DtlsPeer {
+    key: P256PrivateKey;
+    certificate: Vector<u8>;
+}
+
+fn dtlsPeer(seed: u8) -> Result<DtlsPeer, AllocError> {
+    var d = [0u8; 32];
+    for (i in 0..32) {
+        d[i] = truncate<u8>(i) ^ seed;
+    }
+    let key = P256PrivateKey.fromBytes(d[..]) ?? { panic("the test key"); };
+    let certificate = selfSignedP256(borrow key, "ceesafe", 1796515200, 1796515200 + 30 * 86400, seed as u64 + 1)?;
+    return Ok(DtlsPeer { key: key, certificate: certificate });
+}
+
+/// Moves every datagram `from` has to `to`; false if `to` failed. Each datagram's size goes in `sizes`.
+fn dtlsShuttle(
+    from: borrow mut DtlsConnection,
+    to: borrow mut DtlsConnection,
+    now: u64,
+    sizes: borrow mut Vector<usize>,
+) -> Result<bool, AllocError> {
+    loop {
+        let d = from.takeDatagram() ?? { return Ok(true); };
+        sizes.push(d.length)?;
+        match (to.feed(d.view(), now)) {
+            Ok(_) => {},
+            Err(DtlsFailure.OutOfMemory) => { return Err(AllocError.OutOfMemory); },
+            Err(_) => { return Ok(false); },
+        }
+    }
+}
+
+fn dtlsPair() -> Result<(DtlsConnection, DtlsConnection), AllocError> {
+    let a = dtlsPeer(0x11)?;
+    let b = dtlsPeer(0x22)?;
+    let client = DtlsConnection.create(borrow a.key, a.certificate.view(), true)?;
+    let server = DtlsConnection.create(borrow b.key, b.certificate.view(), false)?;
+    return Ok((client, server));
+}
+
+@test
+fn dtlsHandshake() -> Result<void, TestFailure> {
+    let (var client, var server) = dtlsPair()!;
+    var sizes = Vector<usize>.create();
+    match (client.start(0)) {
+        Ok(_) => {},
+        Err(_) => { return Check.fail("the client started"); },
+    }
+    var round: u64 = 0;
+    while (round < 10 && !(client.connected && server.connected)) {
+        Check.isTrue(dtlsShuttle(mut client, mut server, 0, mut sizes)!, "the server took the client's flight")?;
+        Check.isTrue(dtlsShuttle(mut server, mut client, 0, mut sizes)!, "the client took the server's flight")?;
+        round += 1;
+    }
+    Check.isTrue(client.connected && server.connected, "both connected")?;
+    // ClientHello, HelloVerifyRequest, ClientHello, the server's flight, the client's, the server's Finished.
+    Check.equalU64(round, 3)?;
+    for (s in sizes.view()) {
+        Check.isTrue(s <= DTLS_MTU, "each datagram within the MTU")?;
+    }
+    let b = dtlsPeer(0x22)!;
+    let a = dtlsPeer(0x11)!;
+    Check.equalBytes(client.peerCertificate() ?? [][..], b.certificate.view())?;
+    Check.equalBytes(server.peerCertificate() ?? [][..], a.certificate.view())?;
+    Check.isTrue(client.srtpAgreed() && server.srtpAgreed(), "use_srtp agreed")?;
+    var ck = [0u8; 60];
+    var sk = [0u8; 60];
+    Check.isTrue(client.exportKeyingMaterial("EXTRACTOR-dtls_srtp", mut ck[..]), "the client's keys")?;
+    Check.isTrue(server.exportKeyingMaterial("EXTRACTOR-dtls_srtp", mut sk[..]), "the server's keys")?;
+    Check.equalBytes(ck[..], sk[..])?;
+    client.close();
+    Check.isTrue(dtlsShuttle(mut client, mut server, 0, mut sizes)!, "close_notify taken")?;
+    return Check.isTrue(server.closed, "close_notify reached the server");
+}
+
+@test
+fn dtlsLostFlightIsSentAgain() -> Result<void, TestFailure> {
+    let (var client, var server) = dtlsPair()!;
+    match (client.start(0)) {
+        Ok(_) => {},
+        Err(_) => { return Check.fail("the client started"); },
+    }
+    let hello = client.takeDatagram() ?? { return Check.fail("a ClientHello"); };
+    Check.isTrue(client.takeDatagram().isNull(), "one datagram")?;
+    // 1 s, then 2 s more, then 4 s (RFC 6347 §4.2.4).
+    var expected: [u64; 3] = [1000, 3000, 7000];
+    var now: u64 = 0;
+    for (k in 0..3) {
+        while (now < expected[k]) {
+            let _ = client.tick(now);
+            Check.isTrue(client.takeDatagram().isNull(), "nothing before the timer")?;
+            now += 50;
+        }
+        let _ = client.tick(now);
+        let again = client.takeDatagram() ?? { return Check.fail("the ClientHello again"); };
+        Check.equalU64(again.length as u64, hello.length as u64)?;
+    }
+    // An answered flight stops the timer: the server's HelloVerifyRequest is answered at once, and the new flight
+    // waits a second again.
+    let _ = server.feed(hello.view(), now);
+    let verify = server.takeDatagram() ?? { return Check.fail("a HelloVerifyRequest"); };
+    let _ = client.feed(verify.view(), now);
+    Check.isTrue(client.takeDatagram().isSome(), "the ClientHello with the cookie")?;
+    let _ = client.tick(now + 999);
+    Check.isTrue(client.takeDatagram().isNull(), "a new flight's timer starts at 1 s")?;
+    let _ = client.tick(now + 1000);
+    return Check.isTrue(client.takeDatagram().isSome(), "and fires");
+}
+
+/// A network that loses, duplicates and reorders datagrams, decided by a small generator from `seed`.
+struct LossyNetwork {
+    state: u64;
+    inFlight: Vector<Vector<u8>>;
+}
+
+impl LossyNetwork {
+    fn next(borrow mut this) -> u64 {
+        this.state = this.state.wrappingMul(6364136223846793005).wrappingAdd(1442695040888963407);
+        return this.state >> 33;
+    }
+
+    /// Takes what `from` sends into the network: each datagram lost one time in four, doubled one in eight.
+    fn send(borrow mut this, from: borrow mut DtlsConnection) -> Result<void, AllocError> {
+        loop {
+            let d = from.takeDatagram() ?? { return Ok(); };
+            let roll = this.next() % 8;
+            if (roll < 2) {
+                continue;
+            }
+            if (roll == 2) {
+                var copy = Vector<u8>.create();
+                copy.extend(d.view())?;
+                this.inFlight.push(copy)?;
+            }
+            this.inFlight.push(d)?;
+        }
+    }
+
+    /// Delivers what is in flight to `to`, in a shuffled order.
+    fn deliver(borrow mut this, to: borrow mut DtlsConnection, now: u64) -> bool {
+        while (this.inFlight.length > 0) {
+            let at = (this.next() as usize) % this.inFlight.length;
+            let d = this.inFlight.remove(at);
+            match (to.feed(d.view(), now)) {
+                Ok(_) => {},
+                Err(_) => { return false; },
+            }
+        }
+        return true;
+    }
+}
+
+@test
+fn dtlsSurvivesALossyNetwork() -> Result<void, TestFailure> {
+    for (seed in 1u64..13) {
+        let (var client, var server) = dtlsPair()!;
+        var toServer = LossyNetwork { state: seed, inFlight: Vector<Vector<u8>>.create() };
+        var toClient = LossyNetwork { state: seed * 977, inFlight: Vector<Vector<u8>>.create() };
+        var now: u64 = 0;
+        let _ = client.start(now);
+        while (now < 600000 && !(client.connected && server.connected)) {
+            toServer.send(mut client)!;
+            Check.isTrue(toServer.deliver(mut server, now), "the server failed")?;
+            toClient.send(mut server)!;
+            Check.isTrue(toClient.deliver(mut client, now), "the client failed")?;
+            now += 100;
+            let _ = client.tick(now);
+            let _ = server.tick(now);
+        }
+        Check.isTrue(client.connected && server.connected, "connected despite the loss")?;
+        var ck = [0u8; 60];
+        var sk = [0u8; 60];
+        let _ = client.exportKeyingMaterial("EXTRACTOR-dtls_srtp", mut ck[..]);
+        let _ = server.exportKeyingMaterial("EXTRACTOR-dtls_srtp", mut sk[..]);
+        Check.equalBytes(ck[..], sk[..])?;
+    }
+    return Ok();
+}
