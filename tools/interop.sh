@@ -62,6 +62,36 @@ for sigalg in rsa_pss_rsae_sha256 rsa_pss_rsae_sha384 rsa_pss_rsae_sha512; do
 done
 echo "s_client: an RSA certificate, RSA-PSS with SHA-256, SHA-384 and SHA-512"
 
+# ADR 0003 §2.8: TLS 1.2, every suite for either certificate, on either group; the RSA certificate signing the
+# ServerKeyExchange with RSA-PSS and PKCS#1 v1.5; a resumption with a ticket; the refusals.
+for cipher in ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-ECDSA-AES256-GCM-SHA384 ECDHE-ECDSA-CHACHA20-POLY1305; do
+    for group in X25519:P-256 P-256; do
+        echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername localhost -CAfile "$CA" -tls1_2 \
+            -cipher "$cipher" -groups "$group" -verify_return_error 2>&1 | grep -q "TLSv1.2, Cipher is $cipher" \
+            || fail "TLS 1.2: $cipher on $group"
+    done
+done
+for cipher in ECDHE-RSA-AES128-GCM-SHA256 ECDHE-RSA-AES256-GCM-SHA384 ECDHE-RSA-CHACHA20-POLY1305; do
+    for sigalg in rsa_pss_rsae_sha256 rsa_pss_rsae_sha384 rsa_pss_rsae_sha512 RSA+SHA256 RSA+SHA384 RSA+SHA512; do
+        echo | "$OPENSSL" s_client -connect "127.0.0.1:$RSA_PORT" -servername rsa.example.com \
+            -CAfile "$ROOT/tests/vectors/pem/rsa.crt" -verify_return_error -tls1_2 -cipher "$cipher" -sigalgs "$sigalg" \
+            2>&1 | grep -q "TLSv1.2, Cipher is $cipher" || fail "TLS 1.2: $cipher signed with $sigalg"
+    done
+done
+[ "$("$CURL" -s --tlsv1.2 --tls-max 1.2 --http2 --cacert "$CA" "$URL/" -w '%{http_version}')" = "hello over ceetls
+2" ] || fail "curl over TLS 1.2"
+(sleep 1; echo) | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername localhost -tls1_2 -sess_out "$WORK/s12" \
+    >/dev/null 2>&1
+(sleep 1; echo) | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername localhost -tls1_2 -sess_in "$WORK/s12" \
+    2>&1 | grep -q "^Reused, TLSv1.2" || fail "TLS 1.2 resumption"
+echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -fallback_scsv 2>&1 | grep -q "alert number 86" \
+    || fail "TLS_FALLBACK_SCSV gets inappropriate_fallback"
+echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -no_ems 2>&1 | grep -q "alert number 40" \
+    || fail "no extended master secret gets handshake_failure"
+(sleep 1; echo R; sleep 1) | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -msg 2>&1 \
+    | grep -q "warning no_renegotiation" || fail "renegotiation gets no_renegotiation"
+echo "TLS 1.2: every suite and signature, curl, resumption, and the refusals (fallback, no EMS, renegotiation)"
+
 out=$(printf '\026\003\001\000\005\001\000\000\001\000' | nc -w 2 127.0.0.1 "$PORT" | od -An -tx1 | tr -d ' \n')
 [ "$out" = "15030300020232" ] || fail "a truncated ClientHello gets decode_error"
 echo "a truncated ClientHello: decode_error"

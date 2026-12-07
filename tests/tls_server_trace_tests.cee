@@ -93,6 +93,7 @@ fn resumptionServer() -> Arc<ServerConfig> {
     var name = Vector<u8>.create();
     name.extend("server".bytes())!;
     config.replayTicketState = TicketState {
+        tls12Suite: 0,
         suite: CipherSuite.Aes128GcmSha256,
         psk: expandLabel(false, resumptionSecret.view(), "resumption", nst.view()[13..13 + nonceLength]),
         ageAdd: nst.view().readBE<u32>(8),

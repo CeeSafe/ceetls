@@ -55,6 +55,9 @@ enum ServerState {
     ExpectClientCertificate,
     ExpectClientCertificateVerify,
     ExpectFinished,
+    /// TLS 1.2's: the client's ClientKeyExchange, then its ChangeCipherSpec (RFC 5246 §7.3).
+    ExpectClientKeyExchange,
+    ExpectChangeCipherSpec,
     Connected,
     Closed,
 }
@@ -106,6 +109,15 @@ public struct ServerConnection {
     certificateRequested: bool;
     clientChain: Vector<Vector<u8>>; // the client's certificates (DER, the leaf first); its leaf after a resumption
     failure: TlsError?;
+    // TLS 1.2 (server12.cee): the suite's code, the master secret, the server's random, the ECDHE key until the
+    // ClientKeyExchange, and whether a NewSessionTicket goes out.
+    tls12: bool;
+    suite12: u16;
+    master12: [u8; 48];
+    serverRandom: [u8; 32];
+    ephemeral: [u8; 32];
+    ephemeralGroup: u16;
+    issueTicket12: bool;
 
     /// A connection that waits for a ClientHello.
     public fn create(config: Arc<ServerConfig>) -> ServerConnection {
@@ -158,6 +170,13 @@ public struct ServerConnection {
             certificateRequested: false,
             clientChain: Vector<Vector<u8>>.create(),
             failure: null,
+            tls12: false,
+            suite12: 0,
+            master12: [0u8; 48],
+            serverRandom: [0u8; 32],
+            ephemeral: [0u8; 32],
+            ephemeralGroup: 0,
+            issueTicket12: false,
         };
     }
 
@@ -271,6 +290,19 @@ public struct ServerConnection {
     /// The name the client asked for (SNI), empty for none.
     public fn requestedName(borrow this) -> Slice<u8> => this.serverName.view();
 
+    /// The version the handshake agreed: 0x0304 (TLS 1.3) or 0x0303 (TLS 1.2); 0 before one is agreed.
+    public fn version(borrow this) -> u16 {
+        if (this.tls12) {
+            return TLS12;
+        }
+        return match (this.state) {
+            ServerState.ExpectClientHello => 0,
+            ServerState.ExpectSecondClientHello => 0,
+            ServerState.Closed => if (this.writing.isSome()) TLS13 else 0,
+            _ => TLS13,
+        };
+    }
+
     /// Whether the handshake resumed a session with a ticket.
     public fn resumed(borrow this) -> bool => this.pskAccepted;
 
@@ -300,7 +332,7 @@ public struct ServerConnection {
     }
 
     fn sendAlert(borrow mut this, a: AlertDescription) -> Result<void, TlsError> {
-        let level: u8 = if (alertCode(a) == 0) 1 else 2;
+        let level: u8 = if (alertCode(a) == 0 || alertCode(a) == 100) 1 else 2;
         let body = [level, alertCode(a)];
         if (this.writing.isSome()) {
             return this.sealRecord(CONTENT_ALERT, body[..]);
@@ -334,13 +366,16 @@ public struct ServerConnection {
             Some(w) => w.sequence >= KEY_UPDATE_AFTER,
             null => false,
         };
-        if (due && contentType == CONTENT_APPLICATION_DATA) {
+        if (due && contentType == CONTENT_APPLICATION_DATA && !this.tls12) {
             this.updateWriteKeys(false)?;
         }
         return match (borrow mut this.writing) {
             Some(w) => {
                 if (w.exhausted()) {
                     return Err(TlsError.Closed);
+                }
+                if (this.tls12) {
+                    return memory(w.seal12(contentType, body, mut this.output));
                 }
                 memory(w.seal(contentType, body, 0, mut this.output))
             }
@@ -367,7 +402,7 @@ public struct ServerConnection {
             if (this.input[1] != 3) {
                 return Err(TlsError.Alert(AlertDescription.DecodeError));
             }
-            let protected = this.reading.isSome() && contentType == CONTENT_APPLICATION_DATA;
+            let protected = this.reading.isSome() && (contentType == CONTENT_APPLICATION_DATA || this.tls12);
             let limit = if (protected) RECORD_CIPHERTEXT_MAX else RECORD_PLAINTEXT_MAX;
             if (length > limit) {
                 return Err(TlsError.Alert(AlertDescription.RecordOverflow));
@@ -384,6 +419,9 @@ public struct ServerConnection {
     }
 
     fn processRecord(borrow mut this, record: borrow mut Vector<u8>) -> Result<void, TlsError> {
+        if (this.tls12) {
+            return processRecord12(mut this, record);
+        }
         let contentType = record[0];
         if (contentType == CONTENT_CHANGE_CIPHER_SPEC) {
             // Compatibility mode: one byte, 1, between the first ClientHello and the client's Finished (§5).
@@ -533,6 +571,9 @@ public struct ServerConnection {
 
     /// Handles one handshake message; whether it changes the keys the client sends with.
     fn handleMessage(borrow mut this, message: Slice<u8>) -> Result<bool, TlsError> {
+        if (this.tls12) {
+            return handleMessage12(mut this, message);
+        }
         let kind = message[0];
         return match (this.state) {
             ServerState.ExpectClientHello => {
@@ -577,6 +618,8 @@ public struct ServerConnection {
                 this.handleKeyUpdate(message)?;
                 Ok(true)
             }
+            ServerState.ExpectClientKeyExchange => Err(TlsError.Alert(AlertDescription.UnexpectedMessage)),
+            ServerState.ExpectChangeCipherSpec => Err(TlsError.Alert(AlertDescription.UnexpectedMessage)),
             ServerState.Closed => Err(TlsError.Closed),
         };
     }
@@ -588,9 +631,15 @@ public struct ServerConnection {
             Err(ParseError.Alert(a)) => { return Err(TlsError.Alert(a)); }
             Err(ParseError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
         };
+        this.clientRandom = ch.random;
+        if (!ch.offersVersion(TLS13)) {
+            if (retried) {
+                return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // a second ClientHello is TLS 1.3's
+            }
+            return handleClientHello12(mut this, ch, message);
+        }
         let config = this.config.clone();
         let c = config.get();
-        this.clientRandom = ch.random;
 
         // The suite: the server's first that the client offers. After a HelloRetryRequest, the same one.
         var chosen: CipherSuite? = null;
@@ -1072,6 +1121,7 @@ public struct ServerConnection {
                 memory(name.extend(this.serverName.view()))?;
                 let state = TicketState {
                     suite: this.suite,
+                    tls12Suite: 0,
                     psk: expandLabel(this.sha384, this.resumptionSecret.view(), "resumption", nonce[..]),
                     ageAdd: ageAdd,
                     issuedMillis: c.now(),

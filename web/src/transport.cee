@@ -179,8 +179,16 @@ public struct TlsTransport {
         Engine.Client(c) => c.resumed(),
     };
 
-    /// The TLS version agreed: 0x0304 (1.3), or 0 before the handshake.
-    public fn version(borrow this) -> u32 => if (this.handshaken) 0x0304 else 0;
+    /// The TLS version agreed: 0x0304 (1.3) or 0x0303 (1.2), or 0 before the handshake.
+    public fn version(borrow this) -> u32 {
+        if (!this.handshaken) {
+            return 0;
+        }
+        return match (borrow this.engine) {
+            Engine.Server(s) => s.version() as u32,
+            Engine.Client(c) => 0x0304,
+        };
+    }
 
     /// The text of the last TLS failure in `out`; its length (0 when there was none).
     public fn failure(borrow this, out: SliceMut<u8>) -> usize {

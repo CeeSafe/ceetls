@@ -190,6 +190,8 @@ public struct ServerConfig {
     /// the CertificateRequest (RFC 8448 §6 lists fifteen).
     replayClientKey: Vector<Vector<u8>>;
     replayRequestSchemes: Vector<u16>;
+    /// Whether a client without TLS 1.3 may connect with TLS 1.2 (ADR 0003 §2.8).
+    tls12: bool;
 
     /// A server with a P-256 key and its certificate chain (DER, the leaf first).
     public fn withP256(chain: Slice<Vector<u8>>, key: P256PrivateKey) -> Result<ServerConfig, AllocError> {
@@ -318,6 +320,7 @@ public struct ServerConfig {
             clientRoots: TrustStore.create(),
             replayClientKey: Vector<Vector<u8>>.create(),
             replayRequestSchemes: Vector<u16>.create(),
+            tls12: true,
         });
     }
 
@@ -397,6 +400,7 @@ public struct ServerConfig {
             clientRoots: this.clientRoots.copy().ok() ?? { return Err(AllocError.OutOfMemory); },
             replayClientKey: copyAll(this.replayClientKey.view())?,
             replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
+            tls12: this.tls12,
         });
     }
 
@@ -419,6 +423,13 @@ public struct ServerConfig {
             return this.clockMillis;
         }
         return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+
+    /// Whether a client that does not offer TLS 1.3 may connect with TLS 1.2: ECDHE, AES-GCM or ChaCha20-Poly1305,
+    /// and the extended master secret (ADR 0003 §2.8). On at first, as in web_tls; off, such a client is refused with
+    /// protocol_version.
+    public fn setTls12(borrow mut this, on: bool) {
+        this.tls12 = on;
     }
 
     /// Whether connections keep their TLS secrets as key log lines (NSS's format), for `takeKeyLog`: for tests and

@@ -1,0 +1,142 @@
+// The TLS 1.2 server's first flight and refusals (src/tls/server12.cee): a ClientHello without TLS 1.3 gets a TLS
+// 1.2 ServerHello with the downgrade sentinel, the extended master secret and the suite for the certificate's key;
+// a client without the extended master secret, one that fell back, one without the certificate's curve, and any
+// client of a server with TLS 1.2 off are refused. Whole handshakes are in tls12_handshake_tests.cee, against the
+// TLS 1.2 client, and in tools/interop.sh, against OpenSSL.
+
+/// What a test ClientHello leaves out or adds.
+struct Hello12 {
+    suites: Vector<u16>;
+    groups: Vector<u16>;
+    ems: bool;
+    fallback: bool;
+}
+
+fn hello12() -> Hello12 {
+    var suites = Vector<u16>.create();
+    for (s in [0xcca9u16, 0xc02c, 0xc02b, 0xc02f]) {
+        suites.push(s)!;
+    }
+    var groups = Vector<u16>.create();
+    groups.push(GROUP_X25519)!;
+    groups.push(GROUP_SECP256R1)!;
+    return Hello12 { suites: suites, groups: groups, ems: true, fallback: false };
+}
+
+/// A TLS 1.2 ClientHello: no supported_versions, ECDSA and RSA schemes, a request for a ticket.
+fn clientHello12(h: borrow Hello12) -> Vector<u8> {
+    var w = Writer.create();
+    w.u8(1)!;
+    let body = w.open(3)!;
+    w.u16(0x0303)!;
+    for (i in 0..32) {
+        w.u8(truncate<u8>(i))!;
+    }
+    w.u8(0)!;
+    let suites = w.open(2)!;
+    for (s in h.suites.view()) {
+        w.u16(s)!;
+    }
+    if (h.fallback) {
+        w.u16(SCSV_FALLBACK)!;
+    }
+    w.close(suites, 2);
+    w.u8(1)!;
+    w.u8(0)!;
+    let exts = w.open(2)!;
+    w.u16(EXT_SUPPORTED_GROUPS)!;
+    let g = w.open(2)!;
+    let list = w.open(2)!;
+    for (group in h.groups.view()) {
+        w.u16(group)!;
+    }
+    w.close(list, 2);
+    w.close(g, 2);
+    w.u16(EXT_SIGNATURE_ALGORITHMS)!;
+    w.u16(6)!;
+    w.u16(4)!;
+    w.u16(0x0403)!;
+    w.u16(0x0804)!;
+    if (h.ems) {
+        w.u16(EXT_EXTENDED_MASTER_SECRET)!;
+        w.u16(0)!;
+    }
+    w.u16(EXT_SESSION_TICKET)!;
+    w.u16(0)!;
+    w.close(exts, 2);
+    w.close(body, 3);
+    return w.bytes;
+}
+
+/// The server's answer to `hello` as one record's bytes, or its error.
+fn answer12(config: ServerConfig, h: borrow Hello12) -> Result<Vector<u8>, TlsError> {
+    var server = ServerConnection.create(Arc.create(config)!);
+    let hello = clientHello12(h);
+    var record = Vector<u8>.create();
+    record.extend([22u8, 3, 1][..])!;
+    record.push(truncate<u8>(hello.length >> 8))!;
+    record.push(truncate<u8>(hello.length))!;
+    record.extend(hello.view())!;
+    server.feed(record.view())?;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    while (server.pendingOutput() > 0) {
+        let n = server.takeOutput(mut buffer[..]);
+        out.extend(buffer[..n])!;
+    }
+    return Ok(out);
+}
+
+fn refusal12(config: ServerConfig, h: borrow Hello12) -> Result<u8, TestFailure> {
+    return match (answer12(config, h)) {
+        Err(TlsError.Alert(a)) => Ok(alertCode(a)),
+        _ => {
+            Check.fail("the ClientHello was not refused with an alert")?;
+            panic("unreachable");
+        }
+    };
+}
+
+@test
+fn server12FirstFlight() -> Result<void, TestFailure> {
+    let h = hello12();
+    let out = answer12(testConfig(), h).ok() ?? { return Check.fail("the server took the ClientHello"); };
+    // ServerHello in a handshake record, after its 5-byte record header and 4-byte message header.
+    Check.equalU64(out[0] as u64, 22)?;
+    Check.equalU64(out[5] as u64, 2)?;
+    Check.equalU64(out.view().readBE<u16>(9) as u64, 0x0303)?;
+    Check.equalBytes(out.view()[11 + 24..11 + 32], DOWNGRADE_TLS12[..])?;
+    // An empty session ID, then the server's first suite for its P-256 key that the client offers: AES-128-GCM.
+    Check.equalU64(out[43] as u64, 0)?;
+    Check.equalU64(out.view().readBE<u16>(44) as u64, 0xc02b)?;
+    let extsLength = out.view().readBE<u16>(47) as usize;
+    let exts = out.view()[49..49 + extsLength];
+    Check.isTrue(extensionOf(exts, EXT_EXTENDED_MASTER_SECRET).isSome(), "extended_master_secret")?;
+    Check.isTrue(extensionOf(exts, EXT_SESSION_TICKET).isSome(), "session_ticket")?;
+    Check.isTrue(extensionOf(exts, EXT_SUPPORTED_VERSIONS).isNull(), "no supported_versions")?;
+    return Ok();
+}
+
+@test
+fn server12Refusals() -> Result<void, TestFailure> {
+    var noEms = hello12();
+    noEms.ems = false;
+    Check.equalU64(refusal12(testConfig(), noEms)? as u64, 40)?;
+    var fallback = hello12();
+    fallback.fallback = true;
+    Check.equalU64(refusal12(testConfig(), fallback)? as u64, 86)?;
+    // A P-256 certificate for a client that does not list secp256r1.
+    var x25519Only = hello12();
+    x25519Only.groups.clear();
+    x25519Only.groups.push(GROUP_X25519)!;
+    Check.equalU64(refusal12(testConfig(), x25519Only)? as u64, 40)?;
+    // Only RSA suites, for an ECDSA certificate.
+    var rsaOnly = hello12();
+    rsaOnly.suites.clear();
+    rsaOnly.suites.push(0xc02f)!;
+    Check.equalU64(refusal12(testConfig(), rsaOnly)? as u64, 40)?;
+    var off = testConfig();
+    off.setTls12(false);
+    Check.equalU64(refusal12(off, hello12())? as u64, 70)?;
+    return Ok();
+}

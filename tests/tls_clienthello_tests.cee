@@ -142,21 +142,32 @@ fn clientHelloRefusals() -> Result<void, TestFailure> {
     }
     let small = edited(at + 4, 2, [0u8, 63][..], false);
     Check.equalU64(refusal(small.view())? as u64, 47)?;
-    // No supported_versions: TLS 1.2, refused with protocol_version.
+    // No supported_versions: TLS 1.2, which parses, for the server to take or refuse; with an older
+    // legacy_version, refused with protocol_version.
     at = 51;
     while (m.view().readBE<u16>(at) != EXT_SUPPORTED_VERSIONS) {
         at += (m.view().readBE<u16>(at + 2) as usize) + 4;
     }
     let length = (m.view().readBE<u16>(at + 2) as usize) + 4;
-    let old = edited(at, length, [], true);
+    var old = edited(at, length, [], true);
+    let tls12 = parseClientHello(old.view()).ok() ?? { return Check.fail("a TLS 1.2 ClientHello parses"); };
+    Check.isTrue(!tls12.offersVersion(TLS13) && tls12.legacyVersion == 0x0303, "a TLS 1.2 ClientHello")?;
+    old[5] = 2;
     Check.equalU64(refusal(old.view())? as u64, 70)?;
+    // supported_versions without TLS 1.3 or 1.2.
+    let only11 = edited(at + 4, length - 4, [2u8, 3, 2][..], true);
+    Check.equalU64(refusal(only11.view())? as u64, 70)?;
     // A wrong message type.
     var wrongType = joined(m.view(), []);
     wrongType[0] = 2;
     Check.equalU64(refusal(wrongType.view())? as u64, 50)?;
 
-    // Every truncation, with the header's length corrected so that only the body is short: refused, no panic.
+    // Every truncation, with the header's length corrected so that only the body is short: refused, no panic. But
+    // the one that ends after the compression methods (49): a TLS 1.2 ClientHello without extensions, which parses.
     for (cut in 4..m.length) {
+        if (cut == 49) {
+            continue;
+        }
         var short = joined(m.view()[..cut], []);
         let body = cut - 4;
         short[1] = truncate<u8>(body >> 16);

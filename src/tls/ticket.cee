@@ -6,6 +6,8 @@
 // name and the client's certificate (DER, empty for none), each with its length.
 
 const TICKET_VERSION: u8 = 2;
+/// A TLS 1.2 session's ticket: the suite is its TLS 1.2 code, the PSK its 48-byte master secret.
+const TICKET_VERSION_12: u8 = 3;
 const TICKET_OVERHEAD: usize = 12 + 16;
 /// Ties a sealed ticket to this use of the key.
 const TICKET_CONTEXT: StringView = "ceetls ticket";
@@ -19,6 +21,7 @@ const TICKET_CLOCK_SKEW: u64 = 60000;
 /// What a ticket carries: the PSK it resumes with, and what the resumption must match.
 struct TicketState {
     suite: CipherSuite;
+    tls12Suite: u16; // a TLS 1.2 session's suite; 0 for TLS 1.3
     psk: HashValue;
     ageAdd: u32;
     issuedMillis: u64;
@@ -35,6 +38,7 @@ struct TicketState {
         name.extend(this.serverName.view())?;
         return Ok(TicketState {
             suite: this.suite,
+            tls12Suite: this.tls12Suite,
             psk: this.psk.clone(),
             ageAdd: this.ageAdd,
             issuedMillis: this.issuedMillis,
@@ -47,8 +51,13 @@ struct TicketState {
 
     fn encode(borrow this) -> Result<Vector<u8>, AllocError> {
         var w = Writer.create();
-        w.u8(TICKET_VERSION)?;
-        w.u16(suiteCode(this.suite))?;
+        if (this.tls12Suite != 0) {
+            w.u8(TICKET_VERSION_12)?;
+            w.u16(this.tls12Suite)?;
+        } else {
+            w.u8(TICKET_VERSION)?;
+            w.u16(suiteCode(this.suite))?;
+        }
         w.u32(truncate<u32>(this.issuedMillis >> 32))?;
         w.u32(truncate<u32>(this.issuedMillis))?;
         w.u32(this.lifetime)?;
@@ -71,10 +80,19 @@ struct TicketState {
     /// The state in `data`, or null when it is not one this version wrote.
     fn decode(data: Slice<u8>) -> Result<TicketState?, AllocError> {
         var c = Cursor.over(data);
-        if (c.u8(data) != Some(TICKET_VERSION)) {
+        let version = c.u8(data) ?? 0;
+        let code = c.u16(data) ?? 0;
+        var tls12Suite: u16 = 0;
+        var suite = CipherSuite.Aes128GcmSha256;
+        if (version == TICKET_VERSION) {
+            suite = suiteOf(code) ?? { return Ok(null); };
+        } else if (version == TICKET_VERSION_12) {
+            let s = suite12Of(code) ?? { return Ok(null); };
+            suite = s.aead;
+            tls12Suite = code;
+        } else {
             return Ok(null);
         }
-        let suite = suiteOf(c.u16(data) ?? 0) ?? { return Ok(null); };
         let high = c.u32(data) ?? { return Ok(null); };
         let low = c.u32(data) ?? { return Ok(null); };
         let lifetime = c.u32(data) ?? { return Ok(null); };
@@ -83,7 +101,8 @@ struct TicketState {
         let alpn = c.vector(data, 1, 0, 255) ?? { return Ok(null); };
         let name = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
         let peer = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
-        if (!c.finished() || psk.remaining() != (if (suiteUsesSha384(suite)) 48 else 32)) {
+        let pskLength: usize = if (tls12Suite != 0 || suiteUsesSha384(suite)) 48 else 32;
+        if (!c.finished() || psk.remaining() != pskLength) {
             return Ok(null);
         }
         var alpnBytes = Vector<u8>.create();
@@ -92,6 +111,7 @@ struct TicketState {
         nameBytes.extend(data[name.at..name.end])?;
         return Ok(TicketState {
             suite: suite,
+            tls12Suite: tls12Suite,
             psk: HashValue.of(data[psk.at..psk.end]),
             ageAdd: ageAdd,
             issuedMillis: ((high as u64) << 32) | (low as u64),
@@ -156,7 +176,7 @@ fn ticketOf(c: borrow ServerConfig, identity: Slice<u8>) -> Result<TicketState?,
 
 /// Whether a ticket may resume this handshake: the same suite and SNI name, and not expired.
 fn ticketUsable(t: borrow TicketState, suite: CipherSuite, serverName: Slice<u8>, now: u64) -> bool {
-    if (suiteCode(t.suite) != suiteCode(suite) || t.serverName.view() != serverName) {
+    if (t.tls12Suite != 0 || suiteCode(t.suite) != suiteCode(suite) || t.serverName.view() != serverName) {
         return false;
     }
     if (now < t.issuedMillis) {
