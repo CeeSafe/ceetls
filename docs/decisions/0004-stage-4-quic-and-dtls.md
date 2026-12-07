@@ -1,6 +1,6 @@
 # ADR 0004 — Stage 4: QUIC's TLS and DTLS 1.2
 
-**Status:** proposed 2026-12-07. **Builds on:** ADR 0001 (the plan), ADR 0002 (the TLS 1.3 server) and ADR 0003
+**Status:** accepted 2026-12-07 (the owner: "I accept the ADR as written"): §4's five answers as recommended. Proposed the same day. **Builds on:** ADR 0001 (the plan), ADR 0002 (the TLS 1.3 server) and ADR 0003
 (parity with `web_tls`; 3b, TLS 1.2, is PR #4). **Scope:** this repository. CeeSafe.Web and CeeSafeLibs do not
 change in this stage (§2.1); one addition to CeeSafe's lib/std is asked for (§2.5, §4 question 2).
 
@@ -224,4 +224,4 @@ On TLS 1.2's handshake, which PR #4 adds:
 
 ## 6. Progress
 
-- 2026-12-07: proposed, on branch stage-4 (from stage-3b, which is PR #4).
+- 2026-12-07: proposed, on branch stage-4 (from stage-3b, which is PR #4), and accepted. 4a (DTLS) begins.
