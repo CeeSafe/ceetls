@@ -24,12 +24,14 @@ PROGRAM = ROOT / "timing" / "out" / "timing"
 # The TLS targets (ADR 0002 §3.4) are package-private: tools/timing_tls.cee, built with the package's sources.
 TLS_PROGRAM = ROOT / "timing" / "out" / "timing_tls"
 TLS_TARGETS = ["record-open-tag", "record-padding", "finished", "binder", "ticket-open"]
-TARGETS = ["x25519", "p256-ecdh", "p256-sign", "p256-public", "p384-ecdh", "p384-sign", "aead-seal", "aead-open-tag",
+TARGETS = ["x25519", "p256-ecdh", "p256-sign", "p256-public", "p384-ecdh", "p384-sign", "rsa-sign",
+           "rsa-sign-message", "aead-seal", "aead-open-tag",
            "poly1305", "hmac384", "sha384", "hkdf384"] + TLS_TARGETS + ["control"]
 # The positive control leaks on purpose (some 80 ns on a secret bit); the test must find it, or it finds nothing.
 LEAKY = {"control"}
 # Fewer samples for the slow targets.
-SLOW = {"x25519": 4, "p256-ecdh": 10, "p256-sign": 10, "p256-public": 10, "p384-ecdh": 20, "p384-sign": 20}
+SLOW = {"x25519": 4, "p256-ecdh": 10, "p256-sign": 10, "p256-public": 10, "p384-ecdh": 20, "p384-sign": 20,
+        "rsa-sign": 100, "rsa-sign-message": 100}
 THRESHOLD = 4.5
 
 

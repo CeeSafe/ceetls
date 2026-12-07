@@ -15,6 +15,13 @@ const EXT_COOKIE: u16 = 44;
 const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const EXT_KEY_SHARE: u16 = 51;
 const EXT_PADDING: u16 = 21;
+const EXT_EC_POINT_FORMATS: u16 = 11;
+const EXT_EXTENDED_MASTER_SECRET: u16 = 23;
+const EXT_SESSION_TICKET: u16 = 35;
+const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
+/// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 §3.3) and TLS_FALLBACK_SCSV (RFC 7507), signals in the suites.
+const SCSV_RENEGOTIATION: u16 = 0x00ff;
+const SCSV_FALLBACK: u16 = 0x5600;
 
 const TLS13: u16 = 0x0304;
 const GROUP_SECP256R1: u16 = 0x0017;
@@ -58,6 +65,18 @@ struct ClientHello {
     cookie: Vector<u8>;
     hasCookie: bool;
     recordSizeLimit: u16; // 0 when absent
+    /// legacy_version, and whether the compression methods include null.
+    legacyVersion: u16;
+    nullCompression: bool;
+    /// TLS 1.2's: extended_master_secret (RFC 7627), session_ticket (RFC 5077) with its ticket, empty when the
+    /// client asks for a new one, renegotiation_info or its signalling suite (RFC 5746), and whether
+    /// ec_point_formats, when present, lists uncompressed (RFC 8422 §5.1.2).
+    extendedMasterSecret: bool;
+    hasSessionTicket: bool;
+    sessionTicket: Vector<u8>;
+    secureRenegotiation: bool;
+    uncompressedPoints: bool;
+    hasPointFormats: bool;
     /// The bytes a second ClientHello must repeat (§4.1.2): every field after the header, and every extension
     /// in its place but key_share, early_data, cookie, pre_shared_key and padding, which may change.
     unchanging: Vector<u8>;
@@ -85,12 +104,29 @@ struct ClientHello {
         cookie: Vector<u8>.create(),
         hasCookie: false,
         recordSizeLimit: 0,
+        legacyVersion: 0,
+        nullCompression: false,
+        extendedMasterSecret: false,
+        hasSessionTicket: false,
+        sessionTicket: Vector<u8>.create(),
+        secureRenegotiation: false,
+        uncompressedPoints: true,
+        hasPointFormats: false,
         unchanging: Vector<u8>.create(),
     };
 
     fn offersVersion(borrow this, version: u16) -> bool {
         for (v in this.versions.view()) {
             if (v == version) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn offersSuite(borrow this, code: u16) -> bool {
+        for (s in this.suites.view()) {
+            if (s == code) {
                 return true;
             }
         }
@@ -156,12 +192,21 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
     }
     readU16List(message, mut suites, mut ch.suites)?;
     let compression = top.vector(message, 1, 1, 255) ?? { return Err(decodeError()); };
+    ch.legacyVersion = legacyVersion;
+    for (i in compression.at..compression.end) {
+        ch.nullCompression = ch.nullCompression || message[i] == 0;
+    }
+    ch.secureRenegotiation = ch.offersSuite(SCSV_RENEGOTIATION);
     if (top.finished()) {
-        // No extensions: TLS 1.2 or earlier, which this server does not speak.
-        return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
+        // No extensions: TLS 1.2 at most, and without the extended master secret the server requires.
+        if (legacyVersion < 0x0303) {
+            return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
+        }
+        return Ok(ch);
     }
     let fieldsEnd = top.at;
-    var extensions = top.vector(message, 2, 8, 65535) ?? { return Err(decodeError()); };
+    // TLS 1.3 needs at least supported_versions (§4.1.2); a TLS 1.2 hello may have an empty list (RFC 5246 §7.4.1.2).
+    var extensions = top.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
     if (!top.finished()) {
         return Err(decodeError());
     }
@@ -243,6 +288,16 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
                     if (ch.serverName.length > 0) {
                         return Err(illegal()); // RFC 6066 §3: one name of a type
                     }
+                    // A DNS name in ASCII (RFC 6066 §3, an internationalized one as A-labels): letters, digits,
+                    // hyphens and dots, and the underscores some real names carry. No NUL, control or UTF-8 byte.
+                    for (i in name.at..name.end) {
+                        let b = message[i];
+                        let fits = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || (b >= 0x30 && b <= 0x39) ||
+                            b == 0x2d || b == 0x2e || b == 0x5f;
+                        if (!fits) {
+                            return Err(illegal());
+                        }
+                    }
                     ch.serverName = copyOf(message, name)?;
                 }
             }
@@ -271,6 +326,27 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
                 return Err(illegal()); // RFC 8449 §4
             }
             ch.recordSizeLimit = limit;
+        } else if (kind == EXT_EXTENDED_MASTER_SECRET) {
+            ch.extendedMasterSecret = true;
+        } else if (kind == EXT_SESSION_TICKET) {
+            ch.sessionTicket = copyOf(message, body)?;
+            ch.hasSessionTicket = true;
+            body.at = body.end;
+        } else if (kind == EXT_RENEGOTIATION_INFO) {
+            // A first handshake's renegotiated_connection is empty (RFC 5746 §3.6).
+            let previous = body.vector(message, 1, 0, 255) ?? { return Err(decodeError()); };
+            if (!previous.finished()) {
+                return Err(ParseError.Alert(AlertDescription.HandshakeFailure));
+            }
+            ch.secureRenegotiation = true;
+        } else if (kind == EXT_EC_POINT_FORMATS) {
+            let list = body.vector(message, 1, 1, 255) ?? { return Err(decodeError()); };
+            var uncompressed = false;
+            for (i in list.at..list.end) {
+                uncompressed = uncompressed || message[i] == 0;
+            }
+            ch.uncompressedPoints = uncompressed;
+            ch.hasPointFormats = true;
         } else if (kind == EXT_PRE_SHARED_KEY) {
             var identities = body.vector(message, 2, 7, 65535) ?? { return Err(decodeError()); };
             while (!identities.finished()) {
@@ -302,7 +378,14 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
     }
 
     if (!ch.offersVersion(TLS13)) {
-        return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
+        // TLS 1.2 at most: the server decides whether it speaks it. Earlier versions are refused here.
+        if (legacyVersion < 0x0303 || (ch.versions.length > 0 && !ch.offersVersion(0x0303))) {
+            return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
+        }
+        if (!ch.nullCompression) {
+            return Err(illegal());
+        }
+        return Ok(ch);
     }
     // From here the client speaks TLS 1.3, which fixes legacy_version and the compression methods (§4.1.2).
     if (legacyVersion != 0x0303) {

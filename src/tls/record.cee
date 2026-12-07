@@ -1,5 +1,7 @@
 // TLS 1.3's record protection (RFC 8446 §5): each record's AEAD nonce from the IV and sequence number, sealing
-// a TLSInnerPlaintext into an application_data record, and opening one again, padding and all.
+// a TLSInnerPlaintext into an application_data record, and opening one again, padding and all. And TLS 1.2's
+// (RFC 5246 §6.2.3.3): AES-GCM with a 4-byte salt and the sequence number as the explicit nonce (RFC 5288 §3), and
+// ChaCha20-Poly1305 with TLS 1.3's nonce (RFC 7905 §2), the additional data the sequence number and the header.
 
 /// TLS's content types (RFC 8446 §5.1).
 const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
@@ -23,8 +25,31 @@ enum RecordAead {
 /// One direction's protection: its AEAD, IV and next sequence number.
 struct RecordProtection {
     aead: RecordAead;
-    iv: [u8; 12];
+    iv: [u8; 12]; // in TLS 1.2's AES-GCM, the salt and 8 zero bytes: then `nonce` is the salt and the sequence
     sequence: u64;
+    /// TLS 1.2's records: the content type in the header, and AES-GCM's explicit nonce before the ciphertext.
+    tls12: bool;
+    explicitNonce: bool;
+
+    /// TLS 1.2's protection of `suite` with `key` and its fixed IV (4 bytes for AES-GCM, 12 for ChaCha20), from
+    /// sequence number 0.
+    fn create12(suite: CipherSuite, key: Slice<u8>, fixedIv: Slice<u8>) -> RecordProtection {
+        let aead = match (suite) {
+            CipherSuite.Aes128GcmSha256 => RecordAead.Aes128(Aes128Gcm.create(key) ?? { panic("AES-128 key"); }),
+            CipherSuite.Aes256GcmSha384 => RecordAead.Aes256(Aes256Gcm.create(key) ?? { panic("AES-256 key"); }),
+            CipherSuite.ChaCha20Poly1305Sha256 =>
+                RecordAead.ChaCha(ChaCha20Poly1305.create(key) ?? { panic("ChaCha20 key"); }),
+        };
+        var iv = [0u8; 12];
+        iv[..fixedIv.length].copyFrom(fixedIv);
+        let gcm = match (suite) {
+            CipherSuite.ChaCha20Poly1305Sha256 => false,
+            _ => true,
+        };
+        let p = RecordProtection { aead: aead, iv: iv, sequence: 0, tls12: true, explicitNonce: gcm };
+        Secret.wipe(mut iv);
+        return p;
+    }
 
     /// The protection of a traffic secret (its key and IV, RFC 8446 §7.3), from sequence number 0.
     fn create(suite: CipherSuite, secret: Slice<u8>) -> RecordProtection {
@@ -39,7 +64,7 @@ struct RecordProtection {
                 RecordAead.ChaCha(ChaCha20Poly1305.create(key[..]) ?? { panic("ChaCha20 key"); }),
         };
         Secret.wipe(mut key);
-        let p = RecordProtection { aead: aead, iv: iv, sequence: 0 };
+        let p = RecordProtection { aead: aead, iv: iv, sequence: 0, tls12: false, explicitNonce: false };
         Secret.wipe(mut iv);
         return p;
     }
@@ -124,6 +149,81 @@ struct RecordProtection {
         // All padding: content type 0, which no record has, so the caller sends unexpected_message (§5.4).
         let at = last as usize;
         return (body[at], at);
+    }
+
+    /// TLS 1.2's additional data: the sequence number, the content type, the version and the plaintext's length.
+    fn additional12(borrow this, contentType: u8, length: usize) -> [u8; 13] {
+        var a = [0u8; 13];
+        a[..].writeBE(0, this.sequence);
+        a[8] = contentType;
+        a[9] = 3;
+        a[10] = 3;
+        a[11] = truncate<u8>(length >> 8);
+        a[12] = truncate<u8>(length);
+        return a;
+    }
+
+    /// Appends one TLS 1.2 record of `contentType` carrying `data` (at most RECORD_PLAINTEXT_MAX bytes) to `out`.
+    /// The caller checks `exhausted` first.
+    fn seal12(
+        borrow mut this,
+        contentType: u8,
+        data: Slice<u8>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<void, AllocError> {
+        let explicit: usize = if (this.explicitNonce) 8 else 0;
+        let length = explicit + data.length + TAG_LENGTH;
+        out.push(contentType)?;
+        out.push(3)?;
+        out.push(3)?;
+        out.push(truncate<u8>(length >> 8))?;
+        out.push(truncate<u8>(length))?;
+        if (this.explicitNonce) {
+            var e = [0u8; 8];
+            e[..].writeBE(0, this.sequence);
+            out.extend(e[..])?;
+        }
+        let from = out.length;
+        out.extend(data)?;
+        let additional = this.additional12(contentType, data.length);
+        let nonce = this.nonce();
+        let whole = out.viewMut();
+        let tag = match (borrow this.aead) {
+            RecordAead.Aes128(a) => a.seal(nonce, additional[..], mut whole[from..from + data.length]),
+            RecordAead.Aes256(a) => a.seal(nonce, additional[..], mut whole[from..from + data.length]),
+            RecordAead.ChaCha(a) => a.seal(nonce, additional[..], mut whole[from..from + data.length]),
+        };
+        out.extend(tag[..])?;
+        this.sequence += 1;
+        return Ok();
+    }
+
+    /// Opens a TLS 1.2 record in place: `header` is its 5 bytes, `body` what follows. Where the plaintext starts in
+    /// `body` and its length; null when the record is too short or its tag is wrong.
+    fn open12(borrow mut this, header: Slice<u8>, body: SliceMut<u8>) -> (usize, usize)? {
+        let explicit: usize = if (this.explicitNonce) 8 else 0;
+        if (body.length < explicit + TAG_LENGTH || this.exhausted()) {
+            return null;
+        }
+        let length = body.length - explicit - TAG_LENGTH;
+        var tag = [0u8; 16];
+        tag[..].copyFrom(body[explicit + length..]);
+        // AES-GCM's nonce is the salt and the record's own explicit nonce.
+        var nonce = this.nonce();
+        if (this.explicitNonce) {
+            nonce[4..].copyFrom(body[..8]);
+        }
+        let additional = this.additional12(header[0], length);
+        let ok = match (borrow this.aead) {
+            RecordAead.Aes128(a) => a.open(nonce, additional[..], mut body[explicit..explicit + length], tag),
+            RecordAead.Aes256(a) => a.open(nonce, additional[..], mut body[explicit..explicit + length], tag),
+            RecordAead.ChaCha(a) => a.open(nonce, additional[..], mut body[explicit..explicit + length], tag),
+        };
+        if (!ok) {
+            return null;
+        }
+        this.sequence += 1;
+        return (explicit, length);
     }
 
     drop {

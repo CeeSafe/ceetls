@@ -1,0 +1,67 @@
+// RSA certificates in TLS 1.3 (ADR 0003 §2.4): a server with an RSA key signs its CertificateVerify with RSA-PSS,
+// and so does a client with an RSA certificate. The certificate is tests/vectors/pem/rsa.crt, self-signed for
+// rsa.example.com, and trusted as it is; its key is in PKCS#8 (rsa.key) and PKCS#1 (rsa.pkcs1.key).
+
+/// A server with the RSA certificate and `key`.
+fn rsaServer(key: StringView) -> Result<Arc<ServerConfig>, AllocError> {
+    let config = match (ServerConfig.create(PEM_RSA_CRT.bytes(), key.bytes())) {
+        Ok(c) => c,
+        Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the RSA certificate"); }
+    };
+    return Arc.create(config);
+}
+
+/// A client that trusts the RSA certificate.
+fn rsaTrustingClient() -> Result<Arc<ClientConfig>, AllocError> {
+    var config = ClientConfig.create()?;
+    config.clockMillis = 1800000000000; // the interpreter's clock says 2000-01-01
+    match (config.trustPem(PEM_RSA_CRT.bytes())) {
+        Ok(_) => {}
+        Err(CertificateError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the RSA root"); }
+    }
+    return Arc.create(config);
+}
+
+/// A handshake with the RSA server, its key `key`, then an exchange.
+fn rsaServerHandshake(key: StringView) -> Result<void, TestFailure> {
+    var p = pairOf(rsaTrustingClient()!, "rsa.example.com", null, rsaServer(key)!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    Check.isTrue(p.client.isHandshakeDone() && p.server.isHandshakeDone(), "both done")?;
+    let certs = p.client.peerCertificates();
+    Check.equalBytes(certs[0].view(), certificateDerOf(PEM_RSA_CRT).view())?;
+    return exchange(mut p);
+}
+
+@test
+fn rsaServerWithPkcs8Key() -> Result<void, TestFailure> => rsaServerHandshake(PEM_RSA_KEY);
+
+@test
+fn rsaServerWithPkcs1Key() -> Result<void, TestFailure> => rsaServerHandshake(PEM_RSA_PKCS1_KEY);
+
+/// web_tls's server (P-256), requiring a client certificate issued by, or being, the RSA certificate.
+fn rsaRequiringServer() -> Result<Arc<ServerConfig>, AllocError> {
+    var s = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(s) => s,
+        Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the server's certificate"); }
+    };
+    s.clockMillis = 1800000000000;
+    match (s.requireClientCertificates(PEM_RSA_CRT.bytes())) {
+        Ok(_) => {}
+        Err(CertificateError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the client root"); }
+    }
+    return Arc.create(s);
+}
+
+@test
+fn rsaClientCertificate() -> Result<void, TestFailure> {
+    var p = pairOf(certifiedClient(PEM_RSA_CRT, PEM_RSA_PKCS1_KEY)!, "localhost", null, rsaRequiringServer()!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    Check.isTrue(p.client.sentCertificate(), "the client sent its certificate")?;
+    let certs = p.server.peerCertificates();
+    Check.equalBytes(certs[0].view(), certificateDerOf(PEM_RSA_CRT).view())?;
+    return exchange(mut p);
+}

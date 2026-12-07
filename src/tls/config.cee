@@ -3,15 +3,22 @@
 
 /// A certificate chain (DER, the leaf first) and what signs for its leaf: a P-256 key, or, in the trace tests,
 /// a recorded signature.
+/// A certificate's private key: P-256 (ECDSA), or RSA (RSA-PSS, in TLS 1.3).
+enum SigningKey {
+    P256(P256PrivateKey),
+    Rsa(RsaPrivateKey),
+}
+
 struct CertifiedKey {
     chain: Vector<Vector<u8>>;
-    key: P256PrivateKey?;
+    key: SigningKey?;
     replayScheme: u16;
     replaySignature: Vector<u8>;
 
     fn copy(borrow this) -> Result<CertifiedKey, AllocError> {
         let key = match (borrow this.key) {
-            Some(k) => Some(k.duplicate()),
+            Some(SigningKey.P256(k)) => Some(SigningKey.P256(k.duplicate())),
+            Some(SigningKey.Rsa(k)) => Some(SigningKey.Rsa(k.duplicate())),
             null => null,
         };
         return Ok(CertifiedKey {
@@ -27,9 +34,10 @@ struct CertifiedKey {
 public enum TlsSetupError {
     /// No CERTIFICATE block, or a PEM block that does not decode.
     BadPem,
-    /// The key is not a P-256 key in PKCS#8 or SEC 1, or there is not exactly one.
+    /// The key is not a P-256 key in PKCS#8 or SEC 1, nor an RSA key of 2048 to 8192 bits in PKCS#8 or PKCS#1, or
+    /// there is not exactly one.
     UnsupportedKey,
-    /// The leaf is malformed, its key is not P-256, or it is not the key's public key.
+    /// The leaf is malformed, or its key is not the private key's public key.
     BadCertificate,
     /// The name is empty, too long, or not a host name: letters, digits, hyphens and dots, after one leading "*." at
     /// most.
@@ -42,8 +50,9 @@ fn setupMemory<T>(r: Result<T, AllocError>) -> Result<T, TlsSetupError> => match
     Err(_) => Err(TlsSetupError.OutOfMemory),
 };
 
-/// A certificate chain and key from PEM: the chain's CERTIFICATE blocks, the leaf first, and one PRIVATE KEY or
-/// EC PRIVATE KEY block on P-256, whose public key the leaf must carry (ADR 0002 §2.3).
+/// A certificate chain and key from PEM: the chain's CERTIFICATE blocks, the leaf first, and one PRIVATE KEY, EC
+/// PRIVATE KEY or RSA PRIVATE KEY block, on P-256 or RSA, whose public key the leaf must carry (ADR 0002 §2.3,
+/// ADR 0003 §2.4).
 fn certifiedFromPem(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<CertifiedKey, TlsSetupError> {
     var chain = Vector<Vector<u8>>.create();
     if (!setupMemory(pemBlocks(chainPem, "CERTIFICATE", mut chain))? || chain.length == 0) {
@@ -51,29 +60,55 @@ fn certifiedFromPem(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<CertifiedK
     }
     var pkcs8 = Vector<Vector<u8>>.create();
     var sec1 = Vector<Vector<u8>>.create();
+    var pkcs1 = Vector<Vector<u8>>.create();
     let pkcs8Good = setupMemory(pemBlocks(keyPem, "PRIVATE KEY", mut pkcs8))?;
     let sec1Good = setupMemory(pemBlocks(keyPem, "EC PRIVATE KEY", mut sec1))?;
-    var key: P256PrivateKey? = null;
-    if (pkcs8Good && sec1Good && pkcs8.length + sec1.length == 1) {
-        key = if (pkcs8.length == 1) p256KeyFromDer(pkcs8[0].view()) else p256KeyFromDer(sec1[0].view());
+    let pkcs1Good = setupMemory(pemBlocks(keyPem, "RSA PRIVATE KEY", mut pkcs1))?;
+    var key: SigningKey? = null;
+    if (pkcs8Good && sec1Good && pkcs1Good && pkcs8.length + sec1.length + pkcs1.length == 1) {
+        let der = if (pkcs8.length == 1) pkcs8[0].view() else if (sec1.length == 1) sec1[0].view() else pkcs1[0].view();
+        match (p256KeyFromDer(der)) {
+            Some(k) => { key = SigningKey.P256(k); }
+            null => {
+                match (rsaKeyFromDer(der)) {
+                    Some(k) => { key = SigningKey.Rsa(k); }
+                    null => {}
+                }
+            }
+        }
     }
-    for (i in 0..pkcs8.length) {
-        let bytes = pkcs8[i].viewMut();
-        Secret.wipe(mut bytes);
-    }
-    for (i in 0..sec1.length) {
-        let bytes = sec1[i].viewMut();
-        Secret.wipe(mut bytes);
-    }
-    if (!pkcs8Good || !sec1Good) {
+    wipeAll(mut pkcs8);
+    wipeAll(mut sec1);
+    wipeAll(mut pkcs1);
+    if (!pkcs8Good || !sec1Good || !pkcs1Good) {
         return Err(TlsSetupError.BadPem);
     }
     let k = key ?? { return Err(TlsSetupError.UnsupportedKey); };
-    let point = leafPublicKey(chain[0].view()) ?? { return Err(TlsSetupError.BadCertificate); };
-    if (point[..] != k.publicKey().toBytes()[..]) {
+    let matches = match (borrow k) {
+        SigningKey.P256(p) => {
+            let point = leafPublicKey(chain[0].view()) ?? { return Err(TlsSetupError.BadCertificate); };
+            point[..] == p.publicKey().toBytes()[..]
+        }
+        SigningKey.Rsa(r) => {
+            match (Certificate.parse(chain[0].view())) {
+                Ok(leaf) => leaf.matchesRsaKey(r.verifier),
+                Err(CertificateError.OutOfMemory) => { return Err(TlsSetupError.OutOfMemory); }
+                Err(_) => false,
+            }
+        }
+    };
+    if (!matches) {
         return Err(TlsSetupError.BadCertificate);
     }
     return Ok(CertifiedKey { chain: chain, key: k, replayScheme: 0, replaySignature: Vector<u8>.create() });
+}
+
+/// Wipes every block of `blocks`: they held a private key.
+fn wipeAll(blocks: borrow mut Vector<Vector<u8>>) {
+    for (i in 0..blocks.length) {
+        let bytes = blocks[i].viewMut();
+        Secret.wipe(mut bytes);
+    }
 }
 
 /// A name of the SNI table, in lower case: exact, or `*.` and the suffix it covers.
@@ -155,6 +190,8 @@ public struct ServerConfig {
     /// the CertificateRequest (RFC 8448 §6 lists fifteen).
     replayClientKey: Vector<Vector<u8>>;
     replayRequestSchemes: Vector<u16>;
+    /// Whether a client without TLS 1.3 may connect with TLS 1.2 (ADR 0003 §2.8).
+    tls12: bool;
 
     /// A server with a P-256 key and its certificate chain (DER, the leaf first).
     public fn withP256(chain: Slice<Vector<u8>>, key: P256PrivateKey) -> Result<ServerConfig, AllocError> {
@@ -166,7 +203,7 @@ public struct ServerConfig {
         }
         let certified = CertifiedKey {
             chain: copies,
-            key: key,
+            key: SigningKey.P256(key),
             replayScheme: 0,
             replaySignature: Vector<u8>.create(),
         };
@@ -283,6 +320,7 @@ public struct ServerConfig {
             clientRoots: TrustStore.create(),
             replayClientKey: Vector<Vector<u8>>.create(),
             replayRequestSchemes: Vector<u16>.create(),
+            tls12: true,
         });
     }
 
@@ -362,6 +400,7 @@ public struct ServerConfig {
             clientRoots: this.clientRoots.copy().ok() ?? { return Err(AllocError.OutOfMemory); },
             replayClientKey: copyAll(this.replayClientKey.view())?,
             replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
+            tls12: this.tls12,
         });
     }
 
@@ -384,6 +423,13 @@ public struct ServerConfig {
             return this.clockMillis;
         }
         return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+
+    /// Whether a client that does not offer TLS 1.3 may connect with TLS 1.2: ECDHE, AES-GCM or ChaCha20-Poly1305,
+    /// and the extended master secret (ADR 0003 §2.8). On at first, as in web_tls; off, such a client is refused with
+    /// protocol_version.
+    public fn setTls12(borrow mut this, on: bool) {
+        this.tls12 = on;
     }
 
     /// Whether connections keep their TLS secrets as key log lines (NSS's format), for `takeKeyLog`: for tests and

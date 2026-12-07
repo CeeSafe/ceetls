@@ -203,8 +203,8 @@ fn connect(
     // The certificate the configuration serves for the client's name, and the key that signs for it.
     let served = config.get().certificateFor("example.com".bytes());
     let verifier = match (borrow served.key) {
-        Some(k) => k.publicKey(),
-        null => { Check.fail("a replayed key")?; panic("unreachable"); }
+        Some(SigningKey.P256(k)) => k.publicKey(),
+        _ => { Check.fail("a P-256 key")?; panic("unreachable"); }
     };
     let leaf = joined(served.chain[0].view(), []);
     var server = ServerConnection.create(config.clone());

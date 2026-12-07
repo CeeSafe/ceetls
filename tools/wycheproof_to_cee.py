@@ -221,10 +221,34 @@ def rsa(names, pss, out_name, prefix):
     (TESTS / out_name).write_text(header(names) + note + "\n" + "".join(consts) + tests_of(prefix, calls, 10))
 
 
+def rsa_sign(names, out_name, prefix):
+    """RSASSA-PKCS1-v1_5 signing (rsaSignCase): one constant per key, its PKCS#8; the SHA-2 groups only, and keys of
+    2048 bits and more."""
+    consts = []
+    calls = []
+    codes = {"valid": 0, "acceptable": 1, "invalid": 2}
+    for f, name in enumerate(names):
+        data = json.loads((VECTORS / name).read_text())
+        for g, group in enumerate(data["testGroups"]):
+            if group["sha"] not in ("SHA-256", "SHA-384", "SHA-512") or group["keySize"] < 2048:
+                continue
+            sha = int(group["sha"][4:])
+            const = "%s_KEY_%d_%d" % (out_name[len("wycheproof_"):-len(".cee")].upper(), f, g)
+            consts.append('const %s: StringView = "%s";\n' % (const, group["privateKeyPkcs8"]))
+            for t in group["tests"]:
+                expr = 'rsaSignCase(%s, %d, "%s", "%s", %d)' % (const, sha, t["msg"], t["sig"], codes[t["result"]])
+                calls.append((10000 * (f + 1) + t["tcId"], expr))
+    note = ("// Case numbers are 10000 × (the file's place in the list above, from 1) + its tcId. The groups on SHA-1 "
+            "and\n// SHA-224 are left out.\n")
+    # Two cases a test: each signs twice (the key's own check, then the case). Interpreted, a 4096-bit signature
+    # takes some three minutes, and CI's interpreted job allows a test 30.
+    (TESTS / out_name).write_text(header(names) + note + "\n" + "".join(consts) + tests_of(prefix, calls, 2))
+
+
 GENERATED = ["tests/wycheproof_hkdf.cee", "tests/wycheproof_hmac_sha384.cee", "tests/wycheproof_chacha20_poly1305.cee",
              "tests/wycheproof_x25519.cee", "tests/wycheproof_p256.cee",
              "tests/wycheproof_p384.cee", "tests/wycheproof_rsa_pss.cee"] + [
-             "tests/wycheproof_rsa_pkcs1_%d.cee" % bits for bits in RSA_BITS]
+             "tests/wycheproof_rsa_pkcs1_%d.cee" % bits for bits in RSA_BITS] + ["tests/wycheproof_rsa_sign.cee"]
 
 if __name__ == "__main__":
     hkdf()
@@ -238,4 +262,6 @@ if __name__ == "__main__":
         rsa(["rsa_signature_%d_sha%d_test.json" % (bits, sha) for sha in (256, 384, 512)], False,
             "wycheproof_rsa_pkcs1_%d.cee" % bits, "wycheproofRsaPkcs1Rsa%dCases" % bits)
     rsa(RSA_PSS, True, "wycheproof_rsa_pss.cee", "wycheproofRsaPssCases")
+    rsa_sign(["rsa_pkcs1_%d_sig_gen_test.json" % bits for bits in (2048, 3072, 4096)], "wycheproof_rsa_sign.cee",
+             "wycheproofRsaSignCases")
     subprocess.run(["ceesafec", "fmt"] + GENERATED, cwd=ROOT, check=True)

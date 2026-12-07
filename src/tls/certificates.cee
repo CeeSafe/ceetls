@@ -124,28 +124,44 @@ fn writeCertificateMessage(
     return Ok();
 }
 
-/// Appends the CertificateVerify of `certified` (the server's when `server`) to `flight` and to `transcript`: ECDSA
-/// P-256 with SHA-256 for a key, or the recorded signature in the trace tests.
+/// Appends the CertificateVerify of `certified` (the server's when `server`) to `flight` and to `transcript`, under
+/// `scheme` (`signingScheme`'s choice): ECDSA P-256 with SHA-256, RSA-PSS, or the recorded signature in the trace
+/// tests.
 fn writeCertificateVerify(
     flight: borrow mut Writer,
     transcript: borrow mut Transcript,
     certified: borrow CertifiedKey,
     server: bool,
+    scheme: u16,
 ) -> Result<void, TlsError> {
     let start = flight.bytes.length;
     let content = memory(verifyContent(server, transcript.current().view()))?;
     memory(flight.u8(HANDSHAKE_CERTIFICATE_VERIFY))?;
     let cvAt = memory(flight.open(3))?;
-    memory(flight.u16(signingScheme(certified)))?;
+    memory(flight.u16(scheme))?;
     let sig = memory(flight.open(2))?;
     match (borrow certified.key) {
-        Some(key) => {
+        Some(SigningKey.P256(key)) => {
             let raw = key.signSha256(Sha256.of(content.view()));
             var der = [0u8; 72];
             let n = P256.signatureToDer(raw[..], mut der[..]) ?? {
                 return Err(TlsError.Alert(AlertDescription.InternalError));
             };
             memory(flight.put(der[..n]))?;
+        }
+        Some(SigningKey.Rsa(key)) => {
+            let algorithm = verifySchemeAlgorithm(scheme) ?? {
+                return Err(TlsError.Alert(AlertDescription.InternalError));
+            };
+            var digest = [0u8; 64];
+            let empty: Slice<u8> = [];
+            rsaHashOf(algorithm.hash, content.view(), empty, empty, mut digest[..]);
+            let k = key.modulusLength();
+            var signature = [0u8; 1024];
+            if (!key.signPss(algorithm.hash, digest[..rsaHashLength(algorithm.hash)], mut signature[..k])) {
+                return Err(TlsError.Alert(AlertDescription.InternalError));
+            }
+            memory(flight.put(signature[..k]))?;
         }
         null => { memory(flight.put(certified.replaySignature.view()))?; }
     }
@@ -155,9 +171,40 @@ fn writeCertificateVerify(
     return Ok();
 }
 
-/// The scheme `certified` signs with: ECDSA P-256 for a key, the recorded one in the trace tests.
-fn signingScheme(certified: borrow CertifiedKey) -> u16 =>
-    if (certified.key.isSome()) SCHEME_ECDSA_SECP256R1_SHA256 else certified.replayScheme;
+/// RSA's schemes, in the order a signer prefers them: RSA-PSS with an rsaEncryption key (§4.2.3).
+const RSA_SIGNING_SCHEMES: [u16; 3] = [
+    SCHEME_RSA_PSS_RSAE_SHA256,
+    SCHEME_RSA_PSS_RSAE_SHA384,
+    SCHEME_RSA_PSS_RSAE_SHA512,
+];
+
+/// The scheme `certified` signs with, among those the peer `offered`: ECDSA P-256 for a P-256 key, RSA-PSS's first
+/// offered for an RSA key, the recorded one in the trace tests. Null when the peer offers none of them.
+fn signingScheme(certified: borrow CertifiedKey, offered: Slice<u16>) -> u16? {
+    for (scheme in offered) {
+        let fits = match (borrow certified.key) {
+            Some(SigningKey.P256(_)) => scheme == SCHEME_ECDSA_SECP256R1_SHA256,
+            Some(SigningKey.Rsa(_)) => false,
+            null => scheme == certified.replayScheme,
+        };
+        if (fits) {
+            return scheme;
+        }
+    }
+    match (borrow certified.key) {
+        Some(SigningKey.Rsa(_)) => {
+            for (mine in RSA_SIGNING_SCHEMES) {
+                for (scheme in offered) {
+                    if (scheme == mine) {
+                        return mine;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return null;
+}
 
 /// The alert for a refused chain (RFC 8446 §6.2).
 fn chainAlert(e: ChainError) -> AlertDescription => match (e) {

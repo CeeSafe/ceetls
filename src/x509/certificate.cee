@@ -743,6 +743,19 @@ public struct Certificate {
     /// Its public key's kind.
     public fn keyKind(borrow this) -> CertificateKeyKind => this.f.kind;
 
+    /// Whether the certificate's key is the RSA key `key`.
+    fn matchesRsaKey(borrow this, key: borrow RsaPublicKey) -> bool {
+        if (this.f.kind != CertificateKeyKind.Rsa) {
+            return false;
+        }
+        let der = this.bytes.view();
+        let mine = RsaPublicKey.fromComponents(
+            der[this.f.key.start..this.f.key.end],
+            der[this.f.exponent.start..this.f.exponent.end],
+        ) ?? { return false; };
+        return mine.sameAs(key);
+    }
+
     /// Whether `signature` over `message` was made by this certificate's key with `algorithm`.
     fn verifyWith(borrow this, algorithm: borrow SignatureAlgorithm, message: Slice<u8>, signature: Slice<u8>) -> bool {
         let der = this.bytes.view();

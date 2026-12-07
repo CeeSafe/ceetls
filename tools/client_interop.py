@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""ceetls's TLS 1.3 client against OpenSSL's s_server (ADR 0003 §3): every suite on every group, a HelloRetryRequest,
+"""ceetls's client against OpenSSL's s_server (ADR 0003 §3): every suite on every group, a HelloRetryRequest,
 compatibility mode, resumption, ALPN, and an RSA-PSS, a P-256 and a P-384 certificate, then the chains the client
-must refuse. The certificates are made here with OpenSSL. The client is tools/client_interop/, a sans-I/O loop
+must refuse; then TLS 1.2 (§2.8) the same way, and the servers it refuses. The certificates are made here with OpenSSL. The client is tools/client_interop/, a sans-I/O loop
 over its standard input and output; this script owns the sockets and passes the bytes (see its main.cee).
 
     python3 tools/client_interop.py     # needs OpenSSL 3; on macOS, Homebrew's openssl@3
@@ -48,19 +48,20 @@ def make_certificates(work):
                 "-extfile", "leaf.ext", "-out", name + ".pem", cwd=work)
     openssl("x509", "-req", "-in", "p256.csr", "-CA", "other.pem", "-CAkey", "other.key", "-days", "30",
             "-extfile", "leaf.ext", "-out", "stranger.pem", cwd=work)
-    # A client certificate (P-256, clientAuth).
+    # Client certificates (clientAuth): P-256, and RSA-2048 (signed with RSA-PSS, ADR 0003 §2.4).
     (work / "client.ext").write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
                                      "extendedKeyUsage=clientAuth\n")
-    openssl("req", *keys["p256"], "-nodes", "-subj", "/CN=ceetls interop client", "-keyout", "client.key",
-            "-out", "client.csr", cwd=work)
-    openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "30",
-            "-extfile", "client.ext", "-out", "client.pem", cwd=work)
+    for name, key in (("client", keys["p256"]), ("clientrsa", keys["rsa"])):
+        openssl("req", *key, "-nodes", "-subj", "/CN=ceetls interop client", "-keyout", name + ".key",
+                "-out", name + ".csr", cwd=work)
+        openssl("x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "30",
+                "-extfile", "client.ext", "-out", name + ".pem", cwd=work)
 
 
 class Server:
-    def __init__(self, work, cert, key, *extra):
+    def __init__(self, work, cert, key, *extra, version="-tls1_3"):
         self.process = subprocess.Popen(
-            [OPENSSL, "s_server", "-accept", str(PORT), "-cert", cert, "-key", key, "-tls1_3", "-www", *extra],
+            [OPENSSL, "s_server", "-accept", str(PORT), "-cert", cert, "-key", key, version, "-www", *extra],
             cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             try:
@@ -215,6 +216,9 @@ def main():
             status, lines = run_client(ca, certificate=(work / "client.pem").read_text(),
                                        key=(work / "client.key").read_text())
             expect("a client certificate", status == 0 and len(lines) == 1 and "certificate=sent" in lines[0])
+            status, lines = run_client(ca, certificate=(work / "clientrsa.pem").read_text(),
+                                       key=(work / "clientrsa.key").read_text())
+            expect("an RSA client certificate", status == 0 and len(lines) == 1 and "certificate=sent" in lines[0])
             status, lines = run_client(ca, certificate=(work / "client.pem").read_text(),
                                        key=(work / "client.key").read_text(), connections=2)
             expect("a client certificate, then resumption",
@@ -223,6 +227,63 @@ def main():
             expect("no client certificate refused", status != 0)
         finally:
             server.stop()
+
+        # TLS 1.2: every suite on every group for each certificate (signed with RSA-PSS or ECDSA), resumption with
+        # a ticket, ALPN; then the servers refused: no extended master secret, a ServerKeyExchange signed with SHA-1
+        # only, the wrong name.
+        for key in ("rsa", "p256", "p384"):
+            server = Server(work, key + ".pem", key + ".key", version="-tls1_2")
+            try:
+                for suite in SUITES:
+                    for group in ("x25519", "secp256r1", "secp384r1"):
+                        status, lines = run_client(ca, suites=suite, groups=group)
+                        expect("TLS 1.2, %s certificate, %s on %s" % (key, suite, group),
+                               status == 0 and lines == ["connected %s resumed=0 alpn= received=yes version=1.2" % suite])
+                status, lines = run_client(ca, connections=2)
+                expect("TLS 1.2, %s certificate, resumption" % key,
+                       status == 0 and len(lines) == 2 and "resumed=1" in lines[1] and "version=1.2" in lines[1])
+                status, lines = run_client(ca, host="example.com")
+                expect("TLS 1.2, %s certificate, the wrong name refused" % key, status != 0)
+            finally:
+                server.stop()
+        server = Server(work, "p256.pem", "p256.key", "-alpn", "http/1.1", version="-tls1_2")
+        try:
+            status, lines = run_client(ca, alpn="h2,http/1.1")
+            expect("TLS 1.2, ALPN", status == 0 and len(lines) == 1 and "alpn=http/1.1" in lines[0])
+        finally:
+            server.stop()
+        server = Server(work, "rsa.pem", "rsa.key", "-sigalgs", "RSA+SHA256", version="-tls1_2")
+        try:
+            status, lines = run_client(ca)
+            expect("TLS 1.2, RSA PKCS#1 v1.5", status == 0 and len(lines) == 1 and "version=1.2" in lines[0])
+        finally:
+            server.stop()
+        server = Server(work, "p256.pem", "p256.key", "-Verify", "1", "-verify_return_error", "-CAfile", "ca.pem",
+                        version="-tls1_2")
+        try:
+            for client in ("client", "clientrsa"):
+                status, lines = run_client(ca, certificate=(work / (client + ".pem")).read_text(),
+                                           key=(work / (client + ".key")).read_text())
+                expect("TLS 1.2, a %s certificate" % client,
+                       status == 0 and len(lines) == 1 and "certificate=sent" in lines[0] and "version=1.2" in lines[0])
+            status, lines = run_client(ca)
+            expect("TLS 1.2, no client certificate refused", status != 0)
+        finally:
+            server.stop()
+        refusals = [(["-sigalgs", "ECDSA+SHA1", "-cipher", "DEFAULT:@SECLEVEL=0"], "a SHA-1 signature")]
+        # s_server has -no_ems from OpenSSL 3.1 on; Ubuntu 24.04's 3.0 does not (tools/interop.sh says the same).
+        options = subprocess.run([OPENSSL, "s_server", "-help"], capture_output=True, text=True)
+        if "-no_ems" in options.stdout + options.stderr:
+            refusals.insert(0, (["-no_ems"], "no extended master secret"))
+        else:
+            print("skipped: TLS 1.2, no extended master secret refused (this OpenSSL has no -no_ems)")
+        for extra, name in refusals:
+            server = Server(work, "p256.pem", "p256.key", *extra, version="-tls1_2")
+            try:
+                status, lines = run_client(ca)
+                expect("TLS 1.2, %s refused" % name, status != 0)
+            finally:
+                server.stop()
 
         for cert, key, name in (("stranger", "p256", "an unknown issuer"), ("expired", "expired",
                                                                              "an expired certificate")):

@@ -142,21 +142,32 @@ fn clientHelloRefusals() -> Result<void, TestFailure> {
     }
     let small = edited(at + 4, 2, [0u8, 63][..], false);
     Check.equalU64(refusal(small.view())? as u64, 47)?;
-    // No supported_versions: TLS 1.2, refused with protocol_version.
+    // No supported_versions: TLS 1.2, which parses, for the server to take or refuse; with an older
+    // legacy_version, refused with protocol_version.
     at = 51;
     while (m.view().readBE<u16>(at) != EXT_SUPPORTED_VERSIONS) {
         at += (m.view().readBE<u16>(at + 2) as usize) + 4;
     }
     let length = (m.view().readBE<u16>(at + 2) as usize) + 4;
-    let old = edited(at, length, [], true);
+    var old = edited(at, length, [], true);
+    let tls12 = parseClientHello(old.view()).ok() ?? { return Check.fail("a TLS 1.2 ClientHello parses"); };
+    Check.isTrue(!tls12.offersVersion(TLS13) && tls12.legacyVersion == 0x0303, "a TLS 1.2 ClientHello")?;
+    old[5] = 2;
     Check.equalU64(refusal(old.view())? as u64, 70)?;
+    // supported_versions without TLS 1.3 or 1.2.
+    let only11 = edited(at + 4, length - 4, [2u8, 3, 2][..], true);
+    Check.equalU64(refusal(only11.view())? as u64, 70)?;
     // A wrong message type.
     var wrongType = joined(m.view(), []);
     wrongType[0] = 2;
     Check.equalU64(refusal(wrongType.view())? as u64, 50)?;
 
-    // Every truncation, with the header's length corrected so that only the body is short: refused, no panic.
+    // Every truncation, with the header's length corrected so that only the body is short: refused, no panic. But
+    // the one that ends after the compression methods (49): a TLS 1.2 ClientHello without extensions, which parses.
     for (cut in 4..m.length) {
+        if (cut == 49) {
+            continue;
+        }
         var short = joined(m.view()[..cut], []);
         let body = cut - 4;
         short[1] = truncate<u8>(body >> 16);
@@ -164,6 +175,34 @@ fn clientHelloRefusals() -> Result<void, TestFailure> {
         short[3] = truncate<u8>(body);
         let result = parseClientHello(short.view());
         Check.isTrue(result.isErr(), "a truncated ClientHello was accepted")?;
+    }
+    return Ok();
+}
+
+/// The server_name with one byte of "server" replaced: refused unless it fits a DNS name (RFC 6066 §3).
+fn renamed(byte: u8) -> Vector<u8> {
+    let m = trace1(RFC8448_SIMPLE, "client construct a ClientHello", "ClientHello");
+    var at: usize = 0;
+    while (m.view()[at..at + 6] != "server".bytes()) {
+        at += 1;
+    }
+    return edited(at + 2, 1, [byte][..], false);
+}
+
+@test
+fn clientHelloServerNames() -> Result<void, TestFailure> {
+    for (byte in [0u8, 7, 0x1b, 0x20, 0xc3, 0x7f][..]) {
+        let m = renamed(byte);
+        Check.equalU64(refusal(m.view())? as u64, 47)?;
+    }
+    // An empty extensions list parses (RFC 5246 §7.4.1.2), as TLS 1.2.
+    let hello = trace1(RFC8448_SIMPLE, "client construct a ClientHello", "ClientHello");
+    let empty = edited(51, hello.length - 51, [][..], true);
+    let ch = parsed(empty.view())?;
+    Check.isFalse(ch.offersVersion(TLS13), "TLS 1.2")?;
+    for (byte in [0x2du8, 0x5f, 0x41, 0x39][..]) {
+        let m = renamed(byte);
+        let _ = parsed(m.view())?;
     }
     return Ok();
 }

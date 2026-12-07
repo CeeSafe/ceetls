@@ -8,6 +8,27 @@
 
 import ceetls;
 
+/// Two 2048-bit RSA keys (OpenSSL 3's `genpkey`, PKCS#8) for the RSA targets: class 0 signs with the first,
+/// class 1 with the second.
+const RSA_KEY_A: StringView =
+    "308204a4020100028201010095d247bb5643a759006cc26545ada5907de2287b35781b084b825b93c4e80f6bd9aa28f7e431d93981b7711d912750bc03a3be15fb458374c94c70e0346d9b404c296676155139d4f07d319699cefd215709a4c4981d6afbb78e4eae9bca82e44ddbc397717d4fac8fdd500b9a53bc9e9374555fe14d18cb80dd6e2831ddb7785fcc8b38c3252474fda8d98c28932680a8771cf7e2866db4d151e62bd574bd6f81deb70f075918b8cb8b38ee3ab4af6fe24b727ad5f2a2e7359b3093bc23362641390e9e32489d950cfc62ddb37083bb1b5c95fc6f1dacdb8325eb735f85aaffb5614f0d96b73c4509b499ddd70256a621fcf1c4715d43fe07697ef34b066cf7020301000102820100375a32605755b57d5f77cf368550cb8b9fc6afb81da01b34ac5924266b2865922e1ffcf4e11d3da94e708cdd24a4c6e23fe1fe37b6d70ee355ffe4f020cea1fe56653152cd3b6e476af6861ca304e366aef684269220c446eda12916bfbe492fba4848722a5ee6d1d57129c2afa8e256201a69f47b93f566325d1cf6c2bdacabbebd92327aae51fb9a4af75eb25a0f13e51d500c66044377a4bd325096d17a332dd2d68b2d6cbda9584c957e82327de261ae8e3bc431ab802e0aa9891f202f8df8e338d62ba8e932a700c2c81aa4b875032adffa71be367e8f2cf24a4b234e10c50953646dc9a4a32f459db38d8ce943999fe0cfe7aabb70ac1eb6c0cb56843902818100cbc5b6805f838c503e22034602448329b4cc53308669673fbef867942bc28326691e4c518ec3c56fc5685707456284417a200f1a0e7b78555bcc484d66c2dc059af170d3ff8ae31b7b9d13a4ddb76ff0f9062908d42f6f1bdccbe9b3b9b2b1a06a6f6c4afb58dbf77b8824ade1d2a813e27474607214739079ee4dec29d971d302818100bc38a3e4f72d5ee72dfc536d9ef788d584657dfc33bff7f6833f7c197986927f9152f3d93432f721ac1bfdba9912b0434af7cde2a6bceb2262e2fd568e496428d406be8fbc5b33a2327758026c2d1cf2cfd15d6d62d300c9c01751ad3c656526a1c1e423228d58c6e3e1102c365a2fc97b5964cfa257adae6bf0aae7f5bd3dcd0281803bfa53ff711dad3d292ca5be0388dafa79a6f28d83e29e6b5af08ebc442d1aa141ab935726286582c29e358f8452bd0ef0bd62f48e72b5369ab0844f9401a2f55b67d987ecdd9a7f4a612f990551aaf748b5117af1c98c70ad0ab01d20798262ef3120b4e94a7c6459cdf6cddf7c3bd0ae850c841ecffa3bfa47b453e0f589d50281810097212b88176858c16b4d2577e9a27c3e653650f8865ce7af0a27996fa30288f2e12f2819092ebafc5083913198e346a061bba3970fa6b56e40d45df2780139e90685fbd0d1beb130d530ba7c077c19b865618890e23ee66d184e2108e66bcbd23f23be18f00f6a6f185e886bd7a086aa52deae7181bac0fc42335627364ba32902818100b6e6a88ba1ae5145271e00b4ddd89ce02bcd879df73acfb82082e56d7e96278ba68e7af0832a2e44333f91ce8189aa6c60ae74ead00ca70b92aa037c56a079e083f8be6b904cd4181d824ab15ecd689330e5fe174ac509fae27c7e92dea2da47aa6b22ebf82b9f2f3fe79390f78bef4afe1dc8aa83481649a6533ccb216f8cc7";
+const RSA_KEY_B: StringView =
+    "308204a2020100028201010098a42bef62e58fac540de81a01ff10ba5a4e0c3990181e2dbfe8a11ebae409a7f79399a872d83022e90fbd1a1548ff534d7a3dcac85c906daa5a9733a1777f57fb97f5bbf1243d4a1488ec3f1b455f24fe02c5ce586682cfcedc1696a920a24237051c0dcf9f26c85000c04569e5a0f9e775bb8a382be2ba2756cbebac7e1fd1391969a2fe0d1a2a9fcc939d0a1e2f28ab8069907a92d666f21009877bafe130929a145648b665eebd1f99bcecfbdc1bd5535f2c355b49277233a86a88fae56b60e5099df711c126ffb9383a208198efb9f73191682da59e038e71f176cbced3256b4634d0329c7a2d6ddfe2ca712a3d1954f9278751f39613f978c025594b330203010001028201000bb6b83dc15e7c8d6cfb398f45629d9604cd6dd8125c1cca1b556edd3cda632350b733038a4cace500f304400c2cc895f6a17ae724ee75919f911ed407801ecafc5e7257df4438afdc03909db1d4bbb32060761845106e2ecf0bca1aa5c000b3b4253591ef17a23cf266c7053755e294a053edf5c8246b5c7dc85b687feeede20762daef55a538ac118d3897a9b4d230cfeec12633a6c072ae07c75879ea1fa95047d2e32a6d6a14da0e665b327bffe108076504fe1e96e2009b775f41feac3a055d32956b2b47c050a9711d53c08b88858164029cfec85e6edfbac99680095c365755c1d2405afdf0396f642fd5662f5e691a9a349409fdb4e883b13fe4ca8102818100d50f941219e0aa36315ece74ced6c27ee90ef8c297121932d6499c9274c5357c3bebdfa28ee24c95784f349aa8ddc7e878281d445bf59fcc3cb12199a85660ba4934c13a1517eee5a86c9a1e8d90708b95aba0c6edf0e77d896a4eda9c748f9a20042992175dd09a1badf42ef3066b4048c218cefac4c46e18c5ba73ffe4d58f02818100b7675fe80142c8a9416f2774209500df673ffa3075fb8215c7e67516a02acb4abcf7e2b351d30e1a590253456112038537d1d23e04a68f893ff46938eb106250a366da09de23c04a6a13ca036fc23aa9509577118d70dd377488a2353143fabb1286422d099ea453b07548f06b6ce2095710a72afbac79fe80735f995578461d028180478b76a6696826e011ce0b37f028efa0dc33f9d6a6121ec212711f9192829286483cd998e5b01a156b13f5cf257b6be0a5509b1b5461f3aa0a8b54841ba1fdd33037f5d6c2348a35364c59a87ed30ce7e2778282aa6de5de22e1bedeec00bc23fe32479f56175bb0143162b8cd44cf8903a5a1dd071a41f7d27bbb33aeaf320302818054cb3a902d650f1911e3ae3e06825d70ec6fabe093ebc06d098b073f7ab5ce5fb39677fda82b082e2e50e0e706c6295282484407e066919e472f5d26afa7578d28bef8b7ef386043076036d9f7e5b8f1670c738c6df46c92a31238cc970672f9e2caa7f5e2a8b218ef508a747d764ddb3ba1bb68280bca2b5c7ffb070d791a1102818015c4fb10ba5be1fcc07b5eeec08446335ed51a41b238c25a7aeb94b66c56ea0fc4c07435822d7caff2bd439fa0b50de1ff344529a523f692561958a9d93522def3cfc6d404ddae9529c59256271769547336d57e894013713c6684d2e965d1181458a632bd7641038f82ac354c4be0de71579722de6a5d4503824ee0b7ff4ea6";
+
+/// `text`'s hex digits as bytes.
+fn fromHex(text: StringView) -> Vector<u8> {
+    let digits = text.bytes();
+    var out = Vector<u8>.withCapacity(digits.length / 2)!;
+    for (i in 0..digits.length / 2) {
+        var v: u8 = 0;
+        for (d in digits[2 * i..2 * i + 2]) {
+            v = v * 16 + (if (d >= 97) d - 87 else d - 48);
+        }
+        out.push(v)!;
+    }
+    return out;
+}
+
 /// Fills `secret` for the class: all zero but its last byte, 1 (a valid scalar for every target), or random.
 fn prepare(secret: SliceMut<u8>, class: u64) {
     if (class == 0) {
@@ -50,6 +71,9 @@ fn main() -> i32 {
     let p384PeerPublic = p384Peer.publicKey();
     let digest384 = Sha384.of(message[..]);
     let digest = Sha256.of(message[..]);
+    let rsaA = RsaPrivateKey.fromDer(fromHex(RSA_KEY_A).view()) ?? { panic("RSA key A"); };
+    let rsaB = RsaPrivateKey.fromDer(fromHex(RSA_KEY_B).view()) ?? { panic("RSA key B"); };
+    var signature = [0u8; 256];
     let aeadKey = ChaCha20Poly1305.create(message[64..96]) ?? { panic("aead key"); };
     var nonce = [0u8; 12];
     let associated = [7u8; 16];
@@ -134,6 +158,19 @@ fn main() -> i32 {
                 end = Clock.monotonicNanos();
                 sink = fold(sink, s[..]);
             }
+        } else if (target == "rsa-sign") {
+            // The key is the secret: two keys of the same size, the digest fixed.
+            let key = if (class == 0) rsaA else rsaB;
+            start = Clock.monotonicNanos();
+            let ok = key.signPkcs1(RsaHash.Sha256, digest[..], mut signature[..]);
+            end = Clock.monotonicNanos();
+            sink = fold(sink, signature[..]) ^ (if (ok) 1 else 0);
+        } else if (target == "rsa-sign-message") {
+            // One key; the digest fixed (class 0) or the secret's bytes.
+            start = Clock.monotonicNanos();
+            let ok = rsaA.signPkcs1(RsaHash.Sha256, secret[..], mut signature[..]);
+            end = Clock.monotonicNanos();
+            sink = fold(sink, signature[..]) ^ (if (ok) 1 else 0);
         } else if (target == "aead-seal") {
             let aead = ChaCha20Poly1305.create(secret[..]) ?? { panic("aead"); };
             start = Clock.monotonicNanos();
@@ -192,7 +229,7 @@ fn main() -> i32 {
             sink = fold(sink, out[..]);
         } else {
             Console.writeErrorLine(
-                "targets: x25519 p256-ecdh p256-sign p256-public p384-ecdh p384-sign aead-seal aead-open-tag poly1305 hmac384 sha384 hkdf384 control",
+                "targets: x25519 p256-ecdh p256-sign p256-public p384-ecdh p384-sign rsa-sign rsa-sign-message aead-seal aead-open-tag poly1305 hmac384 sha384 hkdf384 control",
             );
             return 2;
         }

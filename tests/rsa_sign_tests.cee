@@ -1,0 +1,78 @@
+// RSA signing beyond Wycheproof's sets (wycheproof_rsa_sign.cee): a 2049-bit key, whose primes (1025 and 1024 bits)
+// have different limb counts and whose PSS encoding is one byte shorter than the modulus; and keys that are refused.
+// The key was made from OpenSSL 3's primes (`openssl prime -generate`). Its PKCS#1 v1.5 signature over SHA-256 of
+// "ceetls" is OpenSSL's (`openssl dgst -sign`), and its PSS signature with the salt 00 01 … 1f was computed
+// independently, in Python, and verified by OpenSSL.
+
+const RSA_2049_PRIVATE: StringView =
+    "308204a3020100028201010162b299be4323e2a2f42874a3529446b577c149ab65c5f14c31fafcf6625daa09de8c9f38939c6610dc2f043ad3123ee971486e1b2ed0e4236a71b33020d581b8e9367538da3e31811dab1539b7f06c505a52266d772082b5b31f1f4ffa52db01ab606b738d49ce318aeff82e8ff394f1438472a642e2a35ed5741d78376cc32e6f486bd290c32bb394918b2f6bdadad2819a6c6990949aa971bb7e2bab649df62598078490401b85e4c8a21ae302661fb790dd6e337a16e2aeb81b6d031fd7c83eed158a6dd7394b94780b41f6e25a8fef9d3211ec00a6dff134f861cce85ae9efb29e0aa9e30cc344c640c968b5e83b7107dfa49fb5456e9a785e044285646d02030100010282010100a57078956deb87024aafb3f799c4df56350d4ab74f390c5b65d493b8b818c7fee276e4ad16ec940eb92494ec7b16bf9152ed5dae00201ec90615126718697da029e6e4b627d56a71b6ccdd919661e5a374fd6c3f12996f5e20b61b7cca5d6b19543e1ce040be7416579fa63ad199e396c4cf3a4aa257e3ab901420cab9cf5919654234f1a0cc83e2424d0e810f4d54f03b10e96383f7981a3c4f8af68b708b31642ee39fdd64c96ca517b20c2f5b3bc189e2bc439b69a35209fdda5c7f21b6be52d2f59a7d850aa3afcfe8ed8dc3a7fcbb737ae5435eb1f8343bd40166889321a8bd4bba990870d7174191fa303ca14225f95a9474700dfcce19a02368bd246102818101848de4d4ed5cbb25f6d2ab33ed6aa851e4d14a0582d202319974a8a6eec91799042fd2f588fa8d043d433500359504dbcb66f2076ec1a77b1339953918233a6e4079ab4e153cae2ece93bb481b2f9a1ba190e5fbeb40cd2c9f200dc2fd8df70dec883f757fa1c0f158d3105a6887680e1760ed09a6f27ea354f9a49fe314355702818100e9b187f6b07af808a3d921a808557f1a09c839debfe1d9820effd273ddd8a37de5d7e492c593155c9de773a3353cc7bb88b3e25edd8868791dce7bcc64aba1b4c36a2a68679d7d704c98548d99a0bf8359c55c28c6e597b76c2d5e6a98ddf5e58f89114486c10bc60fec24e0e109927a56682a6ee528dc87199fd6066f1d75db028180723f5e97952b7d03cead67159fab8ace799f684a728ad98647fedb502a4a0a9c3d74ea6cb3d827faa520cbc6c1fa8d312b7f9b8ebfec451895308b45fc68ef5757b1eec2c8cfcccf8a8239c11bed453cf6a6aa590675495ee3730358e0410bf1962901afc4d584ebf2182d68c7ef78931c20add1f6babaadbfe09f9d3ba1c7850281806e85d2eaddce5a8e2387a67e44eac280fb0d62293210cb80d23d35382d3caf1df4dd25323114fdee5e93bf41fa04b3e5c2a268b63b09af77509c7e3a4d864aa5262288c9f5ef2b0b387e76c6bd58a41aa8134a21d2e774d87fe5f9186b11d6a0ea40861525b21932640767ed9f209ad1171a8eaf01dc5067e8bb8a4a62b4c92f0281802e2c67f8ed9582848026c7782f07068347b8e63ae6a22fbfa0fd254710aa24ff777b60f9e3f24e092b9188f8ad8d64c20bd9a23b28ce31eeabb8cb1ba1f4905d35c909dcfb3d571571a5395709df4d9c381c20ec6cbfaa4c8dfe2ddf49015589a0bee2910c1eff483f5aba6422818c32ee2188580f409263dafa54a700118584";
+const RSA_2049_PKCS1_SIGNATURE: StringView =
+    "0110336d832bd3020f5887b39c27a9c7f690f4a8639ddb9b54945fe3c4fad946d12a12fc424ce35518cbf15f9aaa1c6c525b92e1c25cdde1e671738bfe664f8282f2efb51c1927970fa40d45ea94ae472772ca2bcc9f719c2ae81e4d93b71efd9ac56ce0d93e4b1b8b04ccc787fc4c1fe88c4b73e9bb3f5959036a911f4f4ecfb5d4ac2b47bca1c911f393deeb1ad93481d88384e6e4e4a3c0b2572caca8937eca017d1107a213ec857abd872d9ccea4bdb0c43cb22adcf2e5d21c3bae551450258de476cf59cb6fba252673e777e0b2ae5937a15033d900bb05ae8ae716416b5391c24b7b84fcdbe5a55ba2ee1d16ea6d9fb3b92b80233f4f26bc332cffc1a0d6";
+const RSA_2049_PSS_SIGNATURE: StringView =
+    "00a4afef2a3a66b24c5c56bd1ee93810d38cb1ee000fe318c67702311ceadadb3a0f8bef812af554e55c269082191601250f9b8d9f01b94b583ea43bc7111a2d3274a68b55f4d5ed6210c721819ce4045544ea99373dfd6266a5b67de8636e9fa1fdd24292cac6872f36e4b0a42e6874fa75c88ebbe2168e055b906e586d976c37d2ae91da6522ef8e7bd2a1fe2a5a06200912afdbd1c727299503a3174d962a21258fdd70c296dceb7fcdafe7ca5b836741df151dc81d706e966bd88986ee110df8f9c65c7651a0e927c194dddc2ad402fcc003fee2c41ed730f1023f68dbb6c416aad9b76ee3b6ec51331a754e39dfb958fbcffd3896e8966850c342d90dba3a";
+
+fn rsa2049Private() -> RsaPrivateKey {
+    let der = unhex(RSA_2049_PRIVATE);
+    return rsaKeyFromDer(der.view()) ?? { panic("the key"); };
+}
+
+fn ceetlsDigest() -> [u8; 32] {
+    var h = Sha256.create();
+    h.update("ceetls".bytes());
+    return h.finish();
+}
+
+@test
+fn rsaSignsWithA2049BitKey() -> Result<void, TestFailure> {
+    let key = rsa2049Private();
+    Check.equalU64(key.modulusLength() as u64, 257)?;
+    let digest = ceetlsDigest();
+    var out = [0u8; 257];
+    Check.isTrue(key.signPkcs1(RsaHash.Sha256, digest[..], mut out[..]), "PKCS#1 v1.5")?;
+    Check.equalBytes(out[..], unhex(RSA_2049_PKCS1_SIGNATURE).view())?;
+    var salt = [0u8; 32];
+    for (i in 0..32) {
+        salt[i] = truncate<u8>(i);
+    }
+    Check.isTrue(key.signPssWithSalt(RsaHash.Sha256, digest[..], salt[..], mut out[..]), "PSS")?;
+    Check.equalBytes(out[..], unhex(RSA_2049_PSS_SIGNATURE).view())?;
+    // A random salt: the signature differs, and verifies.
+    var again = [0u8; 257];
+    Check.isTrue(key.signPss(RsaHash.Sha256, digest[..], mut again[..]), "PSS, salted")?;
+    Check.isTrue(again[..] != out[..], "a new salt")?;
+    return Check.isTrue(key.publicKey().verifyPss(RsaHash.Sha256, digest[..], again[..], 32), "it verifies");
+}
+
+@test
+fn rsaSignRefusesWrongLengths() -> Result<void, TestFailure> {
+    let key = rsa2049Private();
+    let digest = ceetlsDigest();
+    var out = [0u8; 257];
+    Check.isTrue(!key.signPkcs1(RsaHash.Sha384, digest[..], mut out[..]), "a digest of another hash")?;
+    var short = [0u8; 256];
+    Check.isTrue(!key.signPkcs1(RsaHash.Sha256, digest[..], mut short[..]), "a short output")?;
+    return Check.isTrue(!key.signPss(RsaHash.Sha256, digest[..31], mut out[..]), "a short digest");
+}
+
+/// Whether the 2049-bit key's DER, with the byte at `at` replaced by `value`, is refused.
+fn rsaKeyRefusedWith(at: usize, value: u8) -> bool {
+    var der = unhex(RSA_2049_PRIVATE);
+    der[at] = value;
+    return rsaKeyFromDer(der.view()).isNull();
+}
+
+@test
+fn rsaRefusesBadPrivateKeys() -> Result<void, TestFailure> {
+    let good = unhex(RSA_2049_PRIVATE);
+    Check.isTrue(rsaKeyFromDer(good.view()).isSome(), "the key itself")?;
+    // The version byte (offset 6): 1 is a multi-prime key.
+    Check.isTrue(rsaKeyRefusedWith(6, 1), "version 1")?;
+    // p's last byte (offset 665), still odd: p·q is not n.
+    Check.isTrue(rsaKeyRefusedWith(665, 0x55), "p·q not n")?;
+    // dP's last byte (offset 928): the test signature does not verify.
+    Check.isTrue(rsaKeyRefusedWith(928, 0x87), "a wrong dP")?;
+    // qInv's last byte (offset 1190): the same.
+    Check.isTrue(rsaKeyRefusedWith(1190, 0x86), "a wrong qInv")?;
+    // Cut short.
+    return Check.isTrue(rsaKeyFromDer(good.view()[..good.length - 1]).isNull(), "cut short");
+}

@@ -1,0 +1,128 @@
+// TLS 1.2 (RFC 5246, ADR 0003 §2.8): its suites, its PRF and the keys it derives. ECDHE only, with ECDSA or RSA
+// certificates, and AEAD ciphers: AES-GCM (RFC 5289) and ChaCha20-Poly1305 (RFC 7905). The extended master secret
+// (RFC 7627) is required.
+
+const TLS12: u16 = 0x0303;
+
+/// A TLS 1.3 server that negotiates TLS 1.2 ends its random with "DOWNGRD" and 01 (RFC 8446 §4.1.3).
+const DOWNGRADE_TLS12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];
+
+/// A TLS 1.2 suite: its AEAD and PRF hash (as the TLS 1.3 suite with the same ones), and whether its certificate is
+/// RSA (else ECDSA).
+struct Suite12 {
+    code: u16;
+    aead: CipherSuite;
+    rsa: bool;
+}
+
+/// The TLS 1.2 suites, ECDSA's then RSA's, each AES-128-GCM, AES-256-GCM, then ChaCha20-Poly1305.
+const SUITES12: [u16; 6] = [0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8];
+
+/// The TLS 1.2 suite of a code, or null.
+fn suite12Of(code: u16) -> Suite12? {
+    let aead = if (code == 0xc02b || code == 0xc02f) CipherSuite.Aes128GcmSha256
+        else if (code == 0xc02c || code == 0xc030) CipherSuite.Aes256GcmSha384
+        else if (code == 0xcca9 || code == 0xcca8) CipherSuite.ChaCha20Poly1305Sha256
+        else { return null; };
+    return Suite12 { code: code, aead: aead, rsa: code == 0xc02f || code == 0xc030 || code == 0xcca8 };
+}
+
+/// The TLS 1.2 suite with `aead` (a TLS 1.3 suite's AEAD and hash) for an RSA or an ECDSA certificate.
+fn suite12For(aead: CipherSuite, rsa: bool) -> u16 => match (aead) {
+    CipherSuite.Aes128GcmSha256 => if (rsa) 0xc02f else 0xc02b,
+    CipherSuite.Aes256GcmSha384 => if (rsa) 0xc030 else 0xc02c,
+    CipherSuite.ChaCha20Poly1305Sha256 => if (rsa) 0xcca8 else 0xcca9,
+};
+
+/// The length of a suite's fixed IV: AES-GCM's 4-byte salt (RFC 5288 §3), ChaCha20's 12 bytes (RFC 7905 §2).
+fn fixedIvLength(aead: CipherSuite) -> usize => match (aead) {
+    CipherSuite.ChaCha20Poly1305Sha256 => 12,
+    _ => 4,
+};
+
+/// TLS 1.2's PRF (RFC 5246 §5): P_SHA256, or P_SHA384 for a suite whose hash is SHA-384, of `secret` over `label`
+/// and the seed `a ‖ b`, filling `out`.
+fn prf12(sha384: bool, secret: Slice<u8>, label: StringView, a: Slice<u8>, b: Slice<u8>, out: SliceMut<u8>) {
+    let size: usize = if (sha384) 48 else 32;
+    // A(1) = HMAC(secret, label ‖ seed); each block HMAC(secret, A(i) ‖ label ‖ seed); A(i + 1) = HMAC(secret, A(i)).
+    var previous = [0u8; 48];
+    prfHmac(sha384, secret, [], label.bytes(), a, b, mut previous[..size]);
+    var at: usize = 0;
+    while (at < out.length) {
+        var block = [0u8; 48];
+        prfHmac(sha384, secret, previous[..size], label.bytes(), a, b, mut block[..size]);
+        let n = if (out.length - at < size) out.length - at else size;
+        out[at..at + n].copyFrom(block[..n]);
+        at += n;
+        var next = [0u8; 48];
+        prfHmac(sha384, secret, previous[..size], [], [], [], mut next[..size]);
+        previous = next;
+        Secret.wipe(mut block);
+        Secret.wipe(mut next);
+    }
+    Secret.wipe(mut previous);
+}
+
+/// HMAC-SHA-256 or HMAC-SHA-384 of `secret` over w ‖ x ‖ y ‖ z, into `out`.
+fn prfHmac(sha384: bool, secret: Slice<u8>, w: Slice<u8>, x: Slice<u8>, y: Slice<u8>, z: Slice<u8>, out: SliceMut<u8>) {
+    if (sha384) {
+        var h = HmacSha384.create(secret);
+        h.update(w);
+        h.update(x);
+        h.update(y);
+        h.update(z);
+        let d = h.finish();
+        out.copyFrom(d[..]);
+    } else {
+        var h = HmacSha256.create(secret);
+        h.update(w);
+        h.update(x);
+        h.update(y);
+        h.update(z);
+        let d = h.finish();
+        out.copyFrom(d[..]);
+    }
+}
+
+/// The extended master secret (RFC 7627 §4): PRF(pre-master secret, "extended master secret", the session hash).
+fn masterSecret12(sha384: bool, preMaster: Slice<u8>, sessionHash: Slice<u8>) -> [u8; 48] {
+    var m = [0u8; 48];
+    prf12(sha384, preMaster, "extended master secret", sessionHash, [], mut m[..]);
+    return m;
+}
+
+/// Finished's verify_data (RFC 5246 §7.4.9): 12 bytes of PRF(master secret, "client finished" or "server finished",
+/// the transcript's hash).
+fn finished12(sha384: bool, master: Slice<u8>, client: bool, transcriptHash: Slice<u8>) -> [u8; 12] {
+    var v = [0u8; 12];
+    prf12(sha384, master, if (client) "client finished" else "server finished", transcriptHash, [], mut v[..]);
+    return v;
+}
+
+/// Both directions' protection from the master secret (RFC 5246 §6.3): the key block is PRF(master secret, "key
+/// expansion", server random ‖ client random), cut into the client's key, the server's key, the client's IV and
+/// the server's IV. (client, server).
+fn keys12(
+    aead: CipherSuite,
+    master: Slice<u8>,
+    clientRandom: Slice<u8>,
+    serverRandom: Slice<u8>,
+) -> (RecordProtection, RecordProtection) {
+    let keyLength = suiteKeyLength(aead);
+    let ivLength = fixedIvLength(aead);
+    var block = [0u8; 88];
+    let total = 2 * keyLength + 2 * ivLength;
+    prf12(suiteUsesSha384(aead), master, "key expansion", serverRandom, clientRandom, mut block[..total]);
+    let client = RecordProtection.create12(
+        aead,
+        block[..keyLength],
+        block[2 * keyLength..2 * keyLength + ivLength],
+    );
+    let server = RecordProtection.create12(
+        aead,
+        block[keyLength..2 * keyLength],
+        block[2 * keyLength + ivLength..total],
+    );
+    Secret.wipe(mut block);
+    return (client, server);
+}

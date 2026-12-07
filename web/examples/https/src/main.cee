@@ -101,11 +101,11 @@ async fn serve(app: App<Site>, listener: borrow Listener, config: TlsConfig) -> 
 
 fn main() {
     let certPath = Process.argument(1) ?? {
-        Console.writeLine("usage: https cert.pem key.pem [port]");
+        Console.writeLine("usage: https cert.pem key.pem [port [client-roots.pem]]");
         Process.exit(2);
     };
     let keyPath = Process.argument(2) ?? {
-        Console.writeLine("usage: https cert.pem key.pem [port]");
+        Console.writeLine("usage: https cert.pem key.pem [port [client-roots.pem]]");
         Process.exit(2);
     };
     let port: u16 = match (Process.argument(3)) {
@@ -119,6 +119,16 @@ fn main() {
             Process.exit(1);
         }
     };
+    // A fourth argument: the roots a client's required certificate must reach (mTLS).
+    match (Process.argument(4)) {
+        Some(roots) => {
+            if (config.requireClientCertificates(fileBytes(roots).view()).isErr()) {
+                Console.writeLine("https: the client roots were refused");
+                Process.exit(1);
+            }
+        }
+        null => {}
+    }
     if (config.setAlpn([Alpn.Http2, Alpn.Http11][..]).isErr()) {
         Console.writeLine("https: ALPN");
         Process.exit(1);

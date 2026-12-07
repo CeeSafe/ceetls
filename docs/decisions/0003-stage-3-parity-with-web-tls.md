@@ -455,3 +455,71 @@ signing carry the risk.
     for the next connection to read. A close is now acknowledged (0xffffffff), and the tool drains to it.
   - The client's Finished is compared with `ConstantTime.equal`, as the server's is, so the branch-free scan
     covers it.
+- 2026-12-07: 3b begins, on branch stage-3b (3a is PR #3). RSA signing (§2.4).
+  - `RsaPrivateKey` (src/crypto/rsa_sign.cee): from RSAPrivateKey (PKCS#1) or PKCS#8, 2048 to 8192 bits.
+    - The private operation is constant time: Montgomery multiplication with a masked final subtraction, and a
+      fixed 4-bit window whose table entry is selected by a scan.
+    - It uses CRT, with the base blinded by r^e and unblinded modulo each prime by r^(p - 2), so no gcd branches.
+    - Every signature is checked with the public key before it is given out.
+    - Both primes use the larger one's limb count, so a 2049-bit key (primes of 1025 and 1024 bits) works.
+    - Loading checks p·q = n and the ranges of dP, dQ and qInv, then signs 2 (unblinded) and verifies it.
+  - `signPkcs1`, and `signPss` with a random salt as long as the digest. The PKCS#1 v1.5 encoding and MGF1 are
+    shared with verification.
+  - TLS 1.3: a certificate's key may be RSA (`PRIVATE KEY`, or `RSA PRIVATE KEY`), on the server and the client.
+    It signs its CertificateVerify with the first of rsa_pss_rsae_sha256, sha384 and sha512 that the peer offers.
+    A P-256 key still signs with ecdsa_secp256r1_sha256.
+  - Tests:
+    - Wycheproof's rsa_pkcs1_{2048,3072,4096}_sig_gen sets: 77 cases on SHA-2, each signature equal byte for
+      byte.
+    - A 2049-bit key: OpenSSL's PKCS#1 v1.5 signature, and a PSS known answer computed apart (Python) and
+      verified by OpenSSL; damaged keys are refused.
+    - TLS: an RSA server (PKCS#8 and PKCS#1 keys) and an RSA client certificate, against ceetls's own client
+      and server.
+    - Interop: `s_client` verifies the server's RSA-PSS under each of the three hashes, and `s_server`
+      verifies an RSA client certificate (44 cases in all).
+  - Constant time:
+    - The timing targets `rsa-sign` (two keys, the digest fixed) and `rsa-sign-message` (one key, the digest
+      fixed or random): |t| 2.03 and 2.78 with 10 000 samples, 2048 bits, arm64.
+    - The scan lists the Montgomery functions and the private operation. Clang's branches there are on limb
+      counts and loop bounds only, and the table scan compiles to `csel`.
+  - A 2048-bit signature takes some 5 to 6 ms, compiled. Interpreted it is slow: some 30 s at 2048 bits and
+    three minutes at 4096. Wycheproof's signing tests run two cases each (some 11 minutes at 4096 bits), and the cases sign with PKCS#1 v1.5 only.
+  - The interpreted run of the 8192-bit verification tests: six exited with status 1 when run six at a time. The
+    one tried alone passed (184 s), so the cause looks like the load, not the code.
+- 2026-12-07: TLS 1.2 (§2.8), server and client: src/tls/tls12.cee, server12.cee and client12.cee, reached from the
+  TLS 1.3 code once the hellos say TLS 1.2.
+  - The record layer: AES-GCM with its 4-byte salt and the sequence number as explicit nonce (RFC 5288), and
+    ChaCha20-Poly1305 with TLS 1.3's nonce (RFC 7905). The PRF is P_SHA256, or P_SHA384 for AES-256-GCM's suites.
+  - The suites: ECDHE-ECDSA and ECDHE-RSA with AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, on x25519,
+    secp256r1 and (the client) secp384r1. The server prefers AES-128-GCM, then AES-256-GCM, then ChaCha20.
+  - Signatures: the server signs its ServerKeyExchange with ECDSA (SHA-256 or SHA-384) or RSA, PSS first, else
+    PKCS#1 v1.5. The client verifies those and P-384's. SHA-1 is neither made nor taken.
+  - The extended master secret is required on both sides (handshake_failure without it). Renegotiation is answered
+    with a no_renegotiation warning. TLS_FALLBACK_SCSV gets inappropriate_fallback.
+  - Tickets (RFC 5077): the server seals the master secret under the TLS 1.3 ticket keys, with a version byte of
+    its own, so neither version resumes the other's. The client keeps them as `TlsSession`s, which it offers in
+    session_ticket with a session ID of its own.
+  - Downgrade protection: the server's random ends with DOWNGRD 01 whenever it speaks TLS 1.2, since it speaks
+    1.3. The client refuses that sentinel, and DOWNGRD 00, with illegal_parameter.
+  - Client certificates (§2.6) in TLS 1.2 as in 1.3.
+    - The server's CertificateRequest lists ECDSA, RSA-PSS and PKCS#1 v1.5 schemes.
+    - The CertificateVerify signs the handshake's messages themselves, which both sides keep until it is sent.
+    - A required certificate that is missing gets handshake_failure, TLS 1.2 having no certificate_required.
+    - Tickets carry the client's leaf, as in TLS 1.3.
+  - The key log has a CLIENT_RANDOM line for a TLS 1.2 connection. `version` gives 0x0303.
+  - `ServerConfig.setTls12` and `ClientConfig.setTls12` turn it off; it is on at first, as in web_tls.
+  - Tests:
+    - The PRF against the RFC 5246 vector posted to the TLS list, and P_SHA384 computed apart (Python).
+    - The client, offering TLS 1.2 alone (a test hook), against the server: every suite, the RSA certificate,
+      resumption, ALPN and the key log. The server's refusals. The client's refusal of the sentinel.
+    - tools/interop.sh: `s_client -tls1_2` on every suite, group and signature scheme, both certificates; curl
+      forced to TLS 1.2; resumption; the fallback, no-EMS and renegotiation refusals.
+    - tools/client_interop.py: `s_server -tls1_2` with RSA, P-256 and P-384 certificates on every suite and group,
+      resumption, ALPN, PKCS#1 v1.5, P-256 and RSA client certificates; servers without the extended master
+      secret or with SHA-1 are refused (84 cases in all).
+    - tools/interop.sh: `s_client` presenting a client certificate to a server that requires one (the https
+      example's fourth argument), in TLS 1.3 and 1.2, and refused without one.
+    - The fuzzers: a whole TLS 1.2 connection, the client's records seeding the server's fuzzer and the server's the
+      client's.
+    - tlsfuzzer's TLS 1.2 scripts, run by hand: three faults found and fixed (ec_point_formats in the ServerHello,
+      server names that are not DNS names, an empty extensions list); the run is in `docs/tlsfuzzer.md`.

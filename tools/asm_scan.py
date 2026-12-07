@@ -59,6 +59,15 @@ DEFAULT = [
     "ceeF_p384ScalarMul",
     "ceeF_p384ToAffine",
     "ceeF_p384EcdsaSign",
+    # RSA signing (ADR 0003 §2.4): Montgomery arithmetic modulo the primes and n, whose loops run over the limb
+    # counts (public), and the private operation.
+    "ceeF_ctReduceOnce",
+    "ceeF_ctMultiply",
+    "ceeM_9CtModulus_mul",
+    "ceeM_9CtModulus_reduceWide",
+    "ceeM_9CtModulus_power",
+    "ceeM_13RsaPrivateKey_half",
+    "ceeM_13RsaPrivateKey_privateOperation",
     # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes.
     "ceeM_16RecordProtection_open",
 ]

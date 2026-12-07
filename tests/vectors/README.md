@@ -41,6 +41,9 @@ themselves, each test naming its RFC and section.
 | `rsa_pss_4096_sha384_mgf1_48_test.json` | 141 | `tests/wycheproof_rsa_pss.cee`: `verifyPss`, with the group's salt length |
 | `rsa_pss_4096_sha512_mgf1_32_test.json` | 177 | `tests/wycheproof_rsa_pss.cee`: `verifyPss`, with the group's salt length |
 | `rsa_pss_4096_sha512_mgf1_64_test.json` | 179 | `tests/wycheproof_rsa_pss.cee`: `verifyPss`, with the group's salt length |
+| `rsa_pkcs1_2048_sig_gen_test.json` | 43 | `tests/wycheproof_rsa_sign.cee`: the 27 cases on SHA-256, SHA-384 and SHA-512, each key loaded from its PKCS#8 and `signPkcs1` giving the signature byte for byte; the groups on SHA-1 and SHA-224 are left out |
+| `rsa_pkcs1_3072_sig_gen_test.json` | 26 | `tests/wycheproof_rsa_sign.cee`: likewise, every case |
+| `rsa_pkcs1_4096_sig_gen_test.json` | 24 | `tests/wycheproof_rsa_sign.cee`: likewise, every case |
 
 The `.cee` tests are generated from the JSON by `python3 tools/wycheproof_to_cee.py`; after updating a file, run it
 and commit both.
@@ -69,7 +72,10 @@ Made for these tests with OpenSSL (LibreSSL 3.3.6); `tools/pem_to_cee.py` turns 
 `tests/pem_vectors.cee`. The private keys are test fixtures, published here on purpose and used nowhere else:
 - P-256 keys a, b and c (a in both SEC 1 and PKCS#8);
 - self-signed certificates for `localhost` (key a), `www.example.com` (key b) and `*.example.com` (key c);
-- keys the server refuses: P-256 with explicit curve parameters, P-384, and RSA.
+- keys the server refuses: P-256 with explicit curve parameters, and P-384;
+- an RSA-2048 key, in PKCS#8 (`rsa.key`) and PKCS#1 (`rsa.pkcs1.key`, OpenSSL 3's `pkey -traditional`), and
+  `rsa.crt`, its self-signed certificate for `rsa.example.com` (OpenSSL 3, SHA-256, serverAuth and clientAuth,
+  valid 2026-12-07 to 2046-12-02), for `tests/tls_rsa_tests.cee` and `tools/interop.sh`.
 
 ## X.509 certificates
 
