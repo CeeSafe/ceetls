@@ -444,3 +444,14 @@ signing carry the risk.
   - CI's fuzz job runs a million inputs of each (timeout 180 minutes). 200 000 of each, seed 11, found nothing:
     the client's run sent alerts 10, 20, 22, 47, 50, 70, 80, 109 and 110, and 1 900 unchanged chains verified.
   - Both fuzzers pass the allocation sweep at 40 inputs, and pass interpreted.
+- 2026-12-07: real servers, by hand (§3). `python3 tools/client_interop.py --real <host>…` runs the client against
+  each host on port 443, trusting the system's roots (macOS's keychain export), on each TLS 1.3 suite and then
+  with a second connection offering the first one's ticket.
+  - letsencrypt.org, www.cloudflare.com, www.google.com and github.com: every suite connected, with the chain
+    checked and the name matched, ALPN http/1.1 chosen, and the response read.
+  - Resumption: Cloudflare and Google resumed. Let's Encrypt sent no ticket, and GitHub declined the one offered,
+    as both do for OpenSSL 3.5's s_client too.
+  - The harness had a race: a server that closes TCP right after its close_notify left an end-of-stream frame
+    for the next connection to read. A close is now acknowledged (0xffffffff), and the tool drains to it.
+  - The client's Finished is compared with `ConstantTime.equal`, as the server's is, so the branch-free scan
+    covers it.

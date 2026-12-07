@@ -4,8 +4,9 @@
 // after the first offers the session of the one before), and optionally a client certificate and its key (PEM).
 //
 // Frames to the harness: a kind byte (1 connect, 2 bytes to send, 3 close), a u32 length, the bytes. Frames from
-// it: a u32 length and the bytes the server sent; a length of 0 is the end of the stream. Each connection sends
-// "GET / HTTP/1.0" (s_server -www answers it) and reads to close_notify or the end, then reports on standard
+// it: a u32 length and the bytes the server sent; a length of 0 is the end of the stream, and 0xffffffff
+// acknowledges a close, after which nothing more of that connection comes. Each connection sends
+// "GET / HTTP/1.0" with its Host (s_server -www answers it) and reads to close_notify or the end, then reports on standard
 // error: "connected <suite> resumed=<0|1> alpn=<name> received=<yes|no>".
 
 import ceetls;
@@ -21,6 +22,29 @@ fn frame(kind: u8, bytes: Slice<u8>) {
 }
 
 /// Reads exactly `into.length` bytes from standard input; false at its end.
+/// After a close frame: skips the frames the harness sent for the connection (its end of stream, say, when the
+/// server closed it after its close_notify) up to the harness's acknowledgement, a length of 0xffffffff.
+fn drainToAcknowledgement() {
+    var lengthBytes = [0u8; 4];
+    var skipped = [0u8; 4096];
+    while (true) {
+        if (!readExactly(mut lengthBytes[..])) {
+            die("the harness ended");
+        }
+        var left = lengthBytes[..].readBE<u32>(0);
+        if (left == 0xffffffff) {
+            return;
+        }
+        while (left > 0) {
+            let n: u32 = if (left < 4096) left else 4096;
+            if (!readExactly(mut skipped[..n as usize])) {
+                die("the harness ended");
+            }
+            left -= n;
+        }
+    }
+}
+
 fn readExactly(into: SliceMut<u8>) -> bool {
     var at: usize = 0;
     while (at < into.length) {
@@ -57,10 +81,21 @@ fn main() {
     if (certificate.length > 0 && config.setCertificate(certificate.bytes(), key.bytes()).isErr()) {
         die("the client certificate");
     }
-    match (config.trustPem(ca.bytes())) {
-        Ok(_) => {}
-        Err(_) => { die("the root"); }
+    // "system": the system's roots, for real servers (client_interop.py --real).
+    if (ca == "system") {
+        if (config.trustSystem().isErr()) {
+            die("the system's roots");
+        }
+    } else {
+        match (config.trustPem(ca.bytes())) {
+            Ok(_) => {}
+            Err(_) => { die("the root"); }
+        }
     }
+    var request = Vector<u8>.create();
+    request.extend("GET / HTTP/1.0\r\nHost: ".bytes())!;
+    request.extend(host.bytes())!;
+    request.extend("\r\nConnection: close\r\n\r\n".bytes())!;
     if (suites.length > 0 && !config.setCipherSuites13(suites)!) {
         die("the suites");
     }
@@ -102,7 +137,7 @@ fn main() {
             }
             if (client.isHandshakeDone() && !requested) {
                 requested = true;
-                if (client.write("GET / HTTP/1.0\r\n\r\n".bytes()).isErr()) {
+                if (client.write(request.view()).isErr()) {
                     die("write");
                 }
                 continue;
@@ -155,6 +190,7 @@ fn main() {
             frame(2, buffer[..n]);
         }
         frame(3, []);
+        drainToAcknowledgement();
         Console.writeError("connected ");
         Console.writeError(suiteName(client.cipherSuite()));
         Console.writeError(if (client.resumed()) " resumed=1" else " resumed=0");

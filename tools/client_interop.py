@@ -85,7 +85,8 @@ def read_exactly(stream, n):
     return data
 
 
-def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=1, certificate="", key=""):
+def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=1, certificate="", key="",
+               address=None):
     """Runs the client: its exit status and the lines it reported."""
     process = subprocess.Popen([str(TOOL / "out" / "client_interop"), ca, host, suites, groups, alpn,
                                 str(connections), certificate, key], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -93,6 +94,14 @@ def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=
     sock = None
     pump = None
     closing = threading.Event()
+    # CLIENT_INTEROP_DUMP=<directory>: each connection's bytes, sent and received, for debugging.
+    dump = os.environ.get("CLIENT_INTEROP_DUMP")
+    count = 0
+
+    def logged(name, data):
+        if dump:
+            with open(os.path.join(dump, f"{count}-{name}.bin"), "ab") as f:
+                f.write(data)
 
     def from_server(s, closed):
         # The server's bytes, then the end of the stream, unless the client closed the connection first: its
@@ -104,6 +113,7 @@ def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=
                 data = b""
             if closed.is_set():
                 return
+            logged("in", data)
             try:
                 process.stdin.write(struct.pack(">I", len(data)) + data)
                 process.stdin.flush()
@@ -119,11 +129,13 @@ def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=
         kind, length = header[0], struct.unpack(">I", header[1:])[0]
         data = read_exactly(process.stdout, length) if length else b""
         if kind == 1:
-            sock = socket.create_connection(("127.0.0.1", PORT))
+            count += 1
+            sock = socket.create_connection(address or ("127.0.0.1", PORT), timeout=20)
             closing = threading.Event()
             pump = threading.Thread(target=from_server, args=(sock, closing), daemon=True)
             pump.start()
         elif kind == 2:
+            logged("out", data)
             try:
                 sock.sendall(data)
             except OSError:
@@ -136,6 +148,8 @@ def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=
                 pass
             pump.join(5)
             sock.close()
+            process.stdin.write(struct.pack(">I", 0xffffffff))
+            process.stdin.flush()
     status = process.wait()
     return status, process.stderr.read().decode().splitlines()
 
@@ -219,5 +233,19 @@ def main():
     return 1 if failures else 0
 
 
+def real(hosts):
+    """By hand, not in CI (ADR 0003 §3): the client against real servers on port 443, trusting the system's roots,
+    on each suite, then resuming."""
+    subprocess.run(["ceesafec", "build"], cwd=TOOL, check=True, capture_output=True)
+    failures = 0
+    for host in hosts:
+        for suites in SUITES + [""]:
+            status, lines = run_client("system", host, suites, "", "http/1.1", 2 if not suites else 1,
+                                       address=(host, 443))
+            print(host, suites or "(every suite, resumed)", "ok" if status == 0 else "FAIL", "; ".join(lines))
+            failures += status != 0
+    return 1 if failures else 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(real(sys.argv[2:]) if sys.argv[1:2] == ["--real"] else main())
