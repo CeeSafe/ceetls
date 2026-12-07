@@ -76,6 +76,7 @@ struct ClientHello {
     sessionTicket: Vector<u8>;
     secureRenegotiation: bool;
     uncompressedPoints: bool;
+    hasPointFormats: bool;
     /// The bytes a second ClientHello must repeat (§4.1.2): every field after the header, and every extension
     /// in its place but key_share, early_data, cookie, pre_shared_key and padding, which may change.
     unchanging: Vector<u8>;
@@ -110,6 +111,7 @@ struct ClientHello {
         sessionTicket: Vector<u8>.create(),
         secureRenegotiation: false,
         uncompressedPoints: true,
+        hasPointFormats: false,
         unchanging: Vector<u8>.create(),
     };
 
@@ -203,7 +205,8 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
         return Ok(ch);
     }
     let fieldsEnd = top.at;
-    var extensions = top.vector(message, 2, 8, 65535) ?? { return Err(decodeError()); };
+    // TLS 1.3 needs at least supported_versions (§4.1.2); a TLS 1.2 hello may have an empty list (RFC 5246 §7.4.1.2).
+    var extensions = top.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
     if (!top.finished()) {
         return Err(decodeError());
     }
@@ -285,6 +288,16 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
                     if (ch.serverName.length > 0) {
                         return Err(illegal()); // RFC 6066 §3: one name of a type
                     }
+                    // A DNS name in ASCII (RFC 6066 §3, an internationalized one as A-labels): letters, digits,
+                    // hyphens and dots, and the underscores some real names carry. No NUL, control or UTF-8 byte.
+                    for (i in name.at..name.end) {
+                        let b = message[i];
+                        let fits = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || (b >= 0x30 && b <= 0x39) ||
+                            b == 0x2d || b == 0x2e || b == 0x5f;
+                        if (!fits) {
+                            return Err(illegal());
+                        }
+                    }
                     ch.serverName = copyOf(message, name)?;
                 }
             }
@@ -333,6 +346,7 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
                 uncompressed = uncompressed || message[i] == 0;
             }
             ch.uncompressedPoints = uncompressed;
+            ch.hasPointFormats = true;
         } else if (kind == EXT_PRE_SHARED_KEY) {
             var identities = body.vector(message, 2, 7, 65535) ?? { return Err(decodeError()); };
             while (!identities.finished()) {

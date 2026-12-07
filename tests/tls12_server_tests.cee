@@ -10,6 +10,7 @@ struct Hello12 {
     groups: Vector<u16>;
     ems: bool;
     fallback: bool;
+    pointFormats: bool;
 }
 
 fn hello12() -> Hello12 {
@@ -20,7 +21,7 @@ fn hello12() -> Hello12 {
     var groups = Vector<u16>.create();
     groups.push(GROUP_X25519)!;
     groups.push(GROUP_SECP256R1)!;
-    return Hello12 { suites: suites, groups: groups, ems: true, fallback: false };
+    return Hello12 { suites: suites, groups: groups, ems: true, fallback: false, pointFormats: false };
 }
 
 /// A TLS 1.2 ClientHello: no supported_versions, ECDSA and RSA schemes, a request for a ticket.
@@ -63,6 +64,12 @@ fn clientHello12(h: borrow Hello12) -> Vector<u8> {
     }
     w.u16(EXT_SESSION_TICKET)!;
     w.u16(0)!;
+    if (h.pointFormats) {
+        w.u16(EXT_EC_POINT_FORMATS)!;
+        w.u16(2)!;
+        w.u8(1)!;
+        w.u8(0)!;
+    }
     w.close(exts, 2);
     w.close(body, 3);
     return w.bytes;
@@ -114,7 +121,16 @@ fn server12FirstFlight() -> Result<void, TestFailure> {
     Check.isTrue(extensionOf(exts, EXT_EXTENDED_MASTER_SECRET).isSome(), "extended_master_secret")?;
     Check.isTrue(extensionOf(exts, EXT_SESSION_TICKET).isSome(), "session_ticket")?;
     Check.isTrue(extensionOf(exts, EXT_SUPPORTED_VERSIONS).isNull(), "no supported_versions")?;
-    return Ok();
+    Check.isTrue(extensionOf(exts, EXT_EC_POINT_FORMATS).isNull(), "no ec_point_formats unasked")?;
+    // A client that lists its point formats gets the server's (RFC 8422 §5.2): uncompressed.
+    var points = hello12();
+    points.pointFormats = true;
+    let answered = answer12(testConfig(), points).ok() ?? { return Check.fail("the server took the ClientHello"); };
+    let length = answered.view().readBE<u16>(47) as usize;
+    let formats = extensionOf(answered.view()[49..49 + length], EXT_EC_POINT_FORMATS) ?? {
+        return Check.fail("ec_point_formats");
+    };
+    return Check.equalBytes(formats.view(), [1u8, 0][..]);
 }
 
 @test

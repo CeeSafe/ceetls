@@ -233,6 +233,13 @@ fn handleClientHello12(
     }
     memory(w.u16(EXT_EXTENDED_MASTER_SECRET))?;
     memory(w.u16(0))?;
+    if (ch.hasPointFormats) {
+        // The formats the server parses, when the client sent its own (RFC 8422 §5.2): uncompressed only.
+        memory(w.u16(EXT_EC_POINT_FORMATS))?;
+        memory(w.u16(2))?;
+        memory(w.u8(1))?;
+        memory(w.u8(0))?;
+    }
     if (s.issueTicket12) {
         memory(w.u16(EXT_SESSION_TICKET))?;
         memory(w.u16(0))?;

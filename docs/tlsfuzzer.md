@@ -82,3 +82,60 @@ Every other failure is something stage 2 does not do, or a script that needs a p
 
 To run it again, the server and tlsfuzzer as above, with the ECDSA change; the scripts' `-x`/`-X` options mark
 the expected failures.
+
+# tlsfuzzer against the stage 3b server, TLS 1.2
+
+ADR 0003 §3 asks for tlsfuzzer's TLS 1.2 scripts to be run once by hand, as above. This is that record.
+
+## The run
+
+- **Date:** 2026-12-07, on macOS, with the same tlsfuzzer (51aad6e) and tlslite-ng (0.9.0b2).
+- **The server:** `web/examples/https` serving `tests/vectors/pem/rsa.crt` with `rsa.key`, so ECDHE-RSA.
+- **The scripts:** the 108 without `tls13`, `timing` or `bleichenbacher` in their names, each given `-d`
+  (ECDHE), `-M` (extended master secret) and `-C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` where it takes them:
+  ```
+  PYTHONPATH=. python scripts/<script>.py -h localhost -p 4433 [-d] [-M] [-C <suite>]
+  ```
+- **One change to the scripts:** with `-d`, most offer only CBC suites, which ceetls does not have. So the ECDHE
+  CBC suites were made their GCM ones:
+  ```
+  perl -pi -e 's/TLS_ECDHE_(ECDSA|RSA)_WITH_AES_128_CBC_SHA\b/TLS_ECDHE_$1_WITH_AES_128_GCM_SHA256/g' tlsfuzzer/_apps/test_*.py
+  ```
+
+## What it found, and what changed
+
+| Script | What the server did | What it does now |
+|---|---|---|
+| ecdhe-rsa-key-exchange-with-bad-messages, point-extension | sent no ec_point_formats in its ServerHello when the client sent one | sends its own, uncompressed only (RFC 8422 §5.2) |
+| invalid-server-name-extension | took a server name with a NUL, a control byte, an escape or UTF-8 | illegal_parameter: a DNS name is ASCII letters, digits, hyphens, dots and underscores (RFC 6066 §3) |
+| empty-extensions, ecdhe-rsa-key-exchange, openssl-3712 | decode_error for an empty extensions list, which TLS 1.3 forbids | takes it as a TLS 1.2 hello (RFC 5246 §7.4.1.2) |
+
+Each is tested in `tls_clienthello_tests.cee` or `tls12_server_tests.cee`.
+
+## The final run
+
+23 scripts pass in full:
+
+> ccs, connection-abort (150), conversation, cve-2004-0079, cve-2016-6309, early-application-data,
+> ecdhe-rsa-key-exchange-with-bad-messages, fuzzed-ciphertext (338), hello-request-by-client,
+> interleaved-CKE-with-CCS, invalid-client-hello-w-record-overflow (502), invalid-compression-methods,
+> invalid-content-type, message-skipping, no-heartbeat, no-mlkem-in-old-tls, sslv2-connection and the four
+> sslv2-force-cipher scripts (refused), version-numbers, zero-length-data.
+
+invalid-server-name-extension passes 15 of 16, signature-algorithms 270 of 276, extensions 255 of 292,
+truncating-of-client-hello 177 of 180. Every other failure is something ceetls does not do, by ADR 0003:
+
+| Not in ceetls | What the server answers | Scripts |
+|---|---|---|
+| RSA key exchange, DHE, CBC, CCM, export and SSLv3 suites | handshake_failure | most probes of the scripts that offer no ECDHE-AEAD suite: aesccm, chacha20 and x25519 without `-d`, dhe-*, ffdhe-*, fuzzed-MAC/padding, atypical-padding, lucky13, cve-2016-2107, encrypt-then-mac, export-ciphers-rejected, invalid-rsa-key-exchange-messages, truncating-of-kRSA-client-key-exchange |
+| A handshake without the extended master secret | handshake_failure | the scripts without `-M`, and EMS's own "no EMS" probes |
+| TLS 1.0, 1.1, SSLv3 and SSLv2-format hellos | protocol_version | serverhello-random, downgrade-protection (3, 1) and (3, 2), version-negotiation, SSLv3-padding, sslv2hello-protocol, fallback-scsv's TLS 1.1 probes |
+| Session-ID resumption (tickets only) | a full handshake | sessionID-resumption, alpn-negotiation's and EMS's resumption probes |
+| Renegotiation | warning no_renegotiation, or handshake_failure for one without renegotiation_info | renegotiation-*, legacy-renegotiation, sig-algs-renegotiation-resumption, the renegotiation probes of alpn-negotiation, session-ticket-resumption and EMS |
+| SHA-1 signatures, RSA-PSS keys | handshake_failure | signature-algorithms' SHA-1 probes, sig-algs' rsa_pss_pss probes |
+| Heartbeat, OCSP stapling, record_size_limit in 1.2 | ignores the extension | heartbeat, ocsp-stapling, record-size-limit |
+| ClientHellos over 64 KiB | unexpected_message | large-hello, large-number-of-extensions (16375), client-hello-max-size, truncating-of-client-hello's pads of 64 KiB and more, signature-algorithms' 32 740 schemes |
+| An unrecognized_name alert for an unknown name: the one certificate is served for any name | its ServerHello | invalid-server-name-extension's "incorrect SNI" |
+
+Some need a particular server or client: lengths (an echo server), certificate-* and *-in-certificate-verify
+(a client key, `-k` and `-c`).

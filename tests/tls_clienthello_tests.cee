@@ -178,3 +178,31 @@ fn clientHelloRefusals() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// The server_name with one byte of "server" replaced: refused unless it fits a DNS name (RFC 6066 §3).
+fn renamed(byte: u8) -> Vector<u8> {
+    let m = trace1(RFC8448_SIMPLE, "client construct a ClientHello", "ClientHello");
+    var at: usize = 0;
+    while (m.view()[at..at + 6] != "server".bytes()) {
+        at += 1;
+    }
+    return edited(at + 2, 1, [byte][..], false);
+}
+
+@test
+fn clientHelloServerNames() -> Result<void, TestFailure> {
+    for (byte in [0u8, 7, 0x1b, 0x20, 0xc3, 0x7f][..]) {
+        let m = renamed(byte);
+        Check.equalU64(refusal(m.view())? as u64, 47)?;
+    }
+    // An empty extensions list parses (RFC 5246 §7.4.1.2), as TLS 1.2.
+    let hello = trace1(RFC8448_SIMPLE, "client construct a ClientHello", "ClientHello");
+    let empty = edited(51, hello.length - 51, [][..], true);
+    let ch = parsed(empty.view())?;
+    Check.isFalse(ch.offersVersion(TLS13), "TLS 1.2")?;
+    for (byte in [0x2du8, 0x5f, 0x41, 0x39][..]) {
+        let m = renamed(byte);
+        let _ = parsed(m.view())?;
+    }
+    return Ok();
+}
