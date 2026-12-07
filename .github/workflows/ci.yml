@@ -26,8 +26,9 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Stage 3's tests made the allocation sweep longer than 30 minutes on Ubuntu's runners.
-    timeout-minutes: 90
+    # Stage 3's tests made the allocation sweep longer than 30 minutes on Ubuntu's runners, and one test at a time
+    # it passed 90 minutes: it runs a test per processor.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +55,7 @@ jobs:
       - name: Tests, compiled
         run: ceesafec test --deny-warnings
       - name: Allocation sweep
-        run: ceesafec test --sweep alloc
+        run: ceesafec test --sweep alloc --jobs "$(nproc)"
       - name: ceetls_web, web_tls's tests (ADR 0003 §2.1)
         run: cd web && ceesafec test --deny-warnings
 

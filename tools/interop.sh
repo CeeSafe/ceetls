@@ -86,8 +86,14 @@ done
     2>&1 | grep -q "^Reused, TLSv1.2" || fail "TLS 1.2 resumption"
 echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -fallback_scsv 2>&1 | grep -q "alert number 86" \
     || fail "TLS_FALLBACK_SCSV gets inappropriate_fallback"
-echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -no_ems 2>&1 | grep -q "alert number 40" \
-    || fail "no extended master secret gets handshake_failure"
+# s_client has -no_ems from OpenSSL 3.1 on; Ubuntu 24.04's 3.0 does not, and the unit tests and tlsfuzzer cover it.
+if "$OPENSSL" s_client -help 2>&1 | grep -q -- "-no_ems"; then
+    NO_EMS=$(echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -no_ems 2>&1)
+    echo "$NO_EMS" | grep -q "alert number 40" \
+        || { echo "$NO_EMS" | tail -20; fail "no extended master secret gets handshake_failure"; }
+else
+    echo "skipped: $("$OPENSSL" version) has no -no_ems"
+fi
 (sleep 1; echo R; sleep 1) | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -msg 2>&1 \
     | grep -q "warning no_renegotiation" || fail "renegotiation gets no_renegotiation"
 echo "TLS 1.2: every suite and signature, curl, resumption, and the refusals (fallback, no EMS, renegotiation)"
