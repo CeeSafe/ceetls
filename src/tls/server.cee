@@ -581,7 +581,7 @@ public struct ServerConnection {
                     return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
                 }
                 this.handleClientHello(message)?;
-                Ok(true)
+                Ok(!this.tls12)
             }
             ServerState.ExpectSecondClientHello => {
                 if (kind != HANDSHAKE_CLIENT_HELLO) {

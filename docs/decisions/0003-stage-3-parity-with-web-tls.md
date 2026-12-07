@@ -486,3 +486,29 @@ signing carry the risk.
     three minutes at 4096. Wycheproof's signing tests run two cases each (some 11 minutes at 4096 bits), and the cases sign with PKCS#1 v1.5 only.
   - The interpreted run of the 8192-bit verification tests: six exited with status 1 when run six at a time. The
     one tried alone passed (184 s), so the cause looks like the load, not the code.
+- 2026-12-07: TLS 1.2 (§2.8), server and client: src/tls/tls12.cee, server12.cee and client12.cee, reached from the
+  TLS 1.3 code once the hellos say TLS 1.2.
+  - The record layer: AES-GCM with its 4-byte salt and the sequence number as explicit nonce (RFC 5288), and
+    ChaCha20-Poly1305 with TLS 1.3's nonce (RFC 7905). The PRF is P_SHA256, or P_SHA384 for AES-256-GCM's suites.
+  - The suites: ECDHE-ECDSA and ECDHE-RSA with AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, on x25519,
+    secp256r1 and (the client) secp384r1. The server prefers AES-128-GCM, then AES-256-GCM, then ChaCha20.
+  - Signatures: the server signs its ServerKeyExchange with ECDSA (SHA-256 or SHA-384) or RSA, PSS first, else
+    PKCS#1 v1.5. The client verifies those and P-384's. SHA-1 is neither made nor taken.
+  - The extended master secret is required on both sides (handshake_failure without it). Renegotiation is answered
+    with a no_renegotiation warning. TLS_FALLBACK_SCSV gets inappropriate_fallback.
+  - Tickets (RFC 5077): the server seals the master secret under the TLS 1.3 ticket keys, with a version byte of
+    its own, so neither version resumes the other's. The client keeps them as `TlsSession`s, which it offers in
+    session_ticket with a session ID of its own.
+  - Downgrade protection: the server's random ends with DOWNGRD 01 whenever it speaks TLS 1.2, since it speaks
+    1.3. The client refuses that sentinel, and DOWNGRD 00, with illegal_parameter.
+  - The key log has a CLIENT_RANDOM line for a TLS 1.2 connection. `version` gives 0x0303.
+  - `ServerConfig.setTls12` and `ClientConfig.setTls12` turn it off; it is on at first, as in web_tls.
+  - Tests:
+    - The PRF against the RFC 5246 vector posted to the TLS list, and P_SHA384 computed apart (Python).
+    - The client, offering TLS 1.2 alone (a test hook), against the server: every suite, the RSA certificate,
+      resumption, ALPN and the key log. The server's refusals. The client's refusal of the sentinel.
+    - tools/interop.sh: `s_client -tls1_2` on every suite, group and signature scheme, both certificates; curl
+      forced to TLS 1.2; resumption; the fallback, no-EMS and renegotiation refusals.
+    - tools/client_interop.py: `s_server -tls1_2` with RSA, P-256 and P-384 certificates on every suite and group,
+      resumption, ALPN, PKCS#1 v1.5; servers without the extended master secret or with SHA-1 are refused
+      (81 cases in all).

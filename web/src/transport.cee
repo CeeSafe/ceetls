@@ -186,7 +186,7 @@ public struct TlsTransport {
         }
         return match (borrow this.engine) {
             Engine.Server(s) => s.version() as u32,
-            Engine.Client(c) => 0x0304,
+            Engine.Client(c) => c.version() as u32,
         };
     }
 
