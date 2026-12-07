@@ -1,0 +1,41 @@
+// Test certificates, copied from web_tls/tests/certs.cee, which tools/make_test_certs.py generates (test material
+// only): a test CA, and a "localhost" server certificate it signed. Package tests cannot share files.
+import ceetls;
+
+fn caPem() -> StringView =>
+    "-----BEGIN CERTIFICATE-----\nMIIBozCCAUmgAwIBAgIUCqZrJK/N9rPAhHqiF/qnjwAcNKkwCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTQ2VlU2FmZS5XZWIgdGVzdCBDQTAgFw0yNjAxMDEwMDAwMDBa\nGA8yMTI2MDEwMTAwMDAwMFowHjEcMBoGA1UEAwwTQ2VlU2FmZS5XZWIgdGVzdCBD\nQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFN99D9NeZ2aSt7wzN1sU+NkpioX\nIV1ZTvOCzM0CnzBhZ+X+HH4LN2EMbVTv7z4/xhZupealgKrGcvJ1+kBlLA+jYzBh\nMB0GA1UdDgQWBBTjGaEnyEhN73iGPW156m6ixl5vLTAfBgNVHSMEGDAWgBTjGaEn\nyEhN73iGPW156m6ixl5vLTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB\nBjAKBggqhkjOPQQDAgNIADBFAiEAmGypdO+AX5Z6VCxPHbAnZsyYE5bZ7Itvkb+Z\nndUY6c4CIGMjR+QeDwgFrGJ9ir2tGgu+oF4bJpFX/MzL+P65ppjb\n-----END CERTIFICATE-----\n";
+
+fn serverPem() -> StringView =>
+    "-----BEGIN CERTIFICATE-----\nMIIBzTCCAXOgAwIBAgIGAN6pyS11MAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME0Nl\nZVNhZmUuV2ViIHRlc3QgQ0EwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAw\nMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABP3lU4b3KG2a/nI9EXA/nNZ2vtUs91CNL/Orxi/0pdxv/rSkpSWtPH9V3rpF\nkmacWuuHcSMXsZfIA3RPY2uJtwujgaQwgaEwDAYDVR0TAQH/BAIwADAOBgNVHQ8B\nAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwLAYDVR0RBCUwI4IJbG9jYWxo\nb3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMB0GA1UdDgQWBBSekWRbOvq80xB+\ne5aIMiT1hTeUATAfBgNVHSMEGDAWgBTjGaEnyEhN73iGPW156m6ixl5vLTAKBggq\nhkjOPQQDAgNIADBFAiBOIzZDgvenGaJDatHxhBt0TCma1MMur5LpiiW4ALQ8QgIh\nAINg0bfOamQ3W3XvAyyZkH4fGen88+R4mMRk1m/GFR8H\n-----END CERTIFICATE-----\n";
+
+fn serverKey() -> StringView =>
+    "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNhWtwPxQh7qNo8T+\nxaQAxx43jPVCf2cm0qAAt1CBa+ehRANCAAT95VOG9yhtmv5yPRFwP5zWdr7VLPdQ\njS/zq8Yv9KXcb/60pKUlrTx/Vd66RZJmnFrrh3EjF7GXyAN0T2NribcL\n-----END PRIVATE KEY-----\n";
+
+/// A client context whose ClientHello spans two datagrams, as web_quic's does over OpenSSL 3.5, whose X25519MLKEM768
+/// key share makes it about 1.3 KB: ceetls has no ML-KEM, so five ALPN names of 250 bytes follow `h3` instead. The
+/// tests of a ClientHello in parts need it (held.cee, token.cee); the server chooses h3.
+fn longHelloClient() -> Result<QuicTls, TestFailure> {
+    var config = match (ClientConfig.create()) {
+        Ok(c) => c,
+        Err(_) => { return Err(TestFailure.create("out of memory")); }
+    };
+    match (config.trustPem(caPem().bytes())) {
+        Ok(_) => {}
+        Err(_) => { return Err(TestFailure.create("the test CA")); }
+    }
+    var filler = [0u8; 250];
+    for (i in 0..filler.length) {
+        filler[i] = 0x61; // 'a'
+    }
+    let name = StringView.fromUtf8(filler[..]) ?? { return Err(TestFailure.create("the filler name")); };
+    let protocols = ["h3", name, name, name, name, name];
+    match (config.setAlpn(protocols[..])) {
+        Ok(true) => {}
+        _ => { return Err(TestFailure.create("the ALPN list")); }
+    }
+    config.setQuicEarlyData(true);
+    return match (Arc.create(config)) {
+        Ok(c) => Ok(QuicTls.ofClientConfig(c)),
+        Err(_) => Err(TestFailure.create("out of memory")),
+    };
+}

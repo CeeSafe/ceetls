@@ -307,3 +307,25 @@ On TLS 1.2's handshake, which PR #4 adds:
     - a replay, both to the same configuration and to a copy;
     - another context, 0-RTT off, a stale ticket, and a HelloRetryRequest;
     - a client that does not offer it.
+- 2026-12-08: 4b's third step, the ngtcp2 backend and `ceetls_quic` (§2.4), in `quic/`:
+  - **Vendored:** `tools/vendor_ngtcp2.py --from <CeeSafeLibs>` copies ngtcp2 1.26.0 (its lib and the crypto
+    library's shared.c), checking the tarball's SHA-256 in CeeSafeLibs' README, and writes `quic/upstream/README.md`
+    with each file's SHA-256, the wrappers in `quic/c/vendor`, and the manifest's `c` list. There is no OpenSSL.
+  - **Backend** (`quic/c/ceetls_crypto.c`): ngtcp2's crypto interface, over CeeSafe exports in `quic/src/tls.cee`.
+    The AEADs, header protection, HKDF and random bytes come from lib/std. The handshake goes to the core's
+    `feedHandshake`. Each connection's TLS is an entry on the heap, which its `QuicConnection` owns. The C knows the
+    entry by its address, so there is no shared table and no lock. A static `Mutex` would panic under the allocation
+    sweep, since it allocates its lock at first use.
+  - **Transport parameters:** TLS needs them at the ClientHello, but ngtcp2 completes a server's only at the
+    Handshake key. The backend encodes a server's early, adding the two fields ngtcp2 adds later: its first
+    connection ID and the client's chosen version. When ngtcp2 hands them over, the two encodings must match.
+  - **ceetls_quic:** web_quic's CeeSafe code and shim (CeeSafe.Web `packages/web_quic`), with the TLS half
+    replaced. `QuicTls` holds `ceetls_web`'s configurations (`TlsConfig.serverConfiguration`,
+    `clientConfiguration`, `keyLogFile`). A ticket is `TlsSession.encode` plus ngtcp2's 0-RTT transport
+    parameters. The key log is written from the TLS step.
+  - **Core additions:** `TlsSession.encode`, `decode` and `disallowEarlyData`; `ClientConfig.copy`; each
+    `QuicSecret` carries its suite.
+  - **Tests:** web_quic's 25 tests, unchanged except where OpenSSL showed:
+    - the version test;
+    - the tests of a ClientHello in two datagrams. These use a client whose ALPN list is long, standing in for
+      OpenSSL's X25519MLKEM768 key share.

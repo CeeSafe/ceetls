@@ -405,3 +405,33 @@ fn quicEarlyDataRefusals() -> Result<void, TestFailure> {
     let p = quicPair(Arc.create(plain)!, other, Arc.create(earlyServerConfig()!)!)!;
     return Check.isTrue(!p.client.earlyDataOffered(), "not offered");
 }
+
+@test
+fn quicSessionBytes() -> Result<void, TestFailure> {
+    // A session kept as bytes resumes, with 0-RTT, from a copied client configuration.
+    let client = earlyClientConfig()!;
+    let server = Arc.create(earlyServerConfig()!)!;
+    let session = earlySession(client.clone(), server.clone())?;
+    let bytes = session.encode()!;
+    let back = TlsSession.decode(bytes.view())! ?? { return Check.fail("the bytes did not decode"); };
+    Check.isTrue(back.allowsEarlyData(), "0-RTT kept")?;
+    Check.equalBytes(back.transportParameters(), QUIC_SERVER_PARAMETERS[..])?;
+    Check.equalBytes(back.alpn(), "h3".bytes())?;
+    Check.equalBytes(back.encode()!.view(), bytes.view())?;
+    let copied = Arc.create(client.get().copy()!)!;
+    var p = quicPair(copied, back, server)!;
+    let early = p.client.takeQuicSecret() ?? { return Check.fail("no 0-RTT secret"); };
+    Check.isTrue(match (early.suite) { CipherSuite.Aes128GcmSha256 => true, _ => false }, "the session's suite")?;
+    Check.isTrue(quicPumped(mut p), "the resumption")?;
+    Check.isTrue(p.server.resumed() && p.server.earlyDataAccepted(), "resumed with 0-RTT")?;
+
+    // What `encode` did not write: nothing, a cut, another version, a byte more.
+    Check.isTrue(TlsSession.decode([][..])!.isNull(), "empty")?;
+    Check.isTrue(TlsSession.decode(bytes.view()[..bytes.length - 1])!.isNull(), "cut")?;
+    var other = copyBytes(bytes.view())!;
+    other[0] = 2;
+    Check.isTrue(TlsSession.decode(other.view())!.isNull(), "another version")?;
+    var longer = copyBytes(bytes.view())!;
+    longer.push(0)!;
+    return Check.isTrue(TlsSession.decode(longer.view())!.isNull(), "a byte more");
+}

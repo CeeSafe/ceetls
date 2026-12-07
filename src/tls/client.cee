@@ -21,6 +21,9 @@ const CLIENT_HANDSHAKE_MESSAGE_MAX: usize = 131072;
 /// How many tickets a connection keeps.
 const CLIENT_SESSIONS_MAX: usize = 4;
 
+/// `TlsSession.encode`'s format, version 1.
+const SESSION_ENCODING: u8 = 1;
+
 /// A ticket the server issued, and what resuming with it needs (RFC 8446 §4.6.1). It is consumed by the connection
 /// that offers it, so that it is used once (§C.4).
 public struct TlsSession {
@@ -43,6 +46,11 @@ public struct TlsSession {
 
     /// Whether its ticket allows 0-RTT (QUIC's, `ClientConfig.setQuicEarlyData`).
     public fn allowsEarlyData(borrow this) -> bool => this.maxEarlyData != 0;
+
+    /// Resumes without 0-RTT from now on: for a QUIC client whose remembered transport parameters cannot be used.
+    public fn disallowEarlyData(borrow mut this) {
+        this.maxEarlyData = 0;
+    }
 
     /// QUIC: the server's transport parameters when the ticket came, which 0-RTT remembers (RFC 9000 §7.4.1); empty
     /// over TCP.
@@ -71,6 +79,73 @@ public struct TlsSession {
             maxEarlyData: this.maxEarlyData,
             quicParameters: parameters,
         });
+    }
+
+    /// The session as bytes, to keep for a later connection (`decode`): it holds the PSK, so the bytes are as secret
+    /// as the connection's keys.
+    public fn encode(borrow this) -> Result<Vector<u8>, AllocError> {
+        var w = Writer.create();
+        w.u8(SESSION_ENCODING)?;
+        w.u16(suiteCode(this.suite))?;
+        w.u16(this.tls12Suite)?;
+        let psk = w.open(1)?;
+        w.put(this.psk.view())?;
+        w.close(psk, 1);
+        let ticket = w.open(2)?;
+        w.put(this.ticket.view())?;
+        w.close(ticket, 2);
+        w.u32(this.ageAdd)?;
+        w.u32(truncate<u32>(this.receivedMillis >> 32))?;
+        w.u32(truncate<u32>(this.receivedMillis))?;
+        w.u32(this.lifetime)?;
+        let name = w.open(2)?;
+        w.put(this.serverName.view())?;
+        w.close(name, 2);
+        let protocol = w.open(1)?;
+        w.put(this.protocol.view())?;
+        w.close(protocol, 1);
+        w.u32(this.maxEarlyData)?;
+        let parameters = w.open(2)?;
+        w.put(this.quicParameters.view())?;
+        w.close(parameters, 2);
+        return Ok(w.bytes);
+    }
+
+    /// A session `encode` wrote, or null for bytes it did not write.
+    public fn decode(bytes: Slice<u8>) -> Result<TlsSession?, AllocError> {
+        var c = Cursor.over(bytes);
+        if ((c.u8(bytes) ?? 0) != SESSION_ENCODING) {
+            return Ok(null);
+        }
+        let suite = suiteOf(c.u16(bytes) ?? 0) ?? { return Ok(null); };
+        let tls12Suite = c.u16(bytes) ?? { return Ok(null); };
+        let psk = c.vector(bytes, 1, 32, 48) ?? { return Ok(null); };
+        let ticket = c.vector(bytes, 2, 1, 65535) ?? { return Ok(null); };
+        let ageAdd = c.u32(bytes) ?? { return Ok(null); };
+        let high = c.u32(bytes) ?? { return Ok(null); };
+        let low = c.u32(bytes) ?? { return Ok(null); };
+        let lifetime = c.u32(bytes) ?? { return Ok(null); };
+        let name = c.vector(bytes, 2, 0, 65535) ?? { return Ok(null); };
+        let protocol = c.vector(bytes, 1, 0, 255) ?? { return Ok(null); };
+        let maxEarlyData = c.u32(bytes) ?? { return Ok(null); };
+        let parameters = c.vector(bytes, 2, 0, 65535) ?? { return Ok(null); };
+        let pskLength: usize = if (tls12Suite != 0 || suiteUsesSha384(suite)) 48 else 32;
+        if (!c.finished() || psk.remaining() != pskLength || lifetime > TICKET_LIFETIME_MAX) {
+            return Ok(null);
+        }
+        return Ok(Some(TlsSession {
+            suite: suite,
+            tls12Suite: tls12Suite,
+            psk: HashValue.of(bytes[psk.at..psk.end]),
+            ticket: copyBytes(bytes[ticket.at..ticket.end])?,
+            ageAdd: ageAdd,
+            receivedMillis: ((high as u64) << 32) | (low as u64),
+            lifetime: lifetime,
+            serverName: copyBytes(bytes[name.at..name.end])?,
+            protocol: copyBytes(bytes[protocol.at..protocol.end])?,
+            maxEarlyData: maxEarlyData,
+            quicParameters: copyBytes(bytes[parameters.at..parameters.end])?,
+        }));
     }
 
     /// Whether it may still be offered at `nowMillis`.
@@ -241,6 +316,35 @@ public struct ClientConfig {
     /// run twice belongs in it.
     public fn setQuicEarlyData(borrow mut this, on: bool) {
         this.earlyData = on;
+    }
+
+    /// A copy, to change while connections go on sharing the original: the same roots, settings and certificate.
+    public fn copy(borrow this) -> Result<ClientConfig, AllocError> {
+        var suites = Vector<CipherSuite>.create();
+        for (suite in this.suites.view()) {
+            suites.push(suite)?;
+        }
+        let certificate = match (borrow this.certificate) {
+            Some(k) => Some(k.copy()?),
+            null => null,
+        };
+        return Ok(ClientConfig {
+            roots: this.roots.copy().ok() ?? { return Err(AllocError.OutOfMemory); },
+            alpn: copyAll(this.alpn.view())?,
+            suites: suites,
+            shareGroups: copyU16(this.shareGroups.view())?,
+            offeredGroups: copyU16(this.offeredGroups.view())?,
+            compatibility: this.compatibility,
+            keyLogging: this.keyLogging,
+            clockMillis: this.clockMillis,
+            replayEntropy: copyBytes(this.replayEntropy.view())?,
+            replayHellos: copyAll(this.replayHellos.view())?,
+            replayServerKey: copyAll(this.replayServerKey.view())?,
+            certificate: certificate,
+            tls12: this.tls12,
+            offer13: this.offer13,
+            earlyData: this.earlyData,
+        });
     }
 
     /// Turns middlebox compatibility mode (RFC 8446 §D.4) on, the default, or off.
@@ -1219,7 +1323,11 @@ public struct ClientConnection {
             let binder = this.binderOf(hello.view()[..binderAt - 3])?;
             hello.viewMut()[binderAt..].copyFrom(binder.view());
             if (this.earlyOffered && !this.retried) {
-                // The 0-RTT secret, over the ClientHello (RFC 8446 §7.1).
+                // The 0-RTT secret, over the ClientHello (RFC 8446 §7.1), with the session's suite.
+                let earlySuite = match (borrow this.session) {
+                    Some(s) => s.suite,
+                    null => { return Err(TlsError.Alert(AlertDescription.InternalError)); }
+                };
                 let secret = match (borrow this.session) {
                     Some(s) => {
                         let sha384 = suiteUsesSha384(s.suite);
@@ -1234,7 +1342,7 @@ public struct ClientConnection {
                     let mine = this.clientRandom;
                     logKey(mut this.keyLog, "CLIENT_EARLY_TRAFFIC_SECRET", mine[..], secret.view())?;
                 }
-                memory(this.quic.install(1, true, secret.view()))?;
+                memory(this.quic.install(1, true, earlySuite, secret.view()))?;
             }
         }
         this.offered.clear();
@@ -1380,8 +1488,8 @@ public struct ClientConnection {
         }
         this.reading = RecordProtection.create(this.suite, this.serverHandshakeSecret.view());
         if (this.quic.on) {
-            memory(this.quic.install(2, false, this.serverHandshakeSecret.view()))?;
-            memory(this.quic.install(2, true, this.clientHandshakeSecret.view()))?;
+            memory(this.quic.install(2, false, this.suite, this.serverHandshakeSecret.view()))?;
+            memory(this.quic.install(2, true, this.suite, this.clientHandshakeSecret.view()))?;
         }
         this.state = ClientState.ExpectEncryptedExtensions;
         return Ok();
@@ -1624,8 +1732,8 @@ public struct ClientConnection {
         }
         this.reading = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
         if (this.quic.on) {
-            memory(this.quic.install(3, false, this.serverTrafficSecret.view()))?;
-            memory(this.quic.install(2, true, this.clientHandshakeSecret.view()))?; // given at the ServerHello
+            memory(this.quic.install(3, false, this.suite, this.serverTrafficSecret.view()))?;
+            memory(this.quic.install(2, true, this.suite, this.clientHandshakeSecret.view()))?; // given at the ServerHello
         }
 
         // The client's flight: its Certificate (and CertificateVerify) when one was asked for, then its Finished, under its handshake
@@ -1664,7 +1772,7 @@ public struct ClientConnection {
         this.resumptionSecret = this.schedule.derive("res master", this.transcript.current().view());
         this.writing = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
         if (this.quic.on) {
-            memory(this.quic.install(3, true, this.clientTrafficSecret.view()))?;
+            memory(this.quic.install(3, true, this.suite, this.clientTrafficSecret.view()))?;
         }
         this.state = ClientState.Connected;
         this.handshakeTotal = 0;

@@ -1,6 +1,6 @@
 // ceetls_web (ADR 0003 §2.1): web_tls's public API over ceetls, with no OpenSSL. The type names, functions and errors
 // are web_tls's, so that an application switches by changing one dependency and one import. `quicContext` and
-// `opensslVersion` are OpenSSL's and are left out.
+// `opensslVersion` are OpenSSL's and are left out: ceetls_quic takes `serverConfiguration` or `clientConfiguration`.
 //
 // A configuration is ceetls's `ServerConfig` or `ClientConfig`. A server's may change while it serves (`addName`,
 // `reload`, `rotateTicketKeys` take a shared borrow, as web_tls's do): each change is made on a copy that then
@@ -94,6 +94,9 @@ public struct TlsConfig {
 
     /// The key log's path, empty for none.
     fn keyLogPath(borrow this) -> Slice<u8> => this.keyLog.view();
+
+    /// The key log's path (`writeKeyLog`), empty for none: for QUIC (ceetls_quic), which writes it itself.
+    public fn keyLogFile(borrow this) -> Slice<u8> => this.keyLog.view();
 
     /// Trusts the system's roots and Mozilla's list built in (ADR 0003 §2.7).
     public fn trustSystem(borrow mut this) -> Result<void, TlsSetupError> {
@@ -279,6 +282,13 @@ public struct TlsConfig {
 
     /// Whether this is a server's configuration.
     public fn isServer(borrow this) -> bool => this.serving.isSome();
+
+    /// The server's ceetls configuration as it is now, or null for a client's: for QUIC (ceetls_quic), in place of
+    /// web_tls's `quicContext`. A later change (`reload`, `addName`) makes a new one and leaves this one as it is.
+    public fn serverConfiguration(borrow this) -> Arc<ServerConfig>? => this.serverSnapshot();
+
+    /// The client's ceetls configuration, or null for a server's: for QUIC (ceetls_quic).
+    public fn clientConfiguration(borrow this) -> Arc<ClientConfig>? => this.clientShared();
 
     /// The server's configuration as it is now, for a new connection.
     fn serverSnapshot(borrow this) -> Arc<ServerConfig>? {

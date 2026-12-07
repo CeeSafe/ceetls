@@ -926,7 +926,7 @@ public struct ServerConnection {
                     let theirs = this.clientRandom;
                     logKey(mut this.keyLog, "CLIENT_EARLY_TRAFFIC_SECRET", theirs[..], earlySecret.view())?;
                 }
-                memory(this.quic.install(1, false, earlySecret.view()))?;
+                memory(this.quic.install(1, false, this.suite, earlySecret.view()))?;
                 this.earlyAccepted = true;
             }
         }
@@ -1023,8 +1023,8 @@ public struct ServerConnection {
         this.writing = RecordProtection.create(suite, serverHandshakeSecret.view());
         this.reading = RecordProtection.create(suite, this.clientHandshakeSecret.view());
         if (this.quic.on) {
-            memory(this.quic.install(2, true, serverHandshakeSecret.view()))?;
-            memory(this.quic.install(2, false, this.clientHandshakeSecret.view()))?;
+            memory(this.quic.install(2, true, this.suite, serverHandshakeSecret.view()))?;
+            memory(this.quic.install(2, false, this.suite, this.clientHandshakeSecret.view()))?;
         }
 
         // EncryptedExtensions, Certificate, CertificateVerify, Finished.
@@ -1126,7 +1126,7 @@ public struct ServerConnection {
         }
         this.writing = RecordProtection.create(suite, this.serverTrafficSecret.view());
         if (this.quic.on) {
-            memory(this.quic.install(3, true, this.serverTrafficSecret.view()))?;
+            memory(this.quic.install(3, true, this.suite, this.serverTrafficSecret.view()))?;
         }
         this.state = if (this.certificateRequested) ServerState.ExpectClientCertificate else ServerState.ExpectFinished;
         return Ok();
@@ -1242,7 +1242,7 @@ public struct ServerConnection {
         this.resumptionSecret = this.schedule.derive("res master", this.transcript.current().view());
         this.reading = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
         if (this.quic.on) {
-            memory(this.quic.install(3, false, this.clientTrafficSecret.view()))?;
+            memory(this.quic.install(3, false, this.suite, this.clientTrafficSecret.view()))?;
         }
         this.state = ServerState.Connected;
         memory(this.events.push(TlsEvent.HandshakeDone))?;

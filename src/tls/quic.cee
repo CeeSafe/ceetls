@@ -44,6 +44,8 @@ public struct QuicSecret {
     public level: QuicLevel;
     /// True for the secret this side writes with, false for the peer's.
     public write: bool;
+    /// The suite whose AEAD, hash and header protection the level uses: for 0-RTT, the resumed session's.
+    public suite: CipherSuite;
     public secret: Vector<u8>;
 }
 
@@ -91,7 +93,13 @@ struct QuicState {
 
     /// A secret goes out; the side reads or writes at `level` from now on. A write secret already given for the
     /// level is not given again.
-    fn install(borrow mut this, level: usize, write: bool, secret: Slice<u8>) -> Result<void, AllocError> {
+    fn install(
+        borrow mut this,
+        level: usize,
+        write: bool,
+        suite: CipherSuite,
+        secret: Slice<u8>,
+    ) -> Result<void, AllocError> {
         if (level == 1) {
             // 0-RTT carries no handshake bytes (no EndOfEarlyData, RFC 9001 §8.3): the levels stay.
         } else if (write) {
@@ -105,7 +113,7 @@ struct QuicState {
         }
         var copy = Vector<u8>.withCapacity(secret.length)?;
         copy.extend(secret)?;
-        return this.secrets.push(QuicSecret { level: quicLevelAt(level), write: write, secret: copy });
+        return this.secrets.push(QuicSecret { level: quicLevelAt(level), write: write, suite: suite, secret: copy });
     }
 
     fn take(borrow mut this, level: QuicLevel) -> Vector<u8> {
