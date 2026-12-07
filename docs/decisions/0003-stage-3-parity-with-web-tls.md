@@ -519,3 +519,7 @@ signing carry the risk.
       secret or with SHA-1 are refused (84 cases in all).
     - tools/interop.sh: `s_client` presenting a client certificate to a server that requires one (the https
       example's fourth argument), in TLS 1.3 and 1.2, and refused without one.
+    - The fuzzers: a whole TLS 1.2 connection, the client's records seeding the server's fuzzer and the server's the
+      client's.
+    - tlsfuzzer's TLS 1.2 scripts, run by hand: three faults found and fixed (ec_point_formats in the ServerHello,
+      server names that are not DNS names, an empty extensions list); the run is in `docs/tlsfuzzer.md`.
