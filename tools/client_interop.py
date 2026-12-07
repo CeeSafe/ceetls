@@ -270,8 +270,14 @@ def main():
             expect("TLS 1.2, no client certificate refused", status != 0)
         finally:
             server.stop()
-        for extra, name in ((["-no_ems"], "no extended master secret"),
-                            (["-sigalgs", "ECDSA+SHA1", "-cipher", "DEFAULT:@SECLEVEL=0"], "a SHA-1 signature")):
+        refusals = [(["-sigalgs", "ECDSA+SHA1", "-cipher", "DEFAULT:@SECLEVEL=0"], "a SHA-1 signature")]
+        # s_server has -no_ems from OpenSSL 3.1 on; Ubuntu 24.04's 3.0 does not (tools/interop.sh says the same).
+        options = subprocess.run([OPENSSL, "s_server", "-help"], capture_output=True, text=True)
+        if "-no_ems" in options.stdout + options.stderr:
+            refusals.insert(0, (["-no_ems"], "no extended master secret"))
+        else:
+            print("skipped: TLS 1.2, no extended master secret refused (this OpenSSL has no -no_ems)")
+        for extra, name in refusals:
             server = Server(work, "p256.pem", "p256.key", *extra, version="-tls1_2")
             try:
                 status, lines = run_client(ca)
