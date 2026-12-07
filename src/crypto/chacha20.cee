@@ -1,0 +1,185 @@
+// ChaCha20 (RFC 8439 §2.1–2.4): the 20-round stream cipher with a 96-bit nonce and a 32-bit block counter. Only
+// additions, XORs and rotations by constants: no branch and no table on the key or the data. Nothing allocates.
+
+/// "expand 32-byte k", as four little-endian words (RFC 8439 §2.3).
+const CHACHA_CONSTANTS: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+
+/// The 64-byte block of key stream for `counter` (RFC 8439 §2.3). `key` is 32 bytes and `nonce` 12. The state is
+/// sixteen local words, and the double round is written out (RFC 8439 §2.2's quarter rounds on columns, then on
+/// diagonals), so that the C compiler keeps them in registers with no index to check.
+fn chachaBlock(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u8>) {
+    var initial = [0u32; 16];
+    for (k in 0..4usize) {
+        initial[k] = CHACHA_CONSTANTS[k];
+    }
+    for (k in 0..8usize) {
+        initial[4 + k] = key.readLE<u32>(4 * k);
+    }
+    initial[12] = counter;
+    for (k in 0..3usize) {
+        initial[13 + k] = nonce.readLE<u32>(4 * k);
+    }
+    var x0 = initial[0];
+    var x1 = initial[1];
+    var x2 = initial[2];
+    var x3 = initial[3];
+    var x4 = initial[4];
+    var x5 = initial[5];
+    var x6 = initial[6];
+    var x7 = initial[7];
+    var x8 = initial[8];
+    var x9 = initial[9];
+    var x10 = initial[10];
+    var x11 = initial[11];
+    var x12 = initial[12];
+    var x13 = initial[13];
+    var x14 = initial[14];
+    var x15 = initial[15];
+    for (round in 0..10) {
+        // quarter round (0, 4, 8, 12)
+        x0 = x0.wrappingAdd(x4);
+        x12 = (x12 ^ x0).rotateLeft(16);
+        x8 = x8.wrappingAdd(x12);
+        x4 = (x4 ^ x8).rotateLeft(12);
+        x0 = x0.wrappingAdd(x4);
+        x12 = (x12 ^ x0).rotateLeft(8);
+        x8 = x8.wrappingAdd(x12);
+        x4 = (x4 ^ x8).rotateLeft(7);
+        // quarter round (1, 5, 9, 13)
+        x1 = x1.wrappingAdd(x5);
+        x13 = (x13 ^ x1).rotateLeft(16);
+        x9 = x9.wrappingAdd(x13);
+        x5 = (x5 ^ x9).rotateLeft(12);
+        x1 = x1.wrappingAdd(x5);
+        x13 = (x13 ^ x1).rotateLeft(8);
+        x9 = x9.wrappingAdd(x13);
+        x5 = (x5 ^ x9).rotateLeft(7);
+        // quarter round (2, 6, 10, 14)
+        x2 = x2.wrappingAdd(x6);
+        x14 = (x14 ^ x2).rotateLeft(16);
+        x10 = x10.wrappingAdd(x14);
+        x6 = (x6 ^ x10).rotateLeft(12);
+        x2 = x2.wrappingAdd(x6);
+        x14 = (x14 ^ x2).rotateLeft(8);
+        x10 = x10.wrappingAdd(x14);
+        x6 = (x6 ^ x10).rotateLeft(7);
+        // quarter round (3, 7, 11, 15)
+        x3 = x3.wrappingAdd(x7);
+        x15 = (x15 ^ x3).rotateLeft(16);
+        x11 = x11.wrappingAdd(x15);
+        x7 = (x7 ^ x11).rotateLeft(12);
+        x3 = x3.wrappingAdd(x7);
+        x15 = (x15 ^ x3).rotateLeft(8);
+        x11 = x11.wrappingAdd(x15);
+        x7 = (x7 ^ x11).rotateLeft(7);
+        // quarter round (0, 5, 10, 15)
+        x0 = x0.wrappingAdd(x5);
+        x15 = (x15 ^ x0).rotateLeft(16);
+        x10 = x10.wrappingAdd(x15);
+        x5 = (x5 ^ x10).rotateLeft(12);
+        x0 = x0.wrappingAdd(x5);
+        x15 = (x15 ^ x0).rotateLeft(8);
+        x10 = x10.wrappingAdd(x15);
+        x5 = (x5 ^ x10).rotateLeft(7);
+        // quarter round (1, 6, 11, 12)
+        x1 = x1.wrappingAdd(x6);
+        x12 = (x12 ^ x1).rotateLeft(16);
+        x11 = x11.wrappingAdd(x12);
+        x6 = (x6 ^ x11).rotateLeft(12);
+        x1 = x1.wrappingAdd(x6);
+        x12 = (x12 ^ x1).rotateLeft(8);
+        x11 = x11.wrappingAdd(x12);
+        x6 = (x6 ^ x11).rotateLeft(7);
+        // quarter round (2, 7, 8, 13)
+        x2 = x2.wrappingAdd(x7);
+        x13 = (x13 ^ x2).rotateLeft(16);
+        x8 = x8.wrappingAdd(x13);
+        x7 = (x7 ^ x8).rotateLeft(12);
+        x2 = x2.wrappingAdd(x7);
+        x13 = (x13 ^ x2).rotateLeft(8);
+        x8 = x8.wrappingAdd(x13);
+        x7 = (x7 ^ x8).rotateLeft(7);
+        // quarter round (3, 4, 9, 14)
+        x3 = x3.wrappingAdd(x4);
+        x14 = (x14 ^ x3).rotateLeft(16);
+        x9 = x9.wrappingAdd(x14);
+        x4 = (x4 ^ x9).rotateLeft(12);
+        x3 = x3.wrappingAdd(x4);
+        x14 = (x14 ^ x3).rotateLeft(8);
+        x9 = x9.wrappingAdd(x14);
+        x4 = (x4 ^ x9).rotateLeft(7);
+    }
+    var s = [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15];
+    for (k in 0..16usize) {
+        out.writeLE(4 * k, s[k].wrappingAdd(initial[k]));
+    }
+    Secret.wipe(mut initial);
+    Secret.wipe(mut s);
+}
+
+/// XORs `data` with the key stream from block `counter` on (RFC 8439 §2.4). Panics if the blocks it needs run past
+/// counter 2^32 - 1: the stream would repeat.
+fn chachaXor(key: Slice<u8>, nonce: Slice<u8>, counter: u32, data: SliceMut<u8>) {
+    let blocks = (data.length as u64 + 63) / 64;
+    if (blocks > 0 && (counter as u64) + blocks - 1 > 0xFFFFFFFF) {
+        panic("ChaCha20's 32-bit block counter would wrap");
+    }
+    var stream = [0u8; 64];
+    var at: usize = 0;
+    var block = counter;
+    while (at < data.length) {
+        chachaBlock(key, nonce, block, mut stream[..]);
+        let n: usize = if (data.length - at < 64) data.length - at else 64;
+        if (n == 64) {
+            // A whole block, eight bytes at a time.
+            for (k in 0..8usize) {
+                let x = data.readLE<u64>(at + 8 * k) ^ stream[..].readLE<u64>(8 * k);
+                data.writeLE(at + 8 * k, x);
+            }
+        } else {
+            for (k in 0..n) {
+                data[at + k] = data[at + k] ^ stream[k];
+            }
+        }
+        at += n;
+        if (at < data.length) {
+            block += 1;
+        }
+    }
+    Secret.wipe(mut stream);
+}
+
+/// ChaCha20 (RFC 8439 §2.4) under one 32-byte key: XORs data with the key stream of a nonce and a block counter.
+/// For a protocol that needs the bare stream, as QUIC's header protection does (RFC 9001 §5.4.4); messages want
+/// `ChaCha20Poly1305`, which authenticates them. **A nonce must never be used twice with one key.** The key is
+/// wiped when the value is dropped.
+public struct ChaCha20 {
+    key: [u8; 32];
+
+    /// A cipher for `key`; null unless the key is 32 bytes.
+    public fn create(key: Slice<u8>) -> ChaCha20? {
+        if (key.length != 32) {
+            return null;
+        }
+        var c = ChaCha20 { key: [0u8; 32] };
+        c.key[..].copyFrom(key);
+        return c;
+    }
+
+    /// XORs `data` in place with the key stream of `nonce` from block `counter` on: encrypts, or decrypts. Panics
+    /// if the blocks it needs run past counter 2^32 - 1.
+    public fn apply(borrow this, nonce: [u8; 12], counter: u32, data: SliceMut<u8>) {
+        chachaXor(this.key[..], nonce[..], counter, data);
+    }
+
+    /// The 64-byte block of key stream for `counter`.
+    public fn block(borrow this, nonce: [u8; 12], counter: u32) -> [u8; 64] {
+        var out = [0u8; 64];
+        chachaBlock(this.key[..], nonce[..], counter, mut out[..]);
+        return out;
+    }
+
+    drop {
+        Secret.wipe(mut this.key);
+    }
+}

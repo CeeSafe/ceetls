@@ -1,0 +1,159 @@
+// SHA-384 (FIPS 180-4 §6.5): SHA-512's compression with its own initial value, the digest cut to 48 bytes.
+// Laid out as lib/std's Sha256, and its API the same: `create`, `update`, `finish` (which leaves the state as it
+// was), `of`. Nothing allocates.
+
+/// The size of a SHA-384 digest, in bytes.
+public const SHA384_LENGTH: usize = 48;
+
+/// The size of a SHA-384 (and SHA-512) block, in bytes.
+public const SHA384_BLOCK_LENGTH: usize = 128;
+
+const SHA512_ROUNDS: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+];
+
+/// Compresses the 128 bytes at `at` of `data` into `state` (FIPS 180-4 §6.4.2).
+fn sha512Compress(state: borrow mut [u64; 8], data: Slice<u8>, at: usize) {
+    let block = data[at..at + 128];
+    var w = [0u64; 80];
+    for (t in 0..16usize) {
+        w[t] = block.readBE<u64>(8 * t);
+    }
+    for (t in 16..80usize) {
+        let x = w[t - 15];
+        let y = w[t - 2];
+        let s0 = x.rotateRight(1) ^ x.rotateRight(8) ^ (x >> 7);
+        let s1 = y.rotateRight(19) ^ y.rotateRight(61) ^ (y >> 6);
+        w[t] = w[t - 16].wrappingAdd(s0).wrappingAdd(w[t - 7]).wrappingAdd(s1);
+    }
+    var a = state[0];
+    var b = state[1];
+    var c = state[2];
+    var d = state[3];
+    var e = state[4];
+    var f = state[5];
+    var g = state[6];
+    var h = state[7];
+    for (t in 0..80usize) {
+        let s1 = e.rotateRight(14) ^ e.rotateRight(18) ^ e.rotateRight(41);
+        let choice = (e & f) ^ (~e & g);
+        let t1 = h.wrappingAdd(s1).wrappingAdd(choice).wrappingAdd(SHA512_ROUNDS[t]).wrappingAdd(w[t]);
+        let s0 = a.rotateRight(28) ^ a.rotateRight(34) ^ a.rotateRight(39);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrappingAdd(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrappingAdd(s0.wrappingAdd(majority));
+    }
+    state[0] = state[0].wrappingAdd(a);
+    state[1] = state[1].wrappingAdd(b);
+    state[2] = state[2].wrappingAdd(c);
+    state[3] = state[3].wrappingAdd(d);
+    state[4] = state[4].wrappingAdd(e);
+    state[5] = state[5].wrappingAdd(f);
+    state[6] = state[6].wrappingAdd(g);
+    state[7] = state[7].wrappingAdd(h);
+    // The message schedule holds the block's words: a block of a key, in HMAC.
+    Secret.wipe(mut w);
+}
+
+/// SHA-384 (FIPS 180-4): a 48-byte digest.
+public struct Sha384 {
+    state: [u64; 8];
+    block: [u8; 128]; // a partial block of `used` bytes
+    used: usize;
+    length: u64; // bytes fed, modulo 2^64
+
+    /// Its state and partial block set to zero, in a way the C compiler keeps (CeeSafe ADR 0197 §2.2): for a digest
+    /// that absorbed a key.
+    fn wipe(borrow mut this) {
+        Secret.wipe(mut this);
+    }
+
+    /// A digest of no bytes yet.
+    public fn create() -> Sha384 => Sha384 {
+        state: [
+            0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+            0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+        ],
+        block: [0u8; 128],
+        used: 0,
+        length: 0,
+    };
+
+    /// Feeds `bytes`. Whole blocks are compressed straight from `bytes`; only a partial block is copied.
+    public fn update(borrow mut this, bytes: Slice<u8>) {
+        let n = bytes.length;
+        var k: usize = 0;
+        this.length = this.length.wrappingAdd(n as u64);
+        if (this.used > 0) {
+            while (this.used < 128 && k < n) {
+                this.block[this.used] = bytes[k];
+                this.used += 1;
+                k += 1;
+            }
+            if (this.used < 128) {
+                return;
+            }
+            sha512Compress(mut this.state, this.block[..], 0);
+            this.used = 0;
+        }
+        while (n - k >= 128) {
+            sha512Compress(mut this.state, bytes, k);
+            k += 128;
+        }
+        while (k < n) {
+            this.block[this.used] = bytes[k];
+            this.used += 1;
+            k += 1;
+        }
+    }
+
+    /// The digest of the bytes fed so far. It does not change the state: more bytes may be fed after it.
+    public fn finish(borrow this) -> [u8; 48] {
+        var h = Sha384 { state: this.state, block: this.block, used: this.used, length: this.length };
+        // 0x80, zeros, and the length in bits as 128 bits: its high 64 bits are the length's top 3 bits.
+        var pad = [0u8; 144];
+        pad[0] = 0x80;
+        let zeros: usize = if (this.used < 112) 112 - this.used else 240 - this.used;
+        pad[..].writeBE(zeros, this.length >> 61);
+        pad[..].writeBE(zeros + 8, this.length.wrappingMul(8));
+        h.update(pad[..zeros + 16]);
+        var digest = [0u8; 48];
+        for (k in 0..6usize) {
+            digest[..].writeBE(8 * k, h.state[k]);
+        }
+        h.wipe();
+        return digest;
+    }
+
+    /// The digest of `bytes`, in one call.
+    public fn of(bytes: Slice<u8>) -> [u8; 48] {
+        var h = Sha384.create();
+        h.update(bytes);
+        return h.finish();
+    }
+}

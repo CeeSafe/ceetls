@@ -1,0 +1,420 @@
+// X25519 (RFC 7748 §5): Diffie-Hellman on Curve25519, by the Montgomery ladder.
+//
+// A field element modulo p = 2^255 - 19 is five 51-bit limbs, f = f0 + f1·2^51 + f2·2^102 + f3·2^153 + f4·2^204,
+// kept "loose": a limb may grow past 51 bits between reductions, within the bounds noted at each operation.
+// Products are `wrappingMul` and `mulHigh` halves, split at bit 51 as they are made (`feMul`). The ladder runs the same 255
+// steps for every scalar, swaps by a mask, and indexes nothing by a secret. Nothing allocates.
+
+/// 2^51 - 1.
+const LIMB_MASK: u64 = 0x7FFFFFFFFFFFF;
+
+/// a + b. In the ladder both are products (limbs below 2^52), so the sum's limbs are below 2^53.
+fn feAdd(a: [u64; 5], b: [u64; 5]) -> [u64; 5] => [
+    a[0].wrappingAdd(b[0]),
+    a[1].wrappingAdd(b[1]),
+    a[2].wrappingAdd(b[2]),
+    a[3].wrappingAdd(b[3]),
+    a[4].wrappingAdd(b[4]),
+];
+
+/// a - b, as a + 4p - b so that no limb goes below zero: b's limbs must be below 4p's (2^53 - 76). In the ladder
+/// both are products (limbs below 2^52), so the difference's limbs are below 2^54.
+fn feSub(a: [u64; 5], b: [u64; 5]) -> [u64; 5] => [
+    a[0].wrappingAdd(0x1FFFFFFFFFFFB4).wrappingSub(b[0]),
+    a[1].wrappingAdd(0x1FFFFFFFFFFFFC).wrappingSub(b[1]),
+    a[2].wrappingAdd(0x1FFFFFFFFFFFFC).wrappingSub(b[2]),
+    a[3].wrappingAdd(0x1FFFFFFFFFFFFC).wrappingSub(b[3]),
+    a[4].wrappingAdd(0x1FFFFFFFFFFFFC).wrappingSub(b[4]),
+];
+
+/// a · b, carried. Limbs below 2^54 in, below 2^52 out.
+///
+/// Each of the 25 products is split at bit 51 as it is made: its low 51 bits and its bits from 51 on. Below 2^54
+/// for a's limbs and 2^58.3 for 19·b's, a product is below 2^112.3, so its high part is below 2^61.3 and five of
+/// them sum below 2^63.6: every sum fits in 64 bits, and no 128-bit addition, with its carries, is needed. Limb k
+/// of the result is then L_k + H_(k-1), carried once. (The arithmetic wraps rather than checking for overflow,
+/// since a check is a branch on the secret, which ADR 0001 §4 rules out: these bounds hold by this argument, and
+/// the tests' edge cases are what catch a change that breaks them.)
+fn feMul(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    let b1 = b[1].wrappingMul(19);
+    let b2 = b[2].wrappingMul(19);
+    let b3 = b[3].wrappingMul(19);
+    let b4 = b[4].wrappingMul(19);
+    let p00 = a[0].wrappingMul(b[0]);
+    let q00 = a[0].mulHigh(b[0]);
+    let p01 = a[1].wrappingMul(b4);
+    let q01 = a[1].mulHigh(b4);
+    let p02 = a[2].wrappingMul(b3);
+    let q02 = a[2].mulHigh(b3);
+    let p03 = a[3].wrappingMul(b2);
+    let q03 = a[3].mulHigh(b2);
+    let p04 = a[4].wrappingMul(b1);
+    let q04 = a[4].mulHigh(b1);
+    let l0 = (p00 & LIMB_MASK).wrappingAdd(
+        (p01 & LIMB_MASK),
+    ).wrappingAdd((p02 & LIMB_MASK)).wrappingAdd((p03 & LIMB_MASK)).wrappingAdd((p04 & LIMB_MASK));
+    let h0 = ((p00 >> 51) | (q00 << 13)).wrappingAdd(
+        ((p01 >> 51) | (q01 << 13)),
+    ).wrappingAdd(
+        ((p02 >> 51) | (q02 << 13)),
+    ).wrappingAdd(((p03 >> 51) | (q03 << 13))).wrappingAdd(((p04 >> 51) | (q04 << 13)));
+    let p10 = a[0].wrappingMul(b[1]);
+    let q10 = a[0].mulHigh(b[1]);
+    let p11 = a[1].wrappingMul(b[0]);
+    let q11 = a[1].mulHigh(b[0]);
+    let p12 = a[2].wrappingMul(b4);
+    let q12 = a[2].mulHigh(b4);
+    let p13 = a[3].wrappingMul(b3);
+    let q13 = a[3].mulHigh(b3);
+    let p14 = a[4].wrappingMul(b2);
+    let q14 = a[4].mulHigh(b2);
+    let l1 = (p10 & LIMB_MASK).wrappingAdd(
+        (p11 & LIMB_MASK),
+    ).wrappingAdd((p12 & LIMB_MASK)).wrappingAdd((p13 & LIMB_MASK)).wrappingAdd((p14 & LIMB_MASK));
+    let h1 = ((p10 >> 51) | (q10 << 13)).wrappingAdd(
+        ((p11 >> 51) | (q11 << 13)),
+    ).wrappingAdd(
+        ((p12 >> 51) | (q12 << 13)),
+    ).wrappingAdd(((p13 >> 51) | (q13 << 13))).wrappingAdd(((p14 >> 51) | (q14 << 13)));
+    let p20 = a[0].wrappingMul(b[2]);
+    let q20 = a[0].mulHigh(b[2]);
+    let p21 = a[1].wrappingMul(b[1]);
+    let q21 = a[1].mulHigh(b[1]);
+    let p22 = a[2].wrappingMul(b[0]);
+    let q22 = a[2].mulHigh(b[0]);
+    let p23 = a[3].wrappingMul(b4);
+    let q23 = a[3].mulHigh(b4);
+    let p24 = a[4].wrappingMul(b3);
+    let q24 = a[4].mulHigh(b3);
+    let l2 = (p20 & LIMB_MASK).wrappingAdd(
+        (p21 & LIMB_MASK),
+    ).wrappingAdd((p22 & LIMB_MASK)).wrappingAdd((p23 & LIMB_MASK)).wrappingAdd((p24 & LIMB_MASK));
+    let h2 = ((p20 >> 51) | (q20 << 13)).wrappingAdd(
+        ((p21 >> 51) | (q21 << 13)),
+    ).wrappingAdd(
+        ((p22 >> 51) | (q22 << 13)),
+    ).wrappingAdd(((p23 >> 51) | (q23 << 13))).wrappingAdd(((p24 >> 51) | (q24 << 13)));
+    let p30 = a[0].wrappingMul(b[3]);
+    let q30 = a[0].mulHigh(b[3]);
+    let p31 = a[1].wrappingMul(b[2]);
+    let q31 = a[1].mulHigh(b[2]);
+    let p32 = a[2].wrappingMul(b[1]);
+    let q32 = a[2].mulHigh(b[1]);
+    let p33 = a[3].wrappingMul(b[0]);
+    let q33 = a[3].mulHigh(b[0]);
+    let p34 = a[4].wrappingMul(b4);
+    let q34 = a[4].mulHigh(b4);
+    let l3 = (p30 & LIMB_MASK).wrappingAdd(
+        (p31 & LIMB_MASK),
+    ).wrappingAdd((p32 & LIMB_MASK)).wrappingAdd((p33 & LIMB_MASK)).wrappingAdd((p34 & LIMB_MASK));
+    let h3 = ((p30 >> 51) | (q30 << 13)).wrappingAdd(
+        ((p31 >> 51) | (q31 << 13)),
+    ).wrappingAdd(
+        ((p32 >> 51) | (q32 << 13)),
+    ).wrappingAdd(((p33 >> 51) | (q33 << 13))).wrappingAdd(((p34 >> 51) | (q34 << 13)));
+    let p40 = a[0].wrappingMul(b[4]);
+    let q40 = a[0].mulHigh(b[4]);
+    let p41 = a[1].wrappingMul(b[3]);
+    let q41 = a[1].mulHigh(b[3]);
+    let p42 = a[2].wrappingMul(b[2]);
+    let q42 = a[2].mulHigh(b[2]);
+    let p43 = a[3].wrappingMul(b[1]);
+    let q43 = a[3].mulHigh(b[1]);
+    let p44 = a[4].wrappingMul(b[0]);
+    let q44 = a[4].mulHigh(b[0]);
+    let l4 = (p40 & LIMB_MASK).wrappingAdd(
+        (p41 & LIMB_MASK),
+    ).wrappingAdd((p42 & LIMB_MASK)).wrappingAdd((p43 & LIMB_MASK)).wrappingAdd((p44 & LIMB_MASK));
+    let h4 = ((p40 >> 51) | (q40 << 13)).wrappingAdd(
+        ((p41 >> 51) | (q41 << 13)),
+    ).wrappingAdd(
+        ((p42 >> 51) | (q42 << 13)),
+    ).wrappingAdd(((p43 >> 51) | (q43 << 13))).wrappingAdd(((p44 >> 51) | (q44 << 13)));
+    // Limb k is l_k + h_(k-1); h4 is the weight of 2^255.
+    var c0 = l0;
+    var c1 = l1.wrappingAdd(h0);
+    var c2 = l2.wrappingAdd(h1);
+    var c3 = l3.wrappingAdd(h2);
+    var c4 = l4.wrappingAdd(h3);
+    var c5 = h4;
+    c1 = c1.wrappingAdd(c0 >> 51);
+    c0 = c0 & LIMB_MASK;
+    c2 = c2.wrappingAdd(c1 >> 51);
+    c1 = c1 & LIMB_MASK;
+    c3 = c3.wrappingAdd(c2 >> 51);
+    c2 = c2 & LIMB_MASK;
+    c4 = c4.wrappingAdd(c3 >> 51);
+    c3 = c3 & LIMB_MASK;
+    c5 = c5.wrappingAdd(c4 >> 51);
+    c4 = c4 & LIMB_MASK;
+    // 2^255 ≡ 19: c5·19 comes back in two pieces, its low 51 bits into limb 0 and the rest into limb 1, since
+    // c5·19 itself would not fit in 64 bits.
+    c0 = c0.wrappingAdd((c5 & LIMB_MASK).wrappingMul(19));
+    c1 = c1.wrappingAdd((c5 >> 51).wrappingMul(19));
+    c1 = c1.wrappingAdd(c0 >> 51);
+    c0 = c0 & LIMB_MASK;
+    return [c0, c1, c2, c3, c4];
+}
+
+/// a², as a · a.
+fn feSquare(a: [u64; 5]) -> [u64; 5] => feMul(a, a);
+
+/// a^(2^n): n squarings.
+fn feSquareTimes(a: [u64; 5], n: i32) -> [u64; 5] {
+    var r = a;
+    for (k in 0..n) {
+        r = feSquare(r);
+    }
+    return r;
+}
+
+/// a^(p - 2) = 1 / a (0 for 0), by the addition chain of ref10's fe_invert: 254 squarings and 11 products, the
+/// same for every a.
+fn feInvert(z: [u64; 5]) -> [u64; 5] {
+    let z2 = feSquare(z);
+    let z8 = feSquareTimes(z2, 2);
+    let z9 = feMul(z8, z);
+    let z11 = feMul(z9, z2);
+    let z22 = feSquare(z11);
+    let z5_0 = feMul(z22, z9); // z^(2^5 - 1)
+    let z10_0 = feMul(feSquareTimes(z5_0, 5), z5_0);
+    let z20_0 = feMul(feSquareTimes(z10_0, 10), z10_0);
+    let z40_0 = feMul(feSquareTimes(z20_0, 20), z20_0);
+    let z50_0 = feMul(feSquareTimes(z40_0, 10), z10_0);
+    let z100_0 = feMul(feSquareTimes(z50_0, 50), z50_0);
+    let z200_0 = feMul(feSquareTimes(z100_0, 100), z100_0);
+    let z250_0 = feMul(feSquareTimes(z200_0, 50), z50_0);
+    return feMul(feSquareTimes(z250_0, 5), z11); // z^(2^255 - 21)
+}
+
+/// Swaps `a` and `b` when `swap` is 1, keeps them when it is 0, by a mask: the same loads and stores either way.
+fn feSwap(swap: u64, a: borrow mut [u64; 5], b: borrow mut [u64; 5]) {
+    // Written out, not as a loop: no branch at all on any compiler (GCC for x86-64 kept the loop of 5).
+    let mask = 0u64.wrappingSub(swap);
+    let t0 = mask & (a[0] ^ b[0]);
+    let t1 = mask & (a[1] ^ b[1]);
+    let t2 = mask & (a[2] ^ b[2]);
+    let t3 = mask & (a[3] ^ b[3]);
+    let t4 = mask & (a[4] ^ b[4]);
+    a[0] = a[0] ^ t0;
+    a[1] = a[1] ^ t1;
+    a[2] = a[2] ^ t2;
+    a[3] = a[3] ^ t3;
+    a[4] = a[4] ^ t4;
+    b[0] = b[0] ^ t0;
+    b[1] = b[1] ^ t1;
+    b[2] = b[2] ^ t2;
+    b[3] = b[3] ^ t3;
+    b[4] = b[4] ^ t4;
+}
+
+/// The element of 32 little-endian bytes, the top bit ignored (RFC 7748 §5: "implementations of X25519 MUST mask
+/// the most significant bit"). A value from p to 2^255 - 1 is taken modulo p, as §5 requires of them too.
+fn feFromBytes(s: Slice<u8>) -> [u64; 5] => [
+    s.readLE<u64>(0) & LIMB_MASK,
+    (s.readLE<u64>(6) >> 3) & LIMB_MASK,
+    (s.readLE<u64>(12) >> 6) & LIMB_MASK,
+    (s.readLE<u64>(19) >> 1) & LIMB_MASK,
+    (s.readLE<u64>(24) >> 12) & LIMB_MASK,
+];
+
+/// The element's 32 little-endian bytes, fully reduced below p. Limbs below 2^52 in.
+fn feToBytes(a: [u64; 5]) -> [u8; 32] {
+    // Carry until every limb is below 2^51, so that the value is below 2^255: twice is enough for limbs below 2^52.
+    var h = a;
+    // Written out twice, not as a loop: the function then has no branch on any compiler (GCC for x86-64 kept a
+    // loop of two as a loop).
+    h[1] = h[1].wrappingAdd(h[0] >> 51);
+    h[0] = h[0] & LIMB_MASK;
+    h[2] = h[2].wrappingAdd(h[1] >> 51);
+    h[1] = h[1] & LIMB_MASK;
+    h[3] = h[3].wrappingAdd(h[2] >> 51);
+    h[2] = h[2] & LIMB_MASK;
+    h[4] = h[4].wrappingAdd(h[3] >> 51);
+    h[3] = h[3] & LIMB_MASK;
+    h[0] = h[0].wrappingAdd((h[4] >> 51).wrappingMul(19));
+    h[4] = h[4] & LIMB_MASK;
+    h[1] = h[1].wrappingAdd(h[0] >> 51);
+    h[0] = h[0] & LIMB_MASK;
+    h[2] = h[2].wrappingAdd(h[1] >> 51);
+    h[1] = h[1] & LIMB_MASK;
+    h[3] = h[3].wrappingAdd(h[2] >> 51);
+    h[2] = h[2] & LIMB_MASK;
+    h[4] = h[4].wrappingAdd(h[3] >> 51);
+    h[3] = h[3] & LIMB_MASK;
+    h[0] = h[0].wrappingAdd((h[4] >> 51).wrappingMul(19));
+    h[4] = h[4] & LIMB_MASK;
+    // Now h < 2^255; q is 1 when h ≥ p, that is when h + 19 reaches 2^255.
+    var q = h[0].wrappingAdd(19) >> 51;
+    q = h[1].wrappingAdd(q) >> 51;
+    q = h[2].wrappingAdd(q) >> 51;
+    q = h[3].wrappingAdd(q) >> 51;
+    q = h[4].wrappingAdd(q) >> 51;
+    // h - p = h + 19 - 2^255: add 19·q, carry, and drop bit 255.
+    h[0] = h[0].wrappingAdd(q.wrappingMul(19));
+    h[1] = h[1].wrappingAdd(h[0] >> 51);
+    h[0] = h[0] & LIMB_MASK;
+    h[2] = h[2].wrappingAdd(h[1] >> 51);
+    h[1] = h[1] & LIMB_MASK;
+    h[3] = h[3].wrappingAdd(h[2] >> 51);
+    h[2] = h[2] & LIMB_MASK;
+    h[4] = h[4].wrappingAdd(h[3] >> 51);
+    h[3] = h[3] & LIMB_MASK;
+    h[4] = h[4] & LIMB_MASK;
+    var out = [0u8; 32];
+    out[..].writeLE(0, h[0] | (h[1] << 51));
+    out[..].writeLE(8, (h[1] >> 13) | (h[2] << 38));
+    out[..].writeLE(16, (h[2] >> 26) | (h[3] << 25));
+    out[..].writeLE(24, (h[3] >> 39) | (h[4] << 12));
+    Secret.wipe(mut h);
+    return out;
+}
+
+/// X25519(k, u) of RFC 7748 §5: the scalar clamped, the ladder over all 255 bits.
+fn x25519Ladder(scalar: Slice<u8>, point: Slice<u8>) -> [u8; 32] {
+    var k = [0u8; 32];
+    k[..].copyFrom(scalar);
+    k[0] = k[0] & 248;
+    k[31] = (k[31] & 127) | 64;
+    let x1 = feFromBytes(point);
+    var x2: [u64; 5] = [1, 0, 0, 0, 0];
+    var z2: [u64; 5] = [0, 0, 0, 0, 0];
+    var x3 = x1;
+    var z3: [u64; 5] = [1, 0, 0, 0, 0];
+    let a24: [u64; 5] = [121665, 0, 0, 0, 0];
+    var swap: u64 = 0;
+    var t: usize = 255;
+    while (t > 0) {
+        t -= 1;
+        let bit = ((k[t >> 3] >> truncate<u8>(t & 7)) & 1) as u64;
+        swap = swap ^ bit;
+        feSwap(swap, mut x2, mut x3);
+        feSwap(swap, mut z2, mut z3);
+        swap = bit;
+        let a = feAdd(x2, z2);
+        let aa = feSquare(a);
+        let b = feSub(x2, z2);
+        let bb = feSquare(b);
+        let e = feSub(aa, bb);
+        let c = feAdd(x3, z3);
+        let d = feSub(x3, z3);
+        let da = feMul(d, a);
+        let cb = feMul(c, b);
+        x3 = feSquare(feAdd(da, cb));
+        z3 = feMul(x1, feSquare(feSub(da, cb)));
+        x2 = feMul(aa, bb);
+        z2 = feMul(e, feAdd(aa, feMul(a24, e)));
+    }
+    feSwap(swap, mut x2, mut x3);
+    feSwap(swap, mut z2, mut z3);
+    let out = feToBytes(feMul(x2, feInvert(z2)));
+    Secret.wipe(mut k);
+    Secret.wipe(mut x2);
+    Secret.wipe(mut z2);
+    Secret.wipe(mut x3);
+    Secret.wipe(mut z3);
+    return out;
+}
+
+/// Curve25519's base point, u = 9.
+const X25519_BASE: [u8; 32] = [
+    9,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// Whether all 32 bytes are zero, in time that does not depend on them.
+fn allZero(bytes: [u8; 32]) -> bool {
+    var any: u8 = 0;
+    for (k in 0..32usize) {
+        any = any | bytes[k];
+    }
+    return any == 0;
+}
+
+/// X25519 (RFC 7748 §5), the function itself: for tests and for protocols that check the result their own way.
+/// A key exchange wants `X25519PrivateKey`, which refuses the all-zero result.
+public struct X25519 {
+    /// X25519(scalar, u): the scalar clamped, u's top bit ignored. Null unless both are 32 bytes.
+    public fn scalarMult(scalar: Slice<u8>, u: Slice<u8>) -> [u8; 32]? {
+        if (scalar.length != 32 || u.length != 32) {
+            return null;
+        }
+        return x25519Ladder(scalar, u);
+    }
+}
+
+/// An X25519 private key (RFC 7748 §6.1): 32 bytes, wiped when the value is dropped. `publicKey` is what is sent;
+/// `sharedSecret` is the key exchange.
+public struct X25519PrivateKey {
+    key: [u8; 32];
+
+    /// A new key from the system's random source; null where it has none.
+    public fn generate() -> X25519PrivateKey? {
+        var k = X25519PrivateKey { key: [0u8; 32] };
+        if (Random.fill(mut k.key[..]).isErr()) {
+            return null;
+        }
+        return k;
+    }
+
+    /// The key of 32 given bytes; null unless there are 32.
+    public fn fromBytes(bytes: Slice<u8>) -> X25519PrivateKey? {
+        if (bytes.length != 32) {
+            return null;
+        }
+        var k = X25519PrivateKey { key: [0u8; 32] };
+        k.key[..].copyFrom(bytes);
+        return k;
+    }
+
+    /// The public key: X25519(key, 9).
+    public fn publicKey(borrow this) -> [u8; 32] => x25519Ladder(this.key[..], X25519_BASE[..]);
+
+    /// The shared secret with a peer's 32-byte public key: X25519(key, peer). Null when `peer` is not 32 bytes, or
+    /// when the result is all zero, as it is for a peer's point of small order: RFC 7748 §6.1 lets a protocol
+    /// check this, and TLS 1.3 must (RFC 8446 §7.4.2).
+    public fn sharedSecret(borrow this, peer: Slice<u8>) -> [u8; 32]? {
+        if (peer.length != 32) {
+            return null;
+        }
+        var shared = x25519Ladder(this.key[..], peer);
+        if (allZero(shared)) {
+            return null;
+        }
+        return shared;
+    }
+
+    drop {
+        Secret.wipe(mut this.key);
+    }
+}

@@ -1,0 +1,142 @@
+// The checks of one Wycheproof case each, for the generated wycheproof_*.cee files. Each returns whether the case
+// passed; a generated test reports the first case that did not by its tcId.
+
+/// HKDF-SHA-256 or HKDF-SHA-384 (`hashLength` 32 or 48) of a case: a valid case gives `okm`, an invalid one
+/// (`SizeTooLarge`) is refused.
+fn hkdfCase(
+    hashLength: usize, ikm: StringView, salt: StringView, info: StringView, size: usize, okm: StringView,
+    valid: bool,
+) -> bool {
+    let i = unhex(ikm);
+    let s = unhex(salt);
+    let n = unhex(info);
+    var out = zeros(size);
+    var expanded = false;
+    if (hashLength == 32) {
+        let prk = HkdfSha256.extract(s.view(), i.view());
+        expanded = HkdfSha256.expand(prk[..], n.view(), out.viewMut()).isOk();
+    } else {
+        let prk = HkdfSha384.extract(s.view(), i.view());
+        expanded = HkdfSha384.expand(prk[..], n.view(), out.viewMut()).isOk();
+    }
+    if (!valid) {
+        return !expanded;
+    }
+    let expected = unhex(okm);
+    return expanded && ConstantTime.equal(expected.view(), out.view());
+}
+
+/// HMAC-SHA-384 of a case: the tag, cut to `tagBits`, matches exactly when the case is valid.
+fn hmacSha384Case(key: StringView, msg: StringView, tagBits: usize, tag: StringView, valid: bool) -> bool {
+    let k = unhex(key);
+    let m = unhex(msg);
+    let expected = unhex(tag);
+    let code = HmacSha384.of(k.view(), m.view());
+    let matches = ConstantTime.equal(code[..tagBits / 8], expected.view());
+    return matches == valid;
+}
+
+/// Ok when no case failed; else the first failed case's tcId, as "expected 0, got <tcId>".
+fn wycheproofResult(firstFailed: u64) -> Result<void, TestFailure> => Check.equalU64(0, firstFailed);
+
+// The checkers refuse what they should; this test also makes their unwraps the tests' own under `--sweep alloc`.
+@test
+fn wycheproofCheckersRefuse() -> Result<void, TestFailure> {
+    // RFC 4231 case 2 with its last tag byte changed, as a valid case and as an invalid one.
+    let key: StringView = "4a656665";
+    let msg: StringView = "7768617420646f2079612077616e7420666f72206e6f7468696e673f";
+    let bad: StringView =
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21648";
+    Check.isFalse(hmacSha384Case(key, msg, 384, bad, true), "a wrong tag passed as valid")?;
+    Check.isTrue(hmacSha384Case(key, msg, 384, bad, false), "a wrong tag failed as invalid")?;
+    // An output of 255 blocks and one byte is refused.
+    return Check.isTrue(hkdfCase(32, "00", "", "", 255 * 32 + 1, "", false), "an over-long output was not refused");
+}
+
+/// ChaCha20-Poly1305 of a case with a 12-byte nonce: `open` accepts `ct` and `tag` exactly when the case is valid,
+/// giving `msg`, or zeroes the buffer; and a valid case's `msg` seals to `ct` and `tag`.
+fn chacha20Poly1305Case(
+    key: StringView, iv: StringView, aad: StringView, msg: StringView, ct: StringView,
+    tag: StringView, valid: bool,
+) -> bool {
+    let k = unhex(key);
+    let n = unhex(iv);
+    let a = unhex(aad);
+    let t = unhex(tag);
+    let c = ChaCha20Poly1305.create(k.view()) ?? { return false; };
+    var nonce = [0u8; 12];
+    nonce[..].copyFrom(n.view());
+    var tagBytes = [0u8; 16];
+    tagBytes[..].copyFrom(t.view());
+    var data = unhex(ct);
+    let opened = c.open(nonce, a.view(), data.viewMut(), tagBytes);
+    if (!valid) {
+        let none = zeros(data.length);
+        return !opened && ConstantTime.equal(none.view(), data.view());
+    }
+    let plaintext = unhex(msg);
+    if (!opened || !ConstantTime.equal(plaintext.view(), data.view())) {
+        return false;
+    }
+    let sealed = c.seal(nonce, a.view(), data.viewMut());
+    let ciphertext = unhex(ct);
+    return ConstantTime.equal(ciphertext.view(), data.view()) && ConstantTime.equal(t.view(), sealed[..]);
+}
+
+/// X25519 of a case: the function gives `shared`, valid and acceptable cases alike; a key exchange gives it too,
+/// unless it is all zero (a public key of small order), which it refuses.
+fn x25519WycheproofCase(publicKey: StringView, privateKey: StringView, shared: StringView) -> bool {
+    let pub = unhex(publicKey);
+    let priv = unhex(privateKey);
+    let expected = unhex(shared);
+    let raw = X25519.scalarMult(priv.view(), pub.view()) ?? { return false; };
+    if (!ConstantTime.equal(expected.view(), raw[..])) {
+        return false;
+    }
+    let key = X25519PrivateKey.fromBytes(priv.view()) ?? { return false; };
+    let none = zeros(32);
+    let exchanged = key.sharedSecret(pub.view());
+    if (ConstantTime.equal(none.view(), expected.view())) {
+        return exchanged.isNull();
+    }
+    let k = exchanged ?? { return false; };
+    return ConstantTime.equal(expected.view(), k[..]);
+}
+
+/// P-256 ECDH of a case. Valid: the point is taken and the shared secret is `shared`. Invalid (a point off the
+/// curve, on another curve, compressed, or badly encoded): the point is refused. Acceptable (a compressed point):
+/// refused, or taken with the right secret. The private key is a big-endian number of any length.
+fn p256EcdhCase(publicKey: StringView, privateKey: StringView, shared: StringView, result: i32) -> bool {
+    let pub = unhex(publicKey);
+    let privBytes = unhex(privateKey);
+    var priv = [0u8; 32];
+    if (privBytes.length >= 32) {
+        priv[..].copyFrom(privBytes.view()[privBytes.length - 32..]);
+    } else {
+        priv[32 - privBytes.length..].copyFrom(privBytes.view());
+    }
+    let key = P256PrivateKey.fromBytes(priv[..]) ?? { return false; };
+    let peerOrNull = P256PublicKey.fromBytes(pub.view());
+    if (result == 2) {
+        return peerOrNull.isNull();
+    }
+    if (result == 1 && peerOrNull.isNull()) {
+        return true;
+    }
+    let peer = peerOrNull ?? { return false; };
+    let secret = key.sharedSecret(peer);
+    let expected = unhex(shared);
+    return ConstantTime.equal(expected.view(), secret[..]);
+}
+
+/// ECDSA P-256 with SHA-256 of a case: `verifyDer` (or `verify`, for P1363's r ‖ s) of `sig` over SHA-256(msg)
+/// under the uncompressed `publicKey` is `valid`.
+fn p256EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: bool, valid: bool) -> bool {
+    let pub = unhex(publicKey);
+    let key = P256PublicKey.fromBytes(pub.view()) ?? { return false; };
+    let m = unhex(msg);
+    let s = unhex(sig);
+    let digest = Sha256.of(m.view());
+    let accepted = if (der) key.verifyDer(digest[..], s.view()) else key.verify(digest[..], s.view());
+    return accepted == valid;
+}

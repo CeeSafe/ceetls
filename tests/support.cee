@@ -1,0 +1,64 @@
+// Helpers shared by the tests: hexadecimal, and inputs of a given length.
+
+fn nibble(c: u8) -> u8 {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    return c - 'A' + 10;
+}
+
+/// The bytes a string of hexadecimal digits spells.
+fn unhex(text: StringView) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(text.length / 2)!;
+    var k: usize = 0;
+    while (k + 1 < text.length) {
+        out.push(nibble(text[k]) * 16 + nibble(text[k + 1]))!;
+        k += 2;
+    }
+    return out;
+}
+
+/// `count` zero bytes.
+fn zeros(count: usize) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(count)!;
+    for (k in 0..count) {
+        out.push(0)!;
+    }
+    return out;
+}
+
+/// `count` bytes `byte`.
+fn repeated(byte: u8, count: usize) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(count)!;
+    for (k in 0..count) {
+        out.push(byte)!;
+    }
+    return out;
+}
+
+/// The bytes 0, 1, 2, … modulo 251: no period that divides a block.
+fn pattern(count: usize) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(count)!;
+    for (k in 0..count) {
+        out.push(truncate<u8>(k % 251))!;
+    }
+    return out;
+}
+
+/// `actual` is the bytes `hex` spells.
+fn expectHex(actual: Slice<u8>, hex: StringView) -> Result<void, TestFailure> {
+    let expected = unhex(hex);
+    return Check.equalBytes(expected.view(), actual);
+}
+
+// A test of the helpers themselves; it also makes their unwraps the tests' own under `--sweep alloc`
+// (tooling.md §10: the rule is by file).
+@test
+fn helpersUnhex() -> Result<void, TestFailure> {
+    let bytes = unhex("00ff7Fa0");
+    let expected = [0x00u8, 0xff, 0x7f, 0xa0];
+    return Check.equalBytes(expected[..], bytes.view());
+}

@@ -1,0 +1,135 @@
+// HKDF (RFC 5869) on HMAC-SHA-256 and HMAC-SHA-384, and TLS 1.3's HKDF-Expand-Label (RFC 8446 §7.1). The output
+// goes to the caller's buffer; nothing allocates, and every intermediate key is wiped.
+
+/// Why HKDF refused its arguments.
+public enum HkdfError {
+    /// More output than HKDF-Expand gives: 255 blocks of the hash's length.
+    OutputTooLong,
+    /// HKDF-Expand-Label's label, with its "tls13 " prefix, is longer than 255 bytes.
+    LabelTooLong,
+    /// HKDF-Expand-Label's context is longer than 255 bytes.
+    ContextTooLong,
+}
+
+/// HKDF-Expand-Label's info (RFC 8446 §7.1): `HkdfLabel { uint16 length; opaque label<7..255> = "tls13 " + label;
+/// opaque context<0..255>; }`, written into `info`; its length.
+fn tls13Label(info: SliceMut<u8>, length: usize, label: Slice<u8>, context: Slice<u8>) -> Result<usize, HkdfError> {
+    let prefix: StringView = "tls13 ";
+    if (prefix.length + label.length > 255) {
+        return Err(HkdfError.LabelTooLong);
+    }
+    if (context.length > 255) {
+        return Err(HkdfError.ContextTooLong);
+    }
+    if (length > 0xFFFF) {
+        return Err(HkdfError.OutputTooLong);
+    }
+    info.writeBE(0, truncate<u16>(length));
+    info[2] = truncate<u8>(prefix.length + label.length);
+    var at: usize = 3;
+    info[at..at + prefix.length].copyFrom(prefix.bytes());
+    at += prefix.length;
+    info[at..at + label.length].copyFrom(label);
+    at += label.length;
+    info[at] = truncate<u8>(context.length);
+    at += 1;
+    info[at..at + context.length].copyFrom(context);
+    return Ok(at + context.length);
+}
+
+/// The longest HkdfLabel: 2 + 1 + 255 + 1 + 255 bytes.
+const LABEL_CAPACITY: usize = 514;
+
+/// HKDF with HMAC-SHA-256 (RFC 5869).
+public struct HkdfSha256 {
+    /// HKDF-Extract: the pseudorandom key of `ikm` under `salt`. An empty salt is RFC 5869's absent salt (32 zero
+    /// bytes), which HMAC pads to the same key.
+    public fn extract(salt: Slice<u8>, ikm: Slice<u8>) -> [u8; 32] => HmacSha256.of(salt, ikm);
+
+    /// HKDF-Expand: fills `out` from `prk` and `info`. At most 255 × 32 = 8160 bytes.
+    public fn expand(prk: Slice<u8>, info: Slice<u8>, out: SliceMut<u8>) -> Result<void, HkdfError> {
+        if (out.length > 255 * 32) {
+            return Err(HkdfError.OutputTooLong);
+        }
+        let keyed = HmacSha256.create(prk);
+        var t = [0u8; 32];
+        var previous: usize = 0; // T(0) is empty
+        var done: usize = 0;
+        var counter: u32 = 1;
+        while (done < out.length) {
+            var mac = keyed.clone();
+            mac.update(t[..previous]);
+            mac.update(info);
+            let block = [truncate<u8>(counter)];
+            mac.update(block[..]);
+            t = mac.finish();
+            previous = 32;
+            let n: usize = if (out.length - done < 32) out.length - done else 32;
+            out[done..done + n].copyFrom(t[..n]);
+            done += n;
+            counter += 1;
+        }
+        Secret.wipe(mut t);
+        return Ok();
+    }
+
+    /// TLS 1.3's HKDF-Expand-Label (RFC 8446 §7.1): `expand(secret, HkdfLabel(out.length, label, context), out)`.
+    /// `label` is without its "tls13 " prefix.
+    public fn expandLabel(
+        secret: Slice<u8>,
+        label: Slice<u8>,
+        context: Slice<u8>,
+        out: SliceMut<u8>,
+    ) -> Result<void, HkdfError> {
+        var info = [0u8; 514];
+        let n = tls13Label(mut info[..], out.length, label, context)?;
+        return HkdfSha256.expand(secret, info[..n], out);
+    }
+}
+
+/// HKDF with HMAC-SHA-384 (RFC 5869).
+public struct HkdfSha384 {
+    /// HKDF-Extract: the pseudorandom key of `ikm` under `salt`. An empty salt is RFC 5869's absent salt (48 zero
+    /// bytes), which HMAC pads to the same key.
+    public fn extract(salt: Slice<u8>, ikm: Slice<u8>) -> [u8; 48] => HmacSha384.of(salt, ikm);
+
+    /// HKDF-Expand: fills `out` from `prk` and `info`. At most 255 × 48 = 12240 bytes.
+    public fn expand(prk: Slice<u8>, info: Slice<u8>, out: SliceMut<u8>) -> Result<void, HkdfError> {
+        if (out.length > 255 * 48) {
+            return Err(HkdfError.OutputTooLong);
+        }
+        let keyed = HmacSha384.create(prk);
+        var t = [0u8; 48];
+        var previous: usize = 0; // T(0) is empty
+        var done: usize = 0;
+        var counter: u32 = 1;
+        while (done < out.length) {
+            var mac = keyed.clone();
+            mac.update(t[..previous]);
+            mac.update(info);
+            let block = [truncate<u8>(counter)];
+            mac.update(block[..]);
+            t = mac.finish();
+            previous = 48;
+            let n: usize = if (out.length - done < 48) out.length - done else 48;
+            out[done..done + n].copyFrom(t[..n]);
+            done += n;
+            counter += 1;
+        }
+        Secret.wipe(mut t);
+        return Ok();
+    }
+
+    /// TLS 1.3's HKDF-Expand-Label (RFC 8446 §7.1): `expand(secret, HkdfLabel(out.length, label, context), out)`.
+    /// `label` is without its "tls13 " prefix.
+    public fn expandLabel(
+        secret: Slice<u8>,
+        label: Slice<u8>,
+        context: Slice<u8>,
+        out: SliceMut<u8>,
+    ) -> Result<void, HkdfError> {
+        var info = [0u8; 514];
+        let n = tls13Label(mut info[..], out.length, label, context)?;
+        return HkdfSha384.expand(secret, info[..n], out);
+    }
+}

@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""ADR 0001 §4's assembly scan: the branches and selects in the code a C compiler makes of ceetls's functions.
+
+It emits the package's C (`ceesafec build --emit c`), makes the named functions external so that `-O2` keeps them,
+compiles to assembly with each compiler given, at the flags `ceesafec build` uses (tooling.md §4: `-std=c11
+-ffp-contract=off -fno-math-errno -O2`), and lists every conditional branch, select and call in each function.
+A reader then checks that each conditional branch depends on a length, a counter, an index bound or a public
+constant, never on a secret. Selects (csel, cmov) are listed apart: they do not branch.
+
+    python3 tools/asm_scan.py [--cc clang] [--cc gcc-14] [--branch-free] [function ...]
+
+Functions are named by their C names (`ceeF_polyBlock`, `ceeM_8Poly1305_finish`); without any, the defaults below.
+The scan reports; a reader judges. With --branch-free it also judges the functions of BRANCH_FREE, the arithmetic on
+secrets that has no length, loop or check of its own: the exit status is 1 if any of them has a conditional branch
+on any compiler given, or was not found. CI runs it so.
+"""
+
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+DEFAULT = [
+    "ceeF_carryOut",
+    "ceeF_polyBlock",
+    "ceeM_8Poly1305_update",
+    "ceeM_8Poly1305_finish",
+    "ceeF_chachaBlock",
+    "ceeF_chachaXor",
+    "ceeF_aeadTag",
+    "ceeM_12ConstantTime_equal",
+    "ceeF_feMul",
+    "ceeF_feSwap",
+    "ceeF_feToBytes",
+    "ceeF_x25519Ladder",
+    "ceeF_mac",
+    "ceeF_adc",
+    "ceeF_sbb",
+    "ceeF_reduceOnce",
+    "ceeF_montMul",
+    "ceeF_modAdd",
+    "ceeF_modSub",
+    "ceeF_pointAdd",
+    "ceeF_pointDouble",
+    "ceeF_scalarMul",
+    "ceeF_toAffine",
+    "ceeF_ecdsaSign",
+]
+
+# Conditional branches (arm64, x86-64): what ADR 0001 §4 rules out on secrets.
+BRANCH = re.compile(r"\s+(b\.\w+|cbn?z|tbn?z|j(?!mp\b)\w+)\b")
+# Conditional selects and sets: constant-time on both (Arm lists CSEL among its data-independent-timing
+# instructions; x86's CMOV does not branch), so reported apart, for the record.
+SELECT = re.compile(r"\s+(csel|csinc|csinv|csneg|csetm?|cinc|cinv|cneg|ccmp|ccmn|cmov\w+|set\w+)\b")
+# A stack protector's canary: x86-64 Linux's %fs:40, and the guard symbol elsewhere.
+STACK_GUARD = re.compile(r"%fs:(40|0x28)\b|stack_chk_guard")
+CALL = re.compile(r"\s+(bl|call\w*)\b")
+
+
+# The functions that must have no conditional branch at all, on any compiler: their only inputs are secrets and
+# constants, so any branch would be on a secret. The others branch on lengths, loop counters and public checks,
+# which a reader tells apart.
+BRANCH_FREE = [
+    "ceeF_carryOut",
+    "ceeF_polyBlock",
+    "ceeF_feMul",
+    "ceeF_feSwap",
+    "ceeF_feToBytes",
+    "ceeF_mac",
+    "ceeF_adc",
+    "ceeF_sbb",
+    "ceeF_reduceOnce",
+    "ceeF_modAdd",
+    "ceeF_modSub",
+]
+
+
+def functions_of(asm, name):
+    lines = asm.split("\n")
+    label = re.compile(r"^_?%s:" % re.escape(name))
+    start = next((k for k, l in enumerate(lines) if label.match(l)), None)
+    if start is None:
+        return None
+    end = start + 1
+    # The end: clang's .cfi_endproc, ELF's .size, GCC's LFE label on Mach-O (it writes its own unwind tables), or
+    # failing those, the next function's label (Mach-O's symbols start with '_'; ELF has .size).
+    while end < len(lines) and ".cfi_endproc" not in lines[end] and not re.match(r"^\s*\.size\s", lines[end]) \
+            and not re.match(r"^L?LFE\d+:", lines[end]) and not re.match(r"^_[A-Za-z]\w*:", lines[end]):
+        end += 1
+    return lines[start:end]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--cc", action="append", help="a C compiler (repeatable); default: clang")
+    parser.add_argument("--branch-free", action="store_true",
+                        help="fail if a function of BRANCH_FREE has a conditional branch")
+    parser.add_argument("functions", nargs="*")
+    args = parser.parse_args()
+    failures = []
+    compilers = args.cc or ["clang"]
+    names = args.functions or DEFAULT
+    if args.branch_free:
+        names = names + [n for n in BRANCH_FREE if n not in names]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = pathlib.Path(tmp)
+        subprocess.run(["ceesafec", "build", "--emit", "c", "-o", str(out / "c")], cwd=ROOT, check=True)
+        source = (out / "c" / "main.c").read_text()
+        for name in names:
+            source = re.sub(r"static (?:CEE_UNUSED |CEE_POLLED_INLINE |inline )*(\w+ \*?%s\()" % re.escape(name),
+                            r"\1", source)
+        (out / "c" / "scan.c").write_text(source)
+        for cc in compilers:
+            asm_path = out / ("scan-%s.s" % pathlib.Path(cc).name)
+            subprocess.run([cc, "-std=c11", "-ffp-contract=off", "-fno-math-errno", "-O2", "-w", "-I", str(out / "c"),
+                            "-S", "-o", str(asm_path), str(out / "c" / "scan.c")], check=True)
+            asm = asm_path.read_text()
+            print("== %s" % cc)
+            for name in names:
+                body = functions_of(asm, name)
+                if body is None:
+                    print("%s: not found (inlined everywhere, or renamed)" % name)
+                    if args.branch_free and name in BRANCH_FREE:
+                        failures.append("%s on %s: not found" % (name, cc))
+                    continue
+                # Each branch with the instructions before it, so a reader sees what it tests. A stack
+                # protector's check (the canary compared before the return) is public, and kept apart.
+                branches, guards = [], []
+                for k, l in enumerate(body):
+                    if BRANCH.match(l):
+                        before = [b.strip() for b in body[max(0, k - 4):k] if b.strip() and not b.strip().startswith(".")]
+                        entry = (l.strip(), before[-3:])
+                        (guards if any(STACK_GUARD.search(b) for b in before) else branches).append(entry)
+                selects = [l.strip() for l in body if SELECT.match(l)]
+                calls = sorted(set(l.strip() for l in body if CALL.match(l)))
+                print("%s: %d lines, %d conditional branches, %d stack-guard checks, %d selects, %d callees" % (
+                    name, len(body), len(branches), len(guards), len(selects), len(calls)))
+                if args.branch_free and name in BRANCH_FREE and branches:
+                    failures.append("%s on %s: %d conditional branches" % (name, cc, len(branches)))
+                for h, before in branches:
+                    print("    branch  %-24s after: %s" % (h, " | ".join(before)))
+                for h in selects:
+                    print("    select  " + h)
+                for h in calls:
+                    print("    call    " + h)
+    if args.branch_free:
+        if failures:
+            print("\nBRANCH-FREE FUNCTIONS THAT BRANCH:")
+            for f in failures:
+                print("    " + f)
+            return 1
+        print("\nbranch-free: %d functions, no conditional branch on %s" % (len(BRANCH_FREE), ", ".join(compilers)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
