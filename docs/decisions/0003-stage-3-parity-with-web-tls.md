@@ -323,5 +323,13 @@ signing carry the risk.
 - 2026-12-07: the X.509 reader (§2.3): `src/x509/der.cee`, a strict DER reader, and `src/x509/certificate.cee`.
   - Its fields, signature verification by an issuer, and the name checks (one leading wildcard label; IP addresses
     only against the SAN's).
-  - Tested on web_tls's certificates, an RSA CA with an RSA-PSS leaf, and altered DER. The path builder and the
-    chain checks (§2.3) come next.
+  - Tested on web_tls's certificates, an RSA CA with an RSA-PSS leaf, and altered DER.
+- 2026-12-07: path building and the chain checks (§2.3): `TrustStore` (anchors from DER or PEM) and `verify`.
+  - Path building: a depth-first search over the anchors and the peer's certificates. It follows the subject and
+    key identifiers, falls back when a path fails, and stops at 8 certificates or 64 signatures.
+  - The checks: validity, CA and keyCertSign, pathLen, extendedKeyUsage, the leaf's digitalSignature, DNS and IP
+    name constraints, and the host or IP address. A self-issued leaf that is itself an anchor is taken, as OpenSSL
+    takes it.
+  - Anchors may carry signature algorithms ceetls does not verify, since their own signatures are never checked.
+  - Tested on web_tls's failure cases and on generated chains, which `openssl verify` judges the same way.
+  - x509-limbo comes next.

@@ -44,6 +44,8 @@ enum SignatureKind {
     Ecdsa,
     RsaPkcs1,
     RsaPss,
+    /// One ceetls does not verify, kept only on a trust anchor, whose own signature is never checked.
+    Unsupported,
 }
 
 /// A signature algorithm: ECDSA or RSA, its hash, and PSS's salt length.
@@ -358,7 +360,7 @@ struct CertificateFields {
     };
 
     /// Reads the fields from `der`.
-    fn read(borrow mut this, der: Slice<u8>) -> Result<void, CertificateError> {
+    fn read(borrow mut this, der: Slice<u8>, anchor: bool) -> Result<void, CertificateError> {
         let bad = CertificateError.Malformed;
         let cert = derExpect(der, 0, der.length, DER_SEQUENCE) ?? { return Err(bad); };
         if (cert.next != der.length) {
@@ -398,8 +400,14 @@ struct CertificateFields {
         if (der[innerAlgorithm.at..innerAlgorithm.next] != der[outerAlgorithm.at..outerAlgorithm.next]) {
             return Err(bad);
         }
-        this.signatureAlgorithm = readSignatureAlgorithm(der, outerAlgorithm) ?? {
+        let algorithm = readSignatureAlgorithm(der, outerAlgorithm);
+        if (algorithm.isNull() && !anchor) {
             return Err(CertificateError.UnsupportedSignature);
+        }
+        this.signatureAlgorithm = algorithm ?? SignatureAlgorithm {
+            kind: SignatureKind.Unsupported,
+            hash: RsaHash.Sha256,
+            salt: 0,
         };
         let issuer = derExpect(der, innerAlgorithm.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
         if (!isName(der, issuer)) {
@@ -677,13 +685,19 @@ public struct Certificate {
     f: CertificateFields;
 
     /// The certificate in `der`, copied; an error with the reason when it is refused.
-    public fn parse(der: Slice<u8>) -> Result<Certificate, CertificateError> {
+    public fn parse(der: Slice<u8>) -> Result<Certificate, CertificateError> => Certificate.parseAs(der, false);
+
+    /// A trust anchor's certificate in `der`, copied: as `parse`, except that its signature may use an algorithm
+    /// ceetls does not verify, since an anchor's own signature is never checked (RFC 5280 §6.1.1 (d)).
+    public fn parseAnchor(der: Slice<u8>) -> Result<Certificate, CertificateError> => Certificate.parseAs(der, true);
+
+    fn parseAs(der: Slice<u8>, anchor: bool) -> Result<Certificate, CertificateError> {
         var copy = Vector<u8>.withCapacity(der.length).ok() ?? { return Err(CertificateError.OutOfMemory); };
         if (copy.extend(der).isErr()) {
             return Err(CertificateError.OutOfMemory);
         }
         var c = Certificate { bytes: copy, f: CertificateFields.empty() };
-        c.f.read(c.bytes.view())?;
+        c.f.read(c.bytes.view(), anchor)?;
         return Ok(c);
     }
 

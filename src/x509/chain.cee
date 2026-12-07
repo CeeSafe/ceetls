@@ -1,0 +1,572 @@
+// Certificate path building and validation (ADR 0003 §2.3, RFC 5280 §6): from the peer's leaf, through the
+// certificates it sent, to a trust anchor, trying the next candidate when a path fails, so that a cross-signed
+// intermediate works whichever root is trusted. It stops at 8 certificates on a path and after 64 signature
+// checks in all.
+//
+// Checked: every signature; validity at the given time, for every certificate the anchor included; CA:TRUE and
+// keyCertSign on each issuer (a version 1 certificate is accepted as an anchor only); pathLenConstraint;
+// extendedKeyUsage on every certificate that has one (the purpose, or anyExtendedKeyUsage); digitalSignature in a
+// leaf's keyUsage when present; name constraints on DNS names and IP addresses, with any constraint on email
+// addresses or URIs refusing a certificate below it that has such a name; the leaf's name (matchesHost and
+// matchesIp). Not checked: revocation (ADR 0003 §4.3), policies, and directoryName constraints.
+
+/// Why a chain was refused.
+@derive(Equal)
+public enum ChainError {
+    /// The peer sent no certificate.
+    NoCertificate,
+    /// A certificate could not be read.
+    BadCertificate(CertificateError),
+    /// No path reaches a trust anchor: no certificate's subject is the issuer the last one names.
+    UnknownIssuer,
+    /// A signature on the path does not verify.
+    BadSignature,
+    /// A certificate's time has passed.
+    Expired,
+    /// A certificate's time has not begun.
+    NotYetValid,
+    /// An issuer is not a CA (basicConstraints), or its keyUsage lacks keyCertSign.
+    NotCa,
+    /// An issuer's pathLenConstraint is exceeded.
+    PathTooLong,
+    /// The leaf's keyUsage lacks digitalSignature.
+    KeyUsage,
+    /// A certificate's extendedKeyUsage does not allow the purpose.
+    Purpose,
+    /// The leaf does not name the host or address.
+    NameMismatch,
+    /// A name on the path is outside an issuer's name constraints.
+    NameConstraint,
+    /// A path would be longer than 8 certificates, or more than 64 signatures were checked.
+    TooLong,
+    /// A version 1 certificate other than a trust anchor.
+    UnsupportedVersion,
+    /// No memory.
+    OutOfMemory,
+}
+
+/// What the leaf is for: a server's certificate, checked by a client, or a client's, checked by a server.
+public enum ChainPurpose {
+    ServerAuth,
+    ClientAuth,
+}
+
+/// The most certificates on a path, anchor included.
+const CHAIN_MAX_LENGTH: usize = 8;
+/// The most signatures checked for one chain.
+const CHAIN_MAX_SIGNATURES: usize = 64;
+/// The most certificates taken from the peer; more are an error.
+const CHAIN_MAX_PEER: usize = 16;
+
+/// Trust anchors: the roots a chain must end at.
+public struct TrustStore {
+    roots: Vector<Certificate>;
+
+    /// No anchors yet.
+    public fn create() -> TrustStore => TrustStore { roots: Vector<Certificate>.create() };
+
+    /// How many anchors there are.
+    public fn length(borrow this) -> usize => this.roots.length;
+
+    /// Adds the certificate in `der` as an anchor.
+    public fn addDer(borrow mut this, der: Slice<u8>) -> Result<void, CertificateError> {
+        let c = Certificate.parseAnchor(der)?;
+        if (this.roots.push(c).isErr()) {
+            return Err(CertificateError.OutOfMemory);
+        }
+        return Ok();
+    }
+
+    /// Adds every CERTIFICATE block of `pem` as an anchor, and returns how many were added. One with a key ceetls
+    /// does not use, or a version it does not take, is left out when `skipUnsupported` (a system's bundle holds a
+    /// few); otherwise it is an error, as is a block that is not a certificate.
+    public fn addPem(borrow mut this, pem: Slice<u8>, skipUnsupported: bool) -> Result<usize, CertificateError> {
+        var blocks = Vector<Vector<u8>>.create();
+        let ok = pemBlocks(pem, "CERTIFICATE", mut blocks).ok() ?? { return Err(CertificateError.OutOfMemory); };
+        if (!ok) {
+            return Err(CertificateError.Malformed);
+        }
+        var added: usize = 0;
+        for (i in 0..blocks.length) {
+            match (this.addDer(blocks[i].view())) {
+                Ok(_) => {
+                    added += 1;
+                }
+                Err(CertificateError.UnsupportedKey) => {
+                    if (!skipUnsupported) {
+                        return Err(CertificateError.UnsupportedKey);
+                    }
+                }
+                Err(CertificateError.UnsupportedVersion) => {
+                    if (!skipUnsupported) {
+                        return Err(CertificateError.UnsupportedVersion);
+                    }
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(added);
+    }
+
+    /// Checks `chain`, the peer's certificates in DER with its leaf first, against these anchors at `now` (seconds
+    /// since 1970-01-01 UTC), for `purpose`, and that the leaf names `host` (a DNS name, or an IP address in its
+    /// text form) when it is not empty.
+    public fn verify(
+        borrow this,
+        chain: Slice<Vector<u8>>,
+        now: i64,
+        purpose: ChainPurpose,
+        host: StringView,
+    ) -> Result<void, ChainError> {
+        if (chain.length == 0) {
+            return Err(ChainError.NoCertificate);
+        }
+        if (chain.length > CHAIN_MAX_PEER) {
+            return Err(ChainError.TooLong);
+        }
+        var peer = Vector<Certificate>.withCapacity(chain.length).ok() ?? { return Err(ChainError.OutOfMemory); };
+        for (i in 0..chain.length) {
+            let c = match (Certificate.parse(chain[i].view())) {
+                Ok(c) => c,
+                Err(CertificateError.OutOfMemory) => {
+                    return Err(ChainError.OutOfMemory);
+                }
+                Err(e) => {
+                    return Err(ChainError.BadCertificate(e));
+                }
+            };
+            if (peer.push(c).isErr()) {
+                return Err(ChainError.OutOfMemory);
+            }
+        }
+        if (peer[0].f.version != 3) {
+            return Err(ChainError.UnsupportedVersion);
+        }
+        checkValidity(peer[0], now)?;
+        if (!allowsPurpose(peer[0], purpose)) {
+            return Err(ChainError.Purpose);
+        }
+        if (peer[0].f.hasKeyUsage && (peer[0].f.keyUsage & KEY_USAGE_DIGITAL_SIGNATURE) == 0) {
+            return Err(ChainError.KeyUsage);
+        }
+        if (host.length > 0) {
+            var address = [0u8; 16];
+            let length = parseIpAddress(host.bytes(), mut address[..]);
+            let named = if (length > 0) peer[0].matchesIp(address[..length]) else peer[0].matchesHost(host);
+            if (!named) {
+                return Err(ChainError.NameMismatch);
+            }
+        }
+        // A self-issued leaf that is itself an anchor: a self-signed certificate trusted as it is, as OpenSSL takes it.
+        for (r in 0..this.roots.length) {
+            if (peer[0].subjectDer() == peer[0].issuerDer() && this.roots[r].der() == peer[0].der()) {
+                return Ok();
+            }
+        }
+        var search = ChainSearch {
+            now: now,
+            purpose: purpose,
+            signatures: 0,
+            used: [false; 16],
+            path: [0usize; 8],
+            length: 1,
+            error: ChainError.UnknownIssuer,
+            found: false,
+        };
+        extendPath(mut search, peer.view(), this.roots.view());
+        if (search.found) {
+            return Ok();
+        }
+        return Err(search.error);
+    }
+}
+
+/// The state of the search: the path so far (indexes into the peer's certificates; 0 is the leaf), which of the
+/// peer's certificates it uses, the signatures checked, and the most telling failure.
+struct ChainSearch {
+    now: i64;
+    purpose: ChainPurpose;
+    signatures: usize;
+    used: [bool; 16];
+    path: [usize; 8];
+    length: usize;
+    error: ChainError;
+    found: bool;
+}
+
+/// Whether `c` is valid at `now`.
+fn checkValidity(c: borrow Certificate, now: i64) -> Result<void, ChainError> {
+    if (now < c.f.validFrom) {
+        return Err(ChainError.NotYetValid);
+    }
+    if (now > c.f.validUntil) {
+        return Err(ChainError.Expired);
+    }
+    return Ok();
+}
+
+/// Whether `c`'s extendedKeyUsage, if it has one, allows `purpose`.
+fn allowsPurpose(c: borrow Certificate, purpose: ChainPurpose) -> bool {
+    if (!c.f.hasExtendedKeyUsage || c.f.anyExtendedKeyUsage) {
+        return true;
+    }
+    return match (purpose) {
+        ChainPurpose.ServerAuth => c.f.serverAuth,
+        ChainPurpose.ClientAuth => c.f.clientAuth,
+    };
+}
+
+/// Whether `issuer` may be `child`'s issuer by name: its subject is the issuer `child` names, and their key
+/// identifiers, when both have one, are the same.
+fn mayHaveIssued(issuer: borrow Certificate, child: borrow Certificate) -> bool {
+    if (issuer.subjectDer() != child.issuerDer()) {
+        return false;
+    }
+    if (!issuer.f.subjectKeyId.isEmpty() && !child.f.authorityKeyId.isEmpty()) {
+        let a = issuer.der()[issuer.f.subjectKeyId.start..issuer.f.subjectKeyId.end];
+        let b = child.der()[child.f.authorityKeyId.start..child.f.authorityKeyId.end];
+        return a == b;
+    }
+    return true;
+}
+
+/// The checks of an issuer (`anchor` or an intermediate) with `below` intermediates under it, once its signature
+/// on its child verified.
+fn checkIssuer(c: borrow Certificate, anchor: bool, below: usize, s: borrow ChainSearch) -> Result<void, ChainError> {
+    if (c.f.version == 1) {
+        if (!anchor) {
+            return Err(ChainError.UnsupportedVersion);
+        }
+    } else if (!c.f.hasBasicConstraints || !c.f.ca) {
+        return Err(ChainError.NotCa);
+    }
+    if (c.f.hasKeyUsage && (c.f.keyUsage & KEY_USAGE_KEY_CERT_SIGN) == 0) {
+        return Err(ChainError.NotCa);
+    }
+    checkValidity(c, s.now)?;
+    if (c.f.pathLength >= 0 && truncate<i64>(below) > c.f.pathLength) {
+        return Err(ChainError.PathTooLong);
+    }
+    if (!allowsPurpose(c, s.purpose)) {
+        return Err(ChainError.Purpose);
+    }
+    return Ok();
+}
+
+/// Records `e` as the search's failure, unless a more telling one is there already: any failure of a certificate
+/// that may have been the issuer says more than UnknownIssuer.
+fn noteFailure(s: borrow mut ChainSearch, e: ChainError) {
+    if (s.error == ChainError.UnknownIssuer) {
+        s.error = e;
+    }
+}
+
+/// Extends the path from its last certificate: to an anchor, which ends it, or else to one of the peer's
+/// certificates, then on. Sets `found` when a path is complete.
+fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<Certificate>) {
+    let child = s.path[s.length - 1];
+    let below = s.length - 1;
+    for (r in 0..roots.length) {
+        if (!mayHaveIssued(roots[r], peer[child])) {
+            continue;
+        }
+        if (s.signatures == CHAIN_MAX_SIGNATURES) {
+            noteFailure(mut s, ChainError.TooLong);
+            return;
+        }
+        s.signatures += 1;
+        if (!peer[child].isSignedBy(roots[r])) {
+            noteFailure(mut s, ChainError.BadSignature);
+            continue;
+        }
+        match (checkIssuer(roots[r], true, below, s)) {
+            Ok(_) => {}
+            Err(e) => {
+                noteFailure(mut s, e);
+                continue;
+            }
+        }
+        match (checkNameConstraints(s, peer, roots[r])) {
+            Ok(_) => {
+                s.found = true;
+                return;
+            }
+            Err(e) => {
+                noteFailure(mut s, e);
+                continue;
+            }
+        }
+    }
+    if (s.length + 2 > CHAIN_MAX_LENGTH) {
+        // One more intermediate and its anchor would make the path too long.
+        for (i in 1..peer.length) {
+            if (!s.used[i] && mayHaveIssued(peer[i], peer[child])) {
+                noteFailure(mut s, ChainError.TooLong);
+            }
+        }
+        return;
+    }
+    for (i in 1..peer.length) {
+        if (s.used[i] || i == child || !mayHaveIssued(peer[i], peer[child])) {
+            continue;
+        }
+        if (s.signatures == CHAIN_MAX_SIGNATURES) {
+            noteFailure(mut s, ChainError.TooLong);
+            return;
+        }
+        s.signatures += 1;
+        if (!peer[child].isSignedBy(peer[i])) {
+            noteFailure(mut s, ChainError.BadSignature);
+            continue;
+        }
+        match (checkIssuer(peer[i], false, below, s)) {
+            Ok(_) => {}
+            Err(e) => {
+                noteFailure(mut s, e);
+                continue;
+            }
+        }
+        s.used[i] = true;
+        s.path[s.length] = i;
+        s.length += 1;
+        extendPath(mut s, peer, roots);
+        if (s.found) {
+            return;
+        }
+        s.length -= 1;
+        s.used[i] = false;
+    }
+}
+
+/// The name constraints of every issuer on the complete path (the intermediates, then `anchor`) on every
+/// certificate below it.
+fn checkNameConstraints(
+    s: borrow ChainSearch,
+    peer: Slice<Certificate>,
+    anchor: borrow Certificate,
+) -> Result<void, ChainError> {
+    for (k in 1..s.length) {
+        if (peer[s.path[k]].f.hasNameConstraints) {
+            for (j in 0..k) {
+                if (!withinConstraints(peer[s.path[k]], peer[s.path[j]])) {
+                    return Err(ChainError.NameConstraint);
+                }
+            }
+        }
+    }
+    if (anchor.f.hasNameConstraints) {
+        for (j in 0..s.length) {
+            if (!withinConstraints(anchor, peer[s.path[j]])) {
+                return Err(ChainError.NameConstraint);
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Whether every DNS name and IP address in `c`'s subjectAltName is within `ca`'s name constraints, and `c` has
+/// no email address or URI when `ca` constrains those (ceetls does not check them, so it refuses rather than
+/// guess). A subtree with a minimum or a maximum (RFC 5280 says they must not be there) refuses everything.
+fn withinConstraints(ca: borrow Certificate, c: borrow Certificate) -> bool {
+    let caDer = ca.der();
+    let der = c.der();
+    var at = c.f.subjectAltName.start;
+    while (at < c.f.subjectAltName.end) {
+        let name = derRead(der, at, c.f.subjectAltName.end) ?? { return false; };
+        let value = der[name.start..name.end];
+        if (name.tag == NAME_DNS || name.tag == NAME_IP || name.tag == NAME_EMAIL || name.tag == NAME_URI) {
+            let permitted = subtreesMatch(caDer, ca.f.permittedSubtrees, name.tag, value);
+            let excluded = subtreesMatch(caDer, ca.f.excludedSubtrees, name.tag, value);
+            if (permitted == SUBTREES_BAD || excluded == SUBTREES_BAD || excluded == SUBTREES_MATCH ||
+                permitted == SUBTREES_NO_MATCH) {
+                return false;
+            }
+            if ((name.tag == NAME_EMAIL || name.tag == NAME_URI) &&
+                (permitted != SUBTREES_NONE || excluded != SUBTREES_NONE)) {
+                return false;
+            }
+        }
+        at = name.next;
+    }
+    return true;
+}
+
+/// subtreesMatch's answers.
+const SUBTREES_NONE: u8 = 0;     // no subtree of the name's type
+const SUBTREES_MATCH: u8 = 1;    // one of them matches
+const SUBTREES_NO_MATCH: u8 = 2; // there are some, and none matches
+const SUBTREES_BAD: u8 = 3;      // malformed, or with a minimum or maximum
+
+/// Whether a name of type `tag` and value `value` is within the GeneralSubtrees at `span` of `der`.
+fn subtreesMatch(der: Slice<u8>, span: Span, tag: u8, value: Slice<u8>) -> u8 {
+    var result = SUBTREES_NONE;
+    var at = span.start;
+    while (at < span.end) {
+        let subtree = derExpect(der, at, span.end, DER_SEQUENCE) ?? { return SUBTREES_BAD; };
+        let base = derRead(der, subtree.start, subtree.end) ?? { return SUBTREES_BAD; };
+        if (base.next != subtree.end) {
+            return SUBTREES_BAD;
+        }
+        if (base.tag == tag) {
+            if (result == SUBTREES_NONE) {
+                result = SUBTREES_NO_MATCH;
+            }
+            let constraint = der[base.start..base.end];
+            let matched = if (tag == NAME_DNS) dnsWithin(
+                value,
+                constraint,
+            ) else if (tag == NAME_IP) ipWithin(value, constraint) else false;
+            if (matched) {
+                result = SUBTREES_MATCH;
+            }
+        }
+        at = subtree.next;
+    }
+    return result;
+}
+
+/// Whether DNS name `name` is within the dNSName constraint `constraint` (RFC 5280 §4.2.1.10): the empty
+/// constraint holds every name; `example.com` holds itself and the names under it; `.example.com` only the names
+/// under it. Ignoring case.
+fn dnsWithin(name: Slice<u8>, constraint: Slice<u8>) -> bool {
+    if (constraint.length == 0) {
+        return true;
+    }
+    if (constraint[0] == 0x2e) {
+        return name.length > constraint.length &&
+            asciiEqualIgnoringCase(name[name.length - constraint.length..], constraint);
+    }
+    if (name.length == constraint.length) {
+        return asciiEqualIgnoringCase(name, constraint);
+    }
+    return name.length > constraint.length && name[name.length - constraint.length - 1] == 0x2e &&
+        asciiEqualIgnoringCase(name[name.length - constraint.length..], constraint);
+}
+
+/// Whether IP address `address` (4 or 16 bytes) is within the iPAddress constraint `constraint`: an address and a
+/// mask of the same family (8 or 32 bytes).
+fn ipWithin(address: Slice<u8>, constraint: Slice<u8>) -> bool {
+    if (constraint.length != 2 * address.length) {
+        return false;
+    }
+    let n = address.length;
+    for (i in 0..n) {
+        let mask = constraint[n + i];
+        if ((address[i] & mask) != (constraint[i] & mask)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The IP address written in `text` (dotted IPv4, or IPv6 with `::`, optionally in brackets), into `out`; its length
+/// (4 or 16), or 0 when `text` is not one.
+fn parseIpAddress(text: Slice<u8>, out: SliceMut<u8>) -> usize {
+    var t = text;
+    if (t.length >= 2 && t[0] == 0x5b && t[t.length - 1] == 0x5d) {
+        t = t[1..t.length - 1];
+    }
+    var colon = false;
+    for (i in 0..t.length) {
+        if (t[i] == 0x3a) {
+            colon = true;
+        }
+    }
+    if (!colon) {
+        // a.b.c.d, each 0 to 255 in decimal without leading zeros.
+        var part: usize = 0;
+        var value: u32 = 0;
+        var digits: usize = 0;
+        for (i in 0..t.length + 1) {
+            if (i == t.length || t[i] == 0x2e) {
+                if (digits == 0 || part > 3 || (digits > 1 && t[i - digits] == 0x30)) {
+                    return 0;
+                }
+                out[part] = truncate<u8>(value);
+                part += 1;
+                value = 0;
+                digits = 0;
+            } else if (t[i] >= 0x30 && t[i] <= 0x39 && digits < 3) {
+                value = value * 10 + (t[i] - 0x30) as u32;
+                digits += 1;
+                if (value > 255) {
+                    return 0;
+                }
+            } else {
+                return 0;
+            }
+        }
+        return if (part == 4) 4 else 0;
+    }
+    // IPv6: up to 8 groups of 1 to 4 hex digits, one `::` at most standing for one or more zero groups.
+    var groups = [0u16; 8];
+    var count: usize = 0;
+    var gap: usize = 8; // where `::` is, in groups; 8 when there is none
+    var i: usize = 0;
+    if (t.length >= 2 && t[0] == 0x3a && t[1] == 0x3a) {
+        gap = 0;
+        i = 2;
+    } else if (t.length > 0 && t[0] == 0x3a) {
+        return 0;
+    }
+    while (i < t.length) {
+        var value: u16 = 0;
+        var digits: usize = 0;
+        while (i < t.length && t[i] != 0x3a) {
+            let c = asciiLower(t[i]);
+            var d: u16 = 0;
+            if (c >= 0x30 && c <= 0x39) {
+                d = (c - 0x30) as u16;
+            } else if (c >= 0x61 && c <= 0x66) {
+                d = (c - 0x61 + 10) as u16;
+            } else {
+                return 0;
+            }
+            if (digits == 4) {
+                return 0;
+            }
+            value = value * 16 + d;
+            digits += 1;
+            i += 1;
+        }
+        if (digits == 0 || count == 8) {
+            return 0;
+        }
+        groups[count] = value;
+        count += 1;
+        if (i < t.length) {
+            i += 1; // the colon
+            if (i < t.length && t[i] == 0x3a) {
+                if (gap != 8) {
+                    return 0;
+                }
+                gap = count;
+                i += 1;
+            } else if (i == t.length) {
+                return 0; // a trailing single colon
+            }
+        }
+    }
+    if ((gap == 8 && count != 8) || (gap != 8 && count > 7)) {
+        return 0;
+    }
+    var full = [0u16; 8];
+    if (gap == 8) {
+        full = groups;
+    } else {
+        let tail = count - gap;
+        for (k in 0..gap) {
+            full[k] = groups[k];
+        }
+        for (k in 0..tail) {
+            full[8 - tail + k] = groups[gap + k];
+        }
+    }
+    for (k in 0..8usize) {
+        out[2 * k] = truncate<u8>(full[k] >> 8);
+        out[2 * k + 1] = truncate<u8>(full[k]);
+    }
+    return 16;
+}

@@ -81,4 +81,8 @@ Made for these tests with OpenSSL (LibreSSL 3.3.6); `tools/pem_to_cee.py` turns 
   `rsa.test` that it signed with RSASSA-PSS over SHA-384 (MGF1 with SHA-384, a 48-byte salt). Both were made with
   OpenSSL 3.6 (`openssl req -x509`, then `openssl x509 -req -sigopt rsa_padding_mode:pss`); their keys were not
   kept.
+- `chain-*.pem`: chains made by `tools/make_x509_chains.sh` (P-256, OpenSSL 3; the keys are not kept): a root, an
+  intermediate and a leaf; the intermediate cross-signed by a second root; a pathLen 0 CA with a CA and a leaf under
+  it; a CA permitted only `good.test`, with a leaf inside and one outside; an issuer that is not a CA; and a
+  self-signed server certificate. `openssl verify` judges each as `tests/x509_chain_tests.cee` does.
 

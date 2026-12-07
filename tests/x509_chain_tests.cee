@@ -1,0 +1,225 @@
+// The chain checker (src/x509/chain.cee): web_tls's certificates, as web_tls's tests use them (expired, not yet
+// valid, the wrong host, a bad signature, an unknown root, a client's certificate), and the chains of
+// tools/make_x509_chains.sh (an intermediate, a cross-signed one, pathLen, name constraints, an issuer that is not a
+// CA), each of which OpenSSL 3 judges as these tests do.
+
+/// 2027-01-15, within every fixture's validity except the expired and future ones.
+const CHAIN_NOW: i64 = 1800000000;
+
+/// The DERs of `pems`, in order.
+fn chainOf(pems: Slice<StringView>) -> Result<Vector<Vector<u8>>, AllocError> {
+    var chain = Vector<Vector<u8>>.create();
+    for (i in 0..pems.length) {
+        chain.push(certificateDerOf(pems[i]))?;
+    }
+    return Ok(chain);
+}
+
+/// A store of the anchors `pems`.
+fn storeOf(pems: Slice<StringView>) -> Result<TrustStore, AllocError> {
+    var store = TrustStore.create();
+    for (i in 0..pems.length) {
+        match (store.addPem(pems[i].bytes(), false)) {
+            Ok(_) => {}
+            Err(CertificateError.OutOfMemory) => {
+                return Err(AllocError.OutOfMemory);
+            }
+            Err(e) => {
+                panic("an anchor was refused");
+            }
+        }
+    }
+    return Ok(store);
+}
+
+/// The outcome of checking `chain` against `roots` for a server named `host`: out of memory as an AllocError.
+fn chainOutcome(
+    roots: Slice<StringView>,
+    chain: Slice<StringView>,
+    purpose: ChainPurpose,
+    host: StringView,
+) -> Result<Result<void, ChainError>, AllocError> {
+    let store = storeOf(roots)?;
+    let c = chainOf(chain)?;
+    let r = store.verify(c.view(), CHAIN_NOW, purpose, host);
+    return match (r) {
+        Err(ChainError.OutOfMemory) => Err(AllocError.OutOfMemory),
+        _ => Ok(r),
+    };
+}
+
+/// Whether the outcome is `expected`: success when it is null, else that error.
+fn expectChain(
+    roots: Slice<StringView>,
+    chain: Slice<StringView>,
+    host: StringView,
+    expected: ChainError?,
+) -> Result<bool, AllocError> {
+    let r = chainOutcome(roots, chain, ChainPurpose.ServerAuth, host)?;
+    return Ok(match (r) {
+        Ok(_) => expected.isNull(),
+        Err(e) => expected == Some(e),
+    });
+}
+
+@test
+fn chainWebTlsServer() -> Result<void, TestFailure> {
+    let roots = [webCaPem()];
+    if (!expectChain(roots[..], [webServerPem()][..], "localhost", null)! ||
+        !expectChain(roots[..], [webServerPem()][..], "127.0.0.1", null)! ||
+        !expectChain(roots[..], [webServerPem()][..], "::1", null)! ||
+        !expectChain(roots[..], [webServerPem()][..], "[::1]", null)! ||
+        !expectChain(roots[..], [webServerPem()][..], "", null)!) {
+        return Check.fail("the server's chain");
+    }
+    if (!expectChain(roots[..], [webWildPem()][..], "x.wild.test", null)!) {
+        return Check.fail("the wildcard's chain");
+    }
+    return Ok();
+}
+
+@test
+fn chainWebTlsFailures() -> Result<void, TestFailure> {
+    let roots = [webCaPem()];
+    if (!expectChain(roots[..], [webExpiredPem()][..], "localhost", ChainError.Expired)!) {
+        return Check.fail("expired");
+    }
+    if (!expectChain(roots[..], [webFuturePem()][..], "localhost", ChainError.NotYetValid)!) {
+        return Check.fail("not yet valid");
+    }
+    if (!expectChain(roots[..], [webWronghostPem()][..], "localhost", ChainError.NameMismatch)! ||
+        !expectChain(roots[..], [webServerPem()][..], "127.0.0.2", ChainError.NameMismatch)!) {
+        return Check.fail("the wrong host");
+    }
+    if (!expectChain(roots[..], [webBadsigPem()][..], "localhost", ChainError.BadSignature)!) {
+        return Check.fail("a bad signature");
+    }
+    if (!expectChain(roots[..], [webStrangerPem()][..], "localhost", ChainError.UnknownIssuer)!) {
+        return Check.fail("an unknown root");
+    }
+    // A client's certificate (clientAuth only) offered as a server's.
+    if (!expectChain(roots[..], [webClientPem()][..], "", ChainError.Purpose)!) {
+        return Check.fail("a client's certificate as a server's");
+    }
+    let r = chainOutcome(roots[..], [webClientPem()][..], ChainPurpose.ClientAuth, "")!;
+    if (r.isErr()) {
+        return Check.fail("a client's certificate");
+    }
+    return Ok();
+}
+
+@test
+fn chainThroughIntermediates() -> Result<void, TestFailure> {
+    // In order, out of order, and with an unrelated certificate among them.
+    if (!expectChain([chainRootPem()][..], [chainLeafPem(), chainIntPem()][..], "leaf.chain.test", null)! ||
+        !expectChain([chainRootPem()][..], [chainLeafPem(), webCaPem(), chainIntPem()][..], "leaf.chain.test", null)!) {
+        return Check.fail("the intermediate's chain");
+    }
+    // Without the intermediate, the leaf's issuer is unknown.
+    if (!expectChain([chainRootPem()][..], [chainLeafPem()][..], "leaf.chain.test", ChainError.UnknownIssuer)!) {
+        return Check.fail("a missing intermediate");
+    }
+    // Trusting only the second root: the first intermediate leads nowhere, the cross-signed one gets there.
+    if (!expectChain(
+        [chainRoot2Pem()][..],
+        [chainLeafPem(), chainIntPem(), chainIntCrossPem()][..],
+        "leaf.chain.test",
+        null,
+    )!) {
+        return Check.fail("the cross-signed intermediate");
+    }
+    if (!expectChain(
+        [chainRoot2Pem(), chainRootPem()][..],
+        [chainLeafPem(), chainIntPem()][..],
+        "leaf.chain.test",
+        null,
+    )!) {
+        return Check.fail("two roots");
+    }
+    return Ok();
+}
+
+@test
+fn chainConstraints() -> Result<void, TestFailure> {
+    let roots = [chainRootPem()];
+    if (!expectChain(
+        roots[..],
+        [chainLeafUnderPl0Pem(), chainIntUnderPl0Pem(), chainIntPl0Pem()][..],
+        "deep.chain.test",
+        ChainError.PathTooLong,
+    )!) {
+        return Check.fail("pathLen");
+    }
+    if (!expectChain(roots[..], [chainLeafNcGoodPem(), chainIntNcPem()][..], "a.good.test", null)!) {
+        return Check.fail("a name within the constraints");
+    }
+    if (!expectChain(
+        roots[..],
+        [chainLeafNcBadPem(), chainIntNcPem()][..],
+        "a.bad.test",
+        ChainError.NameConstraint,
+    )!) {
+        return Check.fail("a name outside the constraints");
+    }
+    if (!expectChain(
+        roots[..],
+        [chainLeafUnderNotcaPem(), chainNotcaPem()][..],
+        "x.chain.test",
+        ChainError.NotCa,
+    )!) {
+        return Check.fail("an issuer that is not a CA");
+    }
+    return Ok();
+}
+
+@test
+fn chainRsaAndAnchors() -> Result<void, TestFailure> {
+    if (!expectChain([rsaCaPem()][..], [rsaPssLeafPem()][..], "rsa.test", null)!) {
+        return Check.fail("the RSA-PSS leaf");
+    }
+    // A self-signed certificate trusted as it is; a CA's certificate, without digitalSignature, cannot be a leaf;
+    // and a leaf that is not self-issued is not trusted for being an anchor.
+    if (!expectChain([chainSelfPem()][..], [chainSelfPem()][..], "self.chain.test", null)!) {
+        return Check.fail("a trusted self-signed certificate");
+    }
+    if (!expectChain([webCaPem()][..], [webCaPem()][..], "", ChainError.KeyUsage)!) {
+        return Check.fail("a CA's certificate as a leaf");
+    }
+    if (!expectChain([webServerPem()][..], [webServerPem()][..], "localhost", ChainError.UnknownIssuer)!) {
+        return Check.fail("a leaf trusted for being an anchor");
+    }
+    let empty: Slice<StringView> = [];
+    if (!expectChain([webCaPem()][..], empty, "", ChainError.NoCertificate)!) {
+        return Check.fail("no certificate");
+    }
+    return Ok();
+}
+
+@test
+fn chainIpAddresses() -> Result<void, TestFailure> {
+    var out = [0u8; 16];
+    let good: [StringView; 6] = ["127.0.0.1", "::1", "[::1]", "2001:db8::8:800:200c:417a", "::", "1:2:3:4:5:6:7:8"];
+    let lengths: [usize; 6] = [4, 16, 16, 16, 16, 16];
+    for (i in 0..6usize) {
+        if (parseIpAddress(good[i].bytes(), mut out[..]) != lengths[i]) {
+            return Check.fail("an address is not read");
+        }
+    }
+    let bad: [StringView; 9] = [
+        "1.2.3",
+        "1.2.3.4.5",
+        "256.1.1.1",
+        "01.2.3.4",
+        "1::2::3",
+        ":1",
+        "1:2:3:4:5:6:7:8:9",
+        "localhost",
+        "12345::",
+    ];
+    for (i in 0..9usize) {
+        if (parseIpAddress(bad[i].bytes(), mut out[..]) != 0) {
+            return Check.fail("a text that is not an address is read as one");
+        }
+    }
+    return Ok();
+}
