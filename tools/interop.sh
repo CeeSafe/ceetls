@@ -92,6 +92,23 @@ echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -no_ems 2>&1 | gre
     | grep -q "warning no_renegotiation" || fail "renegotiation gets no_renegotiation"
 echo "TLS 1.2: every suite and signature, curl, resumption, and the refusals (fallback, no EMS, renegotiation)"
 
+# ADR 0003 §2.6: a server that requires a client certificate from web_tls's test CA, in TLS 1.3 and 1.2.
+MTLS_PORT=$((PORT + 2))
+X509="$ROOT/tests/vectors/x509"
+"$ROOT/web/examples/https/out/https" "$CA" "$ROOT/tests/vectors/pem/a.pkcs8.key" "$MTLS_PORT" "$X509/web-ca.pem" \
+    >/dev/null &
+MTLS_SERVER=$!
+trap 'kill $SERVER $RSA_SERVER $MTLS_SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
+sleep 2
+for version in -tls1_3 -tls1_2; do
+    printf 'GET / HTTP/1.0\r\n\r\n' | "$OPENSSL" s_client -connect "127.0.0.1:$MTLS_PORT" -servername localhost \
+        -CAfile "$CA" $version -cert "$X509/web-client.pem" -key "$X509/web-client.key" -ign_eof 2>&1 \
+        | grep -q "hello over ceetls" || fail "a client certificate, $version"
+    printf 'GET / HTTP/1.0\r\n\r\n' | "$OPENSSL" s_client -connect "127.0.0.1:$MTLS_PORT" -servername localhost \
+        -CAfile "$CA" $version -ign_eof 2>&1 | grep -q "hello over ceetls" && fail "no client certificate, $version"
+done
+echo "s_client: a required client certificate, in TLS 1.3 and 1.2; none refused"
+
 out=$(printf '\026\003\001\000\005\001\000\000\001\000' | nc -w 2 127.0.0.1 "$PORT" | od -An -tx1 | tr -d ' \n')
 [ "$out" = "15030300020232" ] || fail "a truncated ClientHello gets decode_error"
 echo "a truncated ClientHello: decode_error"

@@ -317,6 +317,7 @@ public struct ClientConnection {
     serverGroup12: u16;
     serverShare12: Vector<u8>;
     ticketDue12: bool;
+    messages12: Vector<u8>; // the handshake's messages until the client's flight, for its CertificateVerify
 
     /// A connection to `host` (a DNS name, sent as SNI, or an IP address), with its ClientHello waiting in the
     /// output. The server's certificate must name `host`; an empty `host` checks no name. `session`, when it is
@@ -399,6 +400,7 @@ public struct ClientConnection {
             serverGroup12: 0,
             serverShare12: Vector<u8>.create(),
             ticketDue12: false,
+            messages12: Vector<u8>.create(),
         };
         var random = [0u8; 32];
         if (!conn.entropy.fill(mut random[..])) {

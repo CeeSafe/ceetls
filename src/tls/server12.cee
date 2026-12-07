@@ -21,6 +21,8 @@ const NAMED_CURVE: u8 = 3;
 const RSA_PKCS1_SCHEMES: [u16; 3] = [0x0401, 0x0501, 0x0601];
 /// ECDSA's TLS 1.2 schemes for a P-256 key: in TLS 1.2 the curve is not part of the scheme, only the hash.
 const ECDSA_SCHEMES12: [u16; 2] = [0x0403, 0x0503];
+/// The schemes a TLS 1.2 CertificateRequest lists: ECDSA's, RSA-PSS's, then PKCS#1 v1.5's.
+const VERIFY_SCHEMES12: [u16; 8] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601];
 
 fn unexpected12() -> Result<bool, TlsError> => Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
 
@@ -133,10 +135,8 @@ fn handleClientHello12(
     if (!ch.uncompressedPoints) {
         return Err(TlsError.Alert(AlertDescription.IllegalParameter));
     }
-    if (c.clientAuth != CLIENT_AUTH_NONE) {
-        // Client certificates are TLS 1.3's here.
-        return Err(TlsError.Alert(AlertDescription.ProtocolVersion));
-    }
+    // A CertificateVerify signs the handshake's messages themselves (RFC 5246 §7.4.8): kept when one may come.
+    s.certificateRequested = c.clientAuth != CLIENT_AUTH_NONE;
     let certified = c.certificateFor(ch.serverName.view());
     let rsa = match (borrow certified.key) {
         Some(SigningKey.Rsa(_)) => true,
@@ -158,7 +158,9 @@ fn handleClientHello12(
                 let now = c.now();
                 let fresh = if (now < t.issuedMillis) t.issuedMillis - now <= TICKET_CLOCK_SKEW
                     else now - t.issuedMillis <= (t.lifetime as u64) * 1000;
-                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && fresh &&
+                // A ticket from an anonymous connection does not resume where a certificate is required.
+                let identified = c.clientAuth != CLIENT_AUTH_REQUIRE || t.peerCertificate.length > 0;
+                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && fresh && identified &&
                     t.serverName.view() == ch.serverName.view()) {
                     resumed = t;
                 }
@@ -185,7 +187,7 @@ fn handleClientHello12(
     s.suite = suite.aead;
     s.sha384 = suiteUsesSha384(suite.aead);
     s.transcript = Transcript.create(s.sha384);
-    s.transcript.update(message);
+    hash12(s, message)?;
 
     // ALPN: the server's first protocol the client offers.
     if (ch.hasAlpn && c.alpn.length > 0) {
@@ -251,14 +253,18 @@ fn handleClientHello12(
     }
     w.close(exts, 2);
     w.close(bodyAt, 3);
-    s.transcript.update(w.bytes.view());
+    hash12(s, w.bytes.view())?;
 
     match (resumed) {
         Some(t) => {
             // The abbreviated handshake: the session's master secret, the server's Finished first.
             s.master12[..].copyFrom(t.psk.view());
             s.pskAccepted = true;
+            s.certificateRequested = false;
             s.clientChain.clear();
+            if (t.peerCertificate.length > 0) {
+                memory(s.clientChain.push(memory(copyBytes(t.peerCertificate.view()))?))?;
+            }
             if (s.config.get().keyLogging) {
                 let theirs = s.clientRandom;
                 logKey(mut s.keyLog, "CLIENT_RANDOM", theirs[..], s.master12[..])?;
@@ -289,7 +295,7 @@ fn handleClientHello12(
     }
     w.close(list, 3);
     w.close(certAt, 3);
-    s.transcript.update(w.bytes.view()[certificateAt..]);
+    hash12(s, w.bytes.view()[certificateAt..])?;
 
     // ServerKeyExchange (RFC 8422 §5.4): an ECDHE key, signed over both randoms.
     var group: u16 = 0;
@@ -341,13 +347,110 @@ fn handleClientHello12(
     memory(w.u16(scheme))?;
     writeSignature12(mut w, certified, scheme, signed.view())?;
     w.close(skeAt, 3);
+    if (s.certificateRequested) {
+        // CertificateRequest (RFC 5246 §7.4.4): ECDSA or RSA keys, the schemes the server verifies, any CA.
+        memory(w.u8(HANDSHAKE_CERTIFICATE_REQUEST))?;
+        let crAt = memory(w.open(3))?;
+        let types = memory(w.open(1))?;
+        memory(w.u8(64))?; // ecdsa_sign
+        memory(w.u8(1))?;  // rsa_sign
+        w.close(types, 1);
+        let schemes = memory(w.open(2))?;
+        for (verified in VERIFY_SCHEMES12) {
+            memory(w.u16(verified))?;
+        }
+        w.close(schemes, 2);
+        memory(w.u16(0))?;
+        w.close(crAt, 3);
+    }
     let doneAt = w.bytes.length;
     memory(w.u8(HANDSHAKE_SERVER_HELLO_DONE))?;
     memory(w.u24(0))?;
-    s.transcript.update(w.bytes.view()[keyExchangeAt..]);
+    hash12(s, w.bytes.view()[keyExchangeAt..])?;
     s.signatureScheme = scheme;
     s.plainRecord(CONTENT_HANDSHAKE, w.bytes.view())?;
+    s.state = if (s.certificateRequested) ServerState.ExpectClientCertificate else ServerState.ExpectClientKeyExchange;
+    return Ok();
+}
+
+/// Adds handshake messages to the transcript, and to the bytes a client's CertificateVerify signs while one may come.
+fn hash12(s: borrow mut ServerConnection, bytes: Slice<u8>) -> Result<void, TlsError> {
+    s.transcript.update(bytes);
+    if (s.certificateRequested) {
+        if (s.messages12.length + bytes.length > HANDSHAKE_INPUT_MAX + 65536) {
+            return Err(TlsError.Alert(AlertDescription.InternalError));
+        }
+        memory(s.messages12.extend(bytes))?;
+    }
+    return Ok();
+}
+
+/// The client's Certificate (RFC 5246 §7.4.6): none (refused when one is required), or a chain to a client root.
+fn handleClientCertificate12(s: borrow mut ServerConnection, message: Slice<u8>) -> Result<void, TlsError> {
+    let decode = TlsError.Alert(AlertDescription.DecodeError);
+    var r = Cursor.over(message);
+    r.at = 4;
+    var list = r.vector(message, 3, 0, 16777215) ?? { return Err(decode); };
+    if (!r.finished()) {
+        return Err(decode);
+    }
+    while (!list.finished()) {
+        let data = list.vector(message, 3, 1, 16777215) ?? { return Err(decode); };
+        if (s.clientChain.length == CHAIN_MAX_PEER) {
+            return Err(TlsError.PeerCertificate(ChainError.TooLong));
+        }
+        memory(s.clientChain.push(memory(copyBytes(message[data.at..data.end]))?))?;
+    }
+    let config = s.config.clone();
+    let c = config.get();
+    if (s.clientChain.length == 0) {
+        if (c.clientAuth == CLIENT_AUTH_REQUIRE) {
+            return Err(TlsError.Alert(AlertDescription.HandshakeFailure)); // RFC 5246 §7.4.6
+        }
+    } else {
+        let now = truncate<i64>(c.now() / 1000);
+        match (c.clientRoots.verify(s.clientChain.view(), now, ChainPurpose.ClientAuth, "")) {
+            Ok(_) => {}
+            Err(ChainError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(e) => { return Err(TlsError.PeerCertificate(e)); }
+        }
+    }
+    hash12(s, message)?;
     s.state = ServerState.ExpectClientKeyExchange;
+    return Ok();
+}
+
+/// The client's CertificateVerify (RFC 5246 §7.4.8): its leaf's signature over every handshake message before it,
+/// under a scheme the CertificateRequest listed.
+fn handleClientCertificateVerify12(s: borrow mut ServerConnection, message: Slice<u8>) -> Result<void, TlsError> {
+    let decode = TlsError.Alert(AlertDescription.DecodeError);
+    var r = Cursor.over(message);
+    r.at = 4;
+    let scheme = r.u16(message) ?? { return Err(decode); };
+    let sig = r.vector(message, 2, 1, 65535) ?? { return Err(decode); };
+    if (!r.finished()) {
+        return Err(decode);
+    }
+    var listed = false;
+    for (mine in VERIFY_SCHEMES12) {
+        listed = listed || mine == scheme;
+    }
+    let algorithm = schemeAlgorithm12(scheme) ?? { return Err(TlsError.Alert(AlertDescription.IllegalParameter)); };
+    if (!listed) {
+        return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+    }
+    let leaf = match (Certificate.parse(s.clientChain[0].view())) {
+        Ok(l) => l,
+        Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+        Err(e) => { return Err(TlsError.PeerCertificate(ChainError.BadCertificate(e))); }
+    };
+    if (!leaf.verifyWith(algorithm, s.messages12.view(), message[sig.at..sig.end])) {
+        return Err(TlsError.Alert(AlertDescription.DecryptError));
+    }
+    s.certificateRequested = false;
+    s.messages12.clear();
+    hash12(s, message)?;
+    s.state = ServerState.ExpectChangeCipherSpec;
     return Ok();
 }
 
@@ -364,6 +467,20 @@ fn offersGroup(ch: borrow ClientHello, group: u16) -> bool {
 fn handleMessage12(s: borrow mut ServerConnection, message: Slice<u8>) -> Result<bool, TlsError> {
     let kind = message[0];
     return match (s.state) {
+        ServerState.ExpectClientCertificate => {
+            if (kind != HANDSHAKE_CERTIFICATE) {
+                return unexpected12();
+            }
+            handleClientCertificate12(s, message)?;
+            Ok(false)
+        }
+        ServerState.ExpectClientCertificateVerify => {
+            if (kind != HANDSHAKE_CERTIFICATE_VERIFY) {
+                return unexpected12();
+            }
+            handleClientCertificateVerify12(s, message)?;
+            Ok(false)
+        }
         ServerState.ExpectClientKeyExchange => {
             if (kind != HANDSHAKE_CLIENT_KEY_EXCHANGE) {
                 return unexpected12();
@@ -418,7 +535,7 @@ fn handleClientKeyExchange12(s: borrow mut ServerConnection, message: Slice<u8>)
         shared = key.sharedSecret(peer);
     }
     Secret.wipe(mut s.ephemeral);
-    s.transcript.update(message);
+    hash12(s, message)?;
     let sessionHash = s.transcript.current();
     s.master12 = masterSecret12(s.sha384, shared[..], sessionHash.view());
     Secret.wipe(mut shared);
@@ -426,6 +543,12 @@ fn handleClientKeyExchange12(s: borrow mut ServerConnection, message: Slice<u8>)
         let random = s.clientRandom;
         logKey(mut s.keyLog, "CLIENT_RANDOM", random[..], s.master12[..])?;
     }
+    if (s.clientChain.length > 0) {
+        s.state = ServerState.ExpectClientCertificateVerify;
+        return Ok();
+    }
+    s.certificateRequested = false;
+    s.messages12.clear();
     s.state = ServerState.ExpectChangeCipherSpec;
     return Ok();
 }
@@ -440,7 +563,7 @@ fn handleFinished12(s: borrow mut ServerConnection, message: Slice<u8>) -> Resul
     if (!ConstantTime.equal(message[4..], expected[..])) {
         return Err(TlsError.Alert(AlertDescription.DecryptError));
     }
-    s.transcript.update(message);
+    hash12(s, message)?;
     if (!s.pskAccepted) {
         sendServerFinished12(s)?;
     }
@@ -467,7 +590,8 @@ fn sendServerFinished12(s: borrow mut ServerConnection) -> Result<void, TlsError
             lifetime: c.ticketLifetime,
             alpn: alpn,
             serverName: name,
-            peerCertificate: Vector<u8>.create(),
+            peerCertificate: if (s.clientChain.length > 0) memory(copyBytes(s.clientChain[0].view()))?
+                else Vector<u8>.create(),
         };
         var sealNonce = [0u8; 12];
         if (!s.entropy.fill(mut sealNonce[..])) {
@@ -483,7 +607,7 @@ fn sendServerFinished12(s: borrow mut ServerConnection) -> Result<void, TlsError
         memory(w.put(ticket.view()))?;
         w.close(t, 2);
         w.close(at, 3);
-        s.transcript.update(w.bytes.view());
+        hash12(s, w.bytes.view())?;
         s.plainRecord(CONTENT_HANDSHAKE, w.bytes.view())?;
         s.ticketsSent += 1;
     }
@@ -495,7 +619,7 @@ fn sendServerFinished12(s: borrow mut ServerConnection) -> Result<void, TlsError
     memory(w.u8(HANDSHAKE_FINISHED))?;
     memory(w.u24(12))?;
     memory(w.put(verify[..]))?;
-    s.transcript.update(w.bytes.view());
+    hash12(s, w.bytes.view())?;
     return s.sealRecord(CONTENT_HANDSHAKE, w.bytes.view());
 }
 

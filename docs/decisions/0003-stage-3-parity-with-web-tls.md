@@ -501,6 +501,11 @@ signing carry the risk.
     session_ticket with a session ID of its own.
   - Downgrade protection: the server's random ends with DOWNGRD 01 whenever it speaks TLS 1.2, since it speaks
     1.3. The client refuses that sentinel, and DOWNGRD 00, with illegal_parameter.
+  - Client certificates (§2.6) in TLS 1.2 as in 1.3.
+    - The server's CertificateRequest lists ECDSA, RSA-PSS and PKCS#1 v1.5 schemes.
+    - The CertificateVerify signs the handshake's messages themselves, which both sides keep until it is sent.
+    - A required certificate that is missing gets handshake_failure, TLS 1.2 having no certificate_required.
+    - Tickets carry the client's leaf, as in TLS 1.3.
   - The key log has a CLIENT_RANDOM line for a TLS 1.2 connection. `version` gives 0x0303.
   - `ServerConfig.setTls12` and `ClientConfig.setTls12` turn it off; it is on at first, as in web_tls.
   - Tests:
@@ -510,5 +515,7 @@ signing carry the risk.
     - tools/interop.sh: `s_client -tls1_2` on every suite, group and signature scheme, both certificates; curl
       forced to TLS 1.2; resumption; the fallback, no-EMS and renegotiation refusals.
     - tools/client_interop.py: `s_server -tls1_2` with RSA, P-256 and P-384 certificates on every suite and group,
-      resumption, ALPN, PKCS#1 v1.5; servers without the extended master secret or with SHA-1 are refused
-      (81 cases in all).
+      resumption, ALPN, PKCS#1 v1.5, P-256 and RSA client certificates; servers without the extended master
+      secret or with SHA-1 are refused (84 cases in all).
+    - tools/interop.sh: `s_client` presenting a client certificate to a server that requires one (the https
+      example's fourth argument), in TLS 1.3 and 1.2, and refused without one.

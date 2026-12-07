@@ -258,6 +258,18 @@ def main():
             expect("TLS 1.2, RSA PKCS#1 v1.5", status == 0 and len(lines) == 1 and "version=1.2" in lines[0])
         finally:
             server.stop()
+        server = Server(work, "p256.pem", "p256.key", "-Verify", "1", "-verify_return_error", "-CAfile", "ca.pem",
+                        version="-tls1_2")
+        try:
+            for client in ("client", "clientrsa"):
+                status, lines = run_client(ca, certificate=(work / (client + ".pem")).read_text(),
+                                           key=(work / (client + ".key")).read_text())
+                expect("TLS 1.2, a %s certificate" % client,
+                       status == 0 and len(lines) == 1 and "certificate=sent" in lines[0] and "version=1.2" in lines[0])
+            status, lines = run_client(ca)
+            expect("TLS 1.2, no client certificate refused", status != 0)
+        finally:
+            server.stop()
         for extra, name in ((["-no_ems"], "no extended master secret"),
                             (["-sigalgs", "ECDSA+SHA1", "-cipher", "DEFAULT:@SECLEVEL=0"], "a SHA-1 signature")):
             server = Server(work, "p256.pem", "p256.key", *extra, version="-tls1_2")

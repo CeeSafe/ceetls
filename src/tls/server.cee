@@ -118,6 +118,7 @@ public struct ServerConnection {
     ephemeral: [u8; 32];
     ephemeralGroup: u16;
     issueTicket12: bool;
+    messages12: Vector<u8>; // the handshake's messages, for a client's TLS 1.2 CertificateVerify
 
     /// A connection that waits for a ClientHello.
     public fn create(config: Arc<ServerConfig>) -> ServerConnection {
@@ -177,6 +178,7 @@ public struct ServerConnection {
             ephemeral: [0u8; 32],
             ephemeralGroup: 0,
             issueTicket12: false,
+            messages12: Vector<u8>.create(),
         };
     }
 

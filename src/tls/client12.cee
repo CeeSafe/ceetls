@@ -179,10 +179,12 @@ fn handleServerHello12(c: borrow mut ClientConnection, message: Slice<u8>) -> Re
     c.serverRandom[..].copyFrom(serverRandom);
     c.ticketDue12 = ticketDue;
     c.transcript = Transcript.create(c.sha384);
-    c.transcript.update(c.hello.view());
-    c.transcript.update(message);
+    let hello = memory(copyBytes(c.hello.view()))?;
+    clientHash12(c, hello.view())?;
+    clientHash12(c, message)?;
     if (resumed) {
         c.pskAccepted = true;
+        c.messages12.clear(); // no CertificateVerify in a resumption
         if (cfg.keyLogging) {
             let theirs = c.clientRandom;
             logKey(mut c.keyLog, "CLIENT_RANDOM", theirs[..], c.master12[..])?;
@@ -287,7 +289,7 @@ fn handleCertificate12(c: borrow mut ClientConnection, message: Slice<u8>) -> Re
     if (rsaKey != suite.rsa) {
         return Err(TlsError.Alert(AlertDescription.UnsupportedCertificate));
     }
-    c.transcript.update(message);
+    clientHash12(c, message)?;
     c.state = ClientState.ExpectServerKeyExchange;
     return Ok();
 }
@@ -338,7 +340,7 @@ fn handleServerKeyExchange12(c: borrow mut ClientConnection, message: Slice<u8>)
     }
     c.serverGroup12 = group;
     memory(c.serverShare12.extend(message[point.at..point.end]))?;
-    c.transcript.update(message);
+    clientHash12(c, message)?;
     c.state = ClientState.ExpectServerHelloDone;
     return Ok();
 }
@@ -358,7 +360,7 @@ fn handleCertificateRequest12(c: borrow mut ClientConnection, message: Slice<u8>
         memory(c.requestedSchemes.push(schemes.u16(message) ?? { return Err(decode); }))?;
     }
     c.certificateRequested = true;
-    c.transcript.update(message);
+    clientHash12(c, message)?;
     return Ok();
 }
 
@@ -368,12 +370,31 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
     if (message.length != 4) {
         return Err(TlsError.Alert(AlertDescription.DecodeError));
     }
-    c.transcript.update(message);
+    clientHash12(c, message)?;
     var flight = Writer.create();
+    // The client's Certificate when one was asked for: its chain when its key signs a scheme the server listed,
+    // else none.
+    let config = c.config.clone();
+    var scheme: u16 = 0;
     if (c.certificateRequested) {
         memory(flight.u8(HANDSHAKE_CERTIFICATE))?;
-        memory(flight.u24(3))?;
-        memory(flight.u24(0))?;
+        let certAt = memory(flight.open(3))?;
+        let list = memory(flight.open(3))?;
+        match (borrow config.get().certificate) {
+            Some(k) => {
+                scheme = signingScheme12(k, c.requestedSchemes.view()) ?? 0;
+                if (scheme != 0) {
+                    for (der in k.chain.view()) {
+                        let entry = memory(flight.open(3))?;
+                        memory(flight.put(der.view()))?;
+                        flight.close(entry, 3);
+                    }
+                }
+            }
+            null => {}
+        }
+        flight.close(list, 3);
+        flight.close(certAt, 3);
     }
 
     // The key exchange, with the key the ClientHello's share used for the group, or a new one.
@@ -425,8 +446,7 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
     memory(flight.put(mine.view()))?;
     flight.close(point, 1);
     flight.close(at, 3);
-    c.transcript.update(flight.bytes.view()[..keyExchangeAt]);
-    c.transcript.update(flight.bytes.view()[keyExchangeAt..]);
+    clientHash12(c, flight.bytes.view())?;
     let sessionHash = c.transcript.current();
     c.master12 = masterSecret12(c.sha384, shared.view(), sessionHash.view());
     let wipe = shared.viewMut();
@@ -435,9 +455,42 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
         let theirs = c.clientRandom;
         logKey(mut c.keyLog, "CLIENT_RANDOM", theirs[..], c.master12[..])?;
     }
+    // CertificateVerify (RFC 5246 §7.4.8): the key's signature over every handshake message so far.
+    if (scheme != 0) {
+        match (borrow config.get().certificate) {
+            Some(k) => {
+                let verifyAt = flight.bytes.length;
+                memory(flight.u8(HANDSHAKE_CERTIFICATE_VERIFY))?;
+                let cvAt = memory(flight.open(3))?;
+                memory(flight.u16(scheme))?;
+                writeSignature12(mut flight, k, scheme, c.messages12.view())?;
+                flight.close(cvAt, 3);
+                clientHash12(c, flight.bytes.view()[verifyAt..])?;
+                c.certificateSent = true;
+            }
+            null => {}
+        }
+    }
+    c.messages12.clear();
     c.plainRecord(CONTENT_HANDSHAKE, flight.bytes.view())?;
     sendClientFinished12(c)?;
     c.state = ClientState.ExpectChangeCipherSpec;
+    return Ok();
+}
+
+/// Adds handshake messages to the transcript, and, until the client's flight, to the bytes its CertificateVerify
+/// would sign.
+fn clientHash12(c: borrow mut ClientConnection, bytes: Slice<u8>) -> Result<void, TlsError> {
+    c.transcript.update(bytes);
+    let flightSent = match (c.state) {
+        ClientState.ExpectChangeCipherSpec => true,
+        ClientState.ExpectFinished => true,
+        ClientState.Connected => true,
+        _ => false,
+    };
+    if (!flightSent && !c.pskAccepted) {
+        memory(c.messages12.extend(bytes))?;
+    }
     return Ok();
 }
 
@@ -451,7 +504,7 @@ fn sendClientFinished12(c: borrow mut ClientConnection) -> Result<void, TlsError
     memory(w.u8(HANDSHAKE_FINISHED))?;
     memory(w.u24(12))?;
     memory(w.put(verify[..]))?;
-    c.transcript.update(w.bytes.view());
+    clientHash12(c, w.bytes.view())?;
     return c.sealRecord(CONTENT_HANDSHAKE, w.bytes.view());
 }
 
@@ -465,7 +518,7 @@ fn handleTicket12(c: borrow mut ClientConnection, message: Slice<u8>) -> Result<
     if (!r.finished()) {
         return Err(decode);
     }
-    c.transcript.update(message);
+    clientHash12(c, message)?;
     c.ticketDue12 = false;
     if (ticket.finished() || c.sessions.length == CLIENT_SESSIONS_MAX) {
         return Ok();
@@ -496,7 +549,7 @@ fn handleFinished12Client(c: borrow mut ClientConnection, message: Slice<u8>) ->
     if (!ConstantTime.equal(message[4..], expected[..])) {
         return Err(TlsError.Alert(AlertDescription.DecryptError));
     }
-    c.transcript.update(message);
+    clientHash12(c, message)?;
     if (c.pskAccepted) {
         sendClientFinished12(c)?;
     }

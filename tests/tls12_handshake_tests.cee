@@ -140,3 +140,65 @@ fn tls12DowngradeRefused() -> Result<void, TestFailure> {
     };
     return Check.isTrue(old, "TLS 1.2 off");
 }
+
+/// A client of TLS 1.2 alone with the certificate `pem` and key `key` (none when empty).
+fn certifiedClient12(pem: StringView, key: StringView) -> Result<Arc<ClientConfig>, AllocError> {
+    var c = webClientConfig()?;
+    c.offer13 = false;
+    if (pem.length > 0) {
+        match (c.setCertificate(pem.bytes(), key.bytes())) {
+            Ok(_) => {}
+            Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+            Err(_) => { panic("the client's certificate"); }
+        }
+    }
+    return Arc.create(c);
+}
+
+/// Client certificates in TLS 1.2: web_tls's P-256 one, required; then a resumption that keeps it.
+@test
+fn tls12ClientCertificate() -> Result<void, TestFailure> {
+    let client = certifiedClient12(webClientPem(), webClientKey())!;
+    let server = askingServer(true)!;
+    var p = pairOf(client.clone(), "localhost", null, server.clone())!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    Check.equalU64(p.server.version() as u64, 0x0303)?;
+    Check.isTrue(p.client.sentCertificate(), "the client sent its certificate")?;
+    let certs1 = p.server.peerCertificates();
+    Check.equalBytes(certs1[0].view(), certificateDerOf(webClientPem()).view())?;
+    exchange(mut p)?;
+    let session = p.client.takeSession() ?? { return Check.fail("a ticket"); };
+    var again = pairOf(client, "localhost", session, server)!;
+    Check.isTrue(pumped(mut again), "the resumption")?;
+    Check.isTrue(again.server.resumed(), "resumed")?;
+    let certs2 = again.server.peerCertificates();
+    Check.equalBytes(certs2[0].view(), certificateDerOf(webClientPem()).view())?;
+    return exchange(mut again);
+}
+
+/// An RSA client certificate: its CertificateVerify signed with RSA-PSS.
+@test
+fn tls12RsaClientCertificate() -> Result<void, TestFailure> {
+    var p = pairOf(certifiedClient12(PEM_RSA_CRT, PEM_RSA_PKCS1_KEY)!, "localhost", null, rsaRequiringServer()!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    Check.isTrue(p.client.sentCertificate(), "the client sent its certificate")?;
+    let certs3 = p.server.peerCertificates();
+    Check.equalBytes(certs3[0].view(), certificateDerOf(PEM_RSA_CRT).view())?;
+    return exchange(mut p);
+}
+
+/// Without a certificate: refused with handshake_failure where one is required, let in where it is only asked for.
+@test
+fn tls12NoClientCertificate() -> Result<void, TestFailure> {
+    var refused = pairOf(certifiedClient12("", "")!, "localhost", null, askingServer(true)!)!;
+    Check.isTrue(!pumped(mut refused), "refused")?;
+    let failure = match (refused.server.error()) {
+        Some(TlsError.Alert(AlertDescription.HandshakeFailure)) => true,
+        _ => false,
+    };
+    Check.isTrue(failure, "handshake_failure")?;
+    var asked = pairOf(certifiedClient12("", "")!, "localhost", null, askingServer(false)!)!;
+    Check.isTrue(pumped(mut asked), "the handshake")?;
+    Check.equalU64(asked.server.peerCertificates().length as u64, 0)?;
+    return exchange(mut asked);
+}
