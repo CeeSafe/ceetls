@@ -1,7 +1,8 @@
 // The client fuzzed (ADR 0003 §3): the stage 2 generator (tests/tls_fuzz_tests.cee) turned on the client. The seeds
 // are RFC 8448's server flights, each fed to a client replaying its side of the trace (§3, §4's resumption, §5's
 // HelloRetryRequest, §6's client authentication and §7's compatibility mode), so that a mutation can land in any of
-// the client's states. Each input is mutated as the server's are, and fed in random pieces.
+// the client's states; and a TLS 1.2 server's whole connection ("section" 12), fed to a TLS 1.2 client replaying its
+// randomness (tls12_handshake_tests.cee's `flights12`). Each input is mutated as the server's are, and fed in random pieces.
 //
 // The invariants, checked after every piece:
 //   - no panic, and none from running out of memory (the allocation sweep runs this test too);
@@ -41,8 +42,8 @@ fn serverRecords(trace: StringView, into: borrow mut Vector<Vector<u8>>) {
     }
 }
 
-/// Every section's client connects to "server", except §6's, whose certificate names no host.
-fn hostOf(section: u8) -> StringView => if (section == 6) "" else "server";
+/// Every section's client connects to "server", except §6's, whose certificate names no host, and TLS 1.2's, to "localhost".
+fn hostOf(section: u8) -> StringView => if (section == 6) "" else if (section == 12) "localhost" else "server";
 
 fn clientScenario(section: u8, trace: StringView, config: ClientConfig, session: TlsSession?) -> ClientScenario {
     var s = ClientScenario {
@@ -71,6 +72,13 @@ fn clientScenarios() -> Result<Vector<ClientScenario>, TestFailure> {
     all.push(clientScenario(5, RFC8448_RETRY, retryingClientConfig(), null))!;
     all.push(clientScenario(6, RFC8448_CLIENT_AUTH, certifiedClientConfig(), null))!;
     all.push(clientScenario(7, RFC8448_COMPATIBILITY, compatibleClientConfig(), null))!;
+    let (clientRecords, serverRecords) = flights12();
+    all.push(ClientScenario {
+        section: 12,
+        config: Arc.create(replayed12Client())!,
+        session: null,
+        records: serverRecords,
+    })!;
     return Ok(all);
 }
 

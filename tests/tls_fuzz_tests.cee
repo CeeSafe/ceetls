@@ -1,7 +1,8 @@
 // The server fuzzed (ADR 0002 §3.3). `ceesafec` has no fuzzing of its own, so this is a seeded generator: it mutates
 // real clients' flights and feeds them to `ServerConnection.feed` in random pieces. The seeds are RFC 8448's four
 // client flights, each fed to a server replaying its trace, so that a mutation can land in any state of the
-// handshake, and OpenSSL s_client's ClientHellos (tests/fuzz_seeds.cee).
+// handshake, OpenSSL s_client's ClientHellos (tests/fuzz_seeds.cee), and a TLS 1.2 client's whole connection, fed to
+// a server replaying its randomness (tls12_handshake_tests.cee's `flights12`).
 //
 // The invariants, checked after every piece:
 //   - no panic, and none from running out of memory (the allocation sweep runs this test too);
@@ -89,6 +90,13 @@ fn scenarios() -> Vector<Scenario> {
         add(mut s, unhex(sClientHello(i)));
         all.push(s)!;
     }
+
+    let (clientRecords, serverRecords) = flights12();
+    var tls12 = scenario("TLS 1.2", Arc.create(replayed12Server())!);
+    for (r in clientRecords.view()) {
+        add(mut tls12, joined(r.view(), []));
+    }
+    all.push(tls12)!;
     return all;
 }
 

@@ -202,3 +202,89 @@ fn tls12NoClientCertificate() -> Result<void, TestFailure> {
     Check.equalU64(asked.server.peerCertificates().length as u64, 0)?;
     return exchange(mut asked);
 }
+
+/// Bytes for a replayed side's randomness: the same on every run, so that a recorded flight replays.
+fn replayEntropy12(tag: u8) -> Vector<u8> {
+    var bytes = Vector<u8>.create();
+    for (i in 0..1024) {
+        bytes.push(truncate<u8>(i * 7) ^ tag)!;
+    }
+    return bytes;
+}
+
+/// The P-256 server with replayed randomness, ALPN and a fixed clock.
+fn replayed12Server() -> ServerConfig {
+    var s = ServerConfig.create(webServerPem().bytes(), webServerKey().bytes()).ok() ?? {
+        panic("the server's certificate");
+    };
+    s.replayEntropy = replayEntropy12(0x5a);
+    s.clockMillis = 1800000000000;
+    if (!s.setAlpn(["http/1.1"][..])!) {
+        panic("ALPN");
+    }
+    return s;
+}
+
+/// The TLS 1.2 client with replayed randomness.
+fn replayed12Client() -> ClientConfig {
+    var c = client12("TLS_AES_128_GCM_SHA256")!;
+    c.replayEntropy = replayEntropy12(0xa5);
+    if (!c.setAlpn(["http/1.1"][..])!) {
+        panic("ALPN");
+    }
+    return c;
+}
+
+/// The records of a whole TLS 1.2 connection between the two replayed sides, a ticket, data both ways and both
+/// close_notify alerts included: (the client's, the server's). The fuzzers' seeds.
+fn flights12() -> (Vector<Vector<u8>>, Vector<Vector<u8>>) {
+    var p = pairOf(Arc.create(replayed12Client())!, "localhost", null, Arc.create(replayed12Server())!)!;
+    var fromClient = Vector<u8>.create();
+    var fromServer = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    for (step in 0..3) {
+        if (step == 1) {
+            let _ = p.client.write("ping".bytes());
+            let _ = p.server.write("pong".bytes());
+        } else if (step == 2) {
+            p.client.close();
+            p.server.close();
+        }
+        var moved = true;
+        while (moved) {
+            moved = false;
+            while (p.client.pendingOutput() > 0) {
+                let n = p.client.takeOutput(mut buffer[..]);
+                fromClient.extend(buffer[..n])!;
+                let _ = p.server.feed(buffer[..n]);
+                moved = true;
+            }
+            while (p.server.pendingOutput() > 0) {
+                let n = p.server.takeOutput(mut buffer[..]);
+                fromServer.extend(buffer[..n])!;
+                let _ = p.client.feed(buffer[..n]);
+                moved = true;
+            }
+        }
+    }
+    return (recordsOf(fromClient.view()), recordsOf(fromServer.view()));
+}
+
+/// The recorded flights replay: each side's records take a new connection of the other through the handshake.
+@test
+fn tls12FlightsReplay() -> Result<void, TestFailure> {
+    let (clientRecords, serverRecords) = flights12();
+    Check.isTrue(clientRecords.length >= 5 && serverRecords.length >= 5, "whole flights")?;
+    var server = ServerConnection.create(Arc.create(replayed12Server())!);
+    for (r in clientRecords.view()) {
+        let _ = server.feed(r.view());
+    }
+    Check.isTrue(server.error().isNull() && server.version() == 0x0303, "the server replays")?;
+    var client = ClientConnection.create(Arc.create(replayed12Client())!, "localhost", null).ok() ?? {
+        return Check.fail("a client");
+    };
+    for (r in serverRecords.view()) {
+        let _ = client.feed(r.view());
+    }
+    return Check.isTrue(client.error().isNull() && client.isHandshakeDone(), "the client replays");
+}
