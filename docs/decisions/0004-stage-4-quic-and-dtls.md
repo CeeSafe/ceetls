@@ -1,0 +1,227 @@
+# ADR 0004 — Stage 4: QUIC's TLS and DTLS 1.2
+
+**Status:** proposed 2026-12-07. **Builds on:** ADR 0001 (the plan), ADR 0002 (the TLS 1.3 server) and ADR 0003
+(parity with `web_tls`; 3b, TLS 1.2, is PR #4). **Scope:** this repository. CeeSafe.Web and CeeSafeLibs do not
+change in this stage (§2.1); one addition to CeeSafe's lib/std is asked for (§2.5, §4 question 2).
+
+## 1. Context
+
+### 1.1 What ADR 0001 asks of stage 4
+
+> | 4 | QUIC's TLS interface for `web_quic`, and DTLS 1.2 for `webrtc` | 3 to 4 weeks | `web_quic`'s and `webrtc`'s tests pass on ceetls |
+
+These are the last two users of OpenSSL in ADR 0001 §1.1, beside CeeSafeLibs' `tls` and `pkey`, which ADR 0001
+leaves to their own owners.
+
+### 1.2 What `web_quic` is
+
+- **The package:** CeeSafe.Web's `packages/web_quic` (0.6.0): about 2 200 lines of CeeSafe over CeeSafeLibs'
+  `ngtcp2` package. That package is ngtcp2 1.26.0, vendored, with its OpenSSL backend (`crypto/ossl`) and
+  `c/quic_shim.c`, 1 476 lines (Web ADR 0014).
+- **Its TLS:** a `QuicTls` made from `web_tls`'s `TlsConfig`, which is an OpenSSL `SSL_CTX`. The shim makes an
+  `SSL` per connection and hands it to ngtcp2's OpenSSL backend, which drives OpenSSL's QUIC TLS API (3.5 or later).
+- **The shim's contract (Web ADR 0014 §3.4):** CeeSafe is never called from C. ngtcp2's callbacks queue events,
+  and CeeSafe drains the queue after every call.
+- **0-RTT:** on when configured (Web ADR 0014 §3.7, amendment 9). Tickets come from `web_tls`'s ticket keys, with a
+  replay window.
+- **Its tests:** 27, in 9 files: loopback handshakes, 0-RTT held and replayed, Retry tokens, migration, resets,
+  closing, and a server serving files.
+
+### 1.3 What ngtcp2 asks of a crypto backend
+
+ngtcp2 has no TLS of its own. A backend (`crypto/ossl/ossl.c`, 1 307 lines) gives it:
+
+- **Cryptography, called for every packet:** AEAD seal and open (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305),
+  the header-protection mask (AES-ECB of one block, or ChaCha20), HKDF on SHA-256 and SHA-384, and randomness.
+  ngtcp2's `shared.c` builds Initial secrets, Retry tokens, stateless reset tokens and key updates on these.
+- **The handshake:** `ngtcp2_crypto_read_write_crypto_data` takes CRYPTO frames' bytes at an encryption level,
+  runs TLS, and gives back handshake bytes (`ngtcp2_conn_submit_crypto_data`) and secrets, which it installs
+  (`ngtcp2_crypto_derive_and_install_*_key`). The quic_transport_parameters extension goes both ways.
+- **When:** synchronously, inside `ngtcp2_conn_read_pkt` and `ngtcp2_conn_write_pkt`. ngtcp2 checks for new keys
+  as soon as a callback returns, and replays the packets it buffered for want of them (`ngtcp2_conn.c`,
+  `conn_process_buffered_handshake_pkt`, `conn_process_buffered_protected_pkt`). Keys installed after the call
+  returns would leave those packets until the next datagram.
+
+### 1.4 What `dtls` and `webrtc` are
+
+- **`dtls`** (CeeSafeLibs, 588 lines): OpenSSL's DTLS 1.2 behind a sans-I/O `DtlsEndpoint`: `create`, `feed`,
+  `advance`, `tick`, `close`, `takeDatagram`, `peerFingerprint`, `srtpKeys`.
+  - One suite, ECDHE-ECDSA-AES128-GCM-SHA256.
+  - A self-signed P-256 `DtlsCertificate` made per call (RFC 8827 §6.5), with its SHA-256 fingerprint.
+  - The server's cookie exchange (HelloVerifyRequest).
+  - use_srtp with SRTP_AES128_CM_HMAC_SHA1_80, and the SRTP keys from the exporter, "EXTRACTOR-dtls_srtp"
+    (RFC 5764 §4.2).
+  - Any peer certificate is accepted; the application checks its fingerprint against the SDP.
+  - 2 tests.
+- **`webrtc`** (CeeSafeLibs, 1 138 lines): ICE, DTLS, SRTP and SDP put together; 4 tests.
+
+### 1.5 What ceetls has
+
+- **TLS 1.3, server and client:** HelloRetryRequest, tickets under rotating keys, client certificates, ALPN, SNI.
+  Early data is skipped, never accepted (ADR 0002 §4, "revisit with QUIC in stage 4").
+- **TLS 1.2, server and client:** ECDHE with the AEAD suites, the RFC 5246 PRF, the extended master secret,
+  tickets (PR #4).
+- **The cryptography:** AES-GCM through lib/std's `Aes128Gcm` and `Aes256Gcm`, which expose GCM only, not the
+  block cipher. ChaCha20 as a bare stream, kept for QUIC's header protection (ADR 0001 §6). Poly1305, HKDF, SHA-2,
+  X25519, P-256 and P-384, and RSA.
+- **No X.509 writer:** ceetls reads certificates and checks chains, but does not make them.
+
+## 2. Decision
+
+### 2.1 How the users choose ceetls
+
+As in ADR 0003 §2.1, this repository carries the packages, and the users switch by their own decisions later.
+
+- **`ceetls_dtls`:** `dtls`'s API over ceetls, so that `webrtc` switches by changing one dependency.
+- **`ceetls_quic`:** an ngtcp2 crypto backend over ceetls, with `web_quic`'s API. It takes `ceetls_web`'s
+  configuration where `web_quic` takes `web_tls`'s. How it shares code with `web_quic` is §4 question 3.
+
+### 2.2 Two halves
+
+- **4a, DTLS 1.2.** All of it is CeeSafe, it needs nothing from outside this repository, and it is the smaller
+  half.
+- **4b, QUIC.** It needs the AES block cipher in lib/std (§2.5), and C in the bridge to ngtcp2 (§2.4).
+
+Each half ends merged, with its tests, as the stages before it did.
+
+### 2.3 QUIC's TLS interface (`ceetls.tls`, RFC 9001)
+
+The TLS 1.3 core gains a QUIC mode, beside the record mode, on both sides.
+
+- **No records.** Handshake messages go in and out per encryption level (Initial, Handshake, 1-RTT). Secrets go out
+  per level and direction, and the caller derives the packet keys (RFC 9001 §5).
+- **quic_transport_parameters (0x39):** the caller's go out opaque, and the peer's come back opaque. A peer
+  without them gets missing_extension (§8.2).
+- **What QUIC removes:**
+  - no ChangeCipherSpec, and no compatibility mode (§8.4);
+  - no KeyUpdate message: QUIC updates its own keys (§6);
+  - no EndOfEarlyData (§8.3);
+  - ALPN is required; a peer without a common protocol gets no_application_protocol (§8.1).
+- **0-RTT:**
+  - The server accepts early data, which the stage 2 core only skips. Tickets carry max_early_data_size
+    0xffffffff (§4.6.1).
+  - Replay is bounded as `web_tls` bounds it (Web ADR 0014 §3.7): a time window, and a bounded set of the ticket
+    identities seen in it.
+  - The client sends early data with a ticket. The session keeps what 0-RTT needs to resume: the suite, ALPN, and
+    the server's transport parameters, which are opaque to ceetls.
+  - Early data over TCP stays off. `web_tls` does not offer it.
+
+### 2.4 The bridge to ngtcp2 (`ceetls_quic`)
+
+ngtcp2's backend is C, and it calls for TLS and cryptography synchronously (§1.3). Three ways to answer it:
+
+| | A. Leaf exports (proposed) | B. Deferred TLS | C. QUIC in CeeSafe |
+|---|---|---|---|
+| How | a C backend calls `@export` functions of ceetls, each of which returns without calling C | ngtcp2's callbacks queue CRYPTO data, and CeeSafe runs TLS after `read_pkt` returns | no ngtcp2 |
+| C ↔ CeeSafe | C calls CeeSafe, never re-entrantly | CeeSafe calls C only, as today | none |
+| Works with ngtcp2 as released | yes | no: buffered packets wait for the next datagram (§1.3), unless ngtcp2 is patched | — |
+| Size | a backend of about 800 lines of C, and about 300 of exports | the same backend, and a patched ngtcp2 to keep | a QUIC stack: months, and a new one to audit |
+
+**A is proposed.** Web ADR 0014 refused C-to-CeeSafe calls because a callback could re-enter ngtcp2. Leaf exports
+cannot: each takes byte buffers, does cryptography or one TLS step, and returns. The C backend then makes the ngtcp2
+calls itself (submit, install keys).
+
+- **What is C:** the backend (`crypto/ceetls.c`, in the shape of ngtcp2's other backends) and the shim's TLS half.
+  ceetls's own sources stay CeeSafe; the C is ngtcp2's glue, in a `trusted` package as `web_quic` is.
+- **Allocation:** the exports allocate through CeeSafe, so the allocation sweep and the leak check reach them.
+- **Errors:** a TLS alert becomes ngtcp2's CRYPTO_ERROR, 0x100 plus the alert (§4.8).
+
+### 2.5 The AES block cipher
+
+QUIC's header protection for the AES suites is AES-ECB of one 16-byte sample (RFC 9001 §5.4.3). lib/std's GCM
+types cannot give it, since GCM's counter blocks end in a counter, and a sample is any 16 bytes.
+
+- **Proposed:** lib/std adds `Aes128` and `Aes256`, with `encryptBlock`, over the same AES-NI, ARMv8 and
+  constant-time fallback code as the GCM types. That is a CeeSafe ADR of its own; §4 question 2 asks.
+- **Otherwise:** ceetls writes a bitsliced constant-time AES in CeeSafe. That is about a week of work, and much
+  slower than the instructions.
+
+### 2.6 DTLS 1.2 (`ceetls.tls`, RFC 6347)
+
+On TLS 1.2's handshake, which PR #4 adds:
+
+- **The record layer:** an epoch and a 48-bit sequence number in each record, explicit; a replay window of 64
+  (§4.1.2.6); records that do not open are dropped, not fatal (§4.1.2.7).
+- **Handshake messages:** message_seq, fragment offset and length; fragmented to fit the MTU (`dtls`'s 1 200); and
+  reassembled, out of order.
+- **Flights:** each flight is retransmitted on a timer, from 1 s, doubling to 60 s (§4.2.4). `tick` drives it, as
+  `dtls` does today.
+- **The server's cookie:** HelloVerifyRequest, with a cookie that is an HMAC of the client's address and hello
+  under a key that rotates (§4.2.1).
+- **use_srtp (RFC 5764):** SRTP_AES128_CM_HMAC_SHA1_80, and the keys from the exporter (RFC 5705) on the TLS 1.2
+  PRF.
+- **The suite:** ECDHE-ECDSA with AES-128-GCM only, as `dtls` offers. The extended master secret is required:
+  Chrome and Firefox send it.
+- **Certificates:** `ceetls_dtls` makes a self-signed P-256 certificate, so ceetls gains a small X.509 writer:
+  one name, a validity, a P-256 key, and an ECDSA signature. Its fingerprint is SHA-256 over the DER. A peer's
+  certificate is checked only for its signature on the handshake; the fingerprint is the application's to compare.
+
+### 2.7 What is not in stage 4
+
+- DTLS 1.3 (RFC 9147): neither browser requires it for WebRTC.
+- DTLS's other suites, and SRTP's AEAD profiles.
+- Early data over TCP.
+- Switching CeeSafe.Web or CeeSafeLibs: their own decisions, after stage 4.
+
+## 3. Testing
+
+- **The QUIC interface:**
+  - RFC 9001 Appendix A's Initial packets, client and server, byte for byte: secrets, keys, header protection;
+  - a handshake between ceetls's client and server in QUIC mode, with and without 0-RTT and HelloRetryRequest.
+- **`ceetls_quic`:**
+  - `web_quic`'s 27 tests;
+  - interop with ngtcp2's own client and server (OpenSSL backend), and curl's HTTP/3;
+  - the quic-interop-runner's handshake, resumption, zerortt, retry and keyupdate cases, run once by hand as Web
+    ADR 0014 amendment 7 ran them.
+- **DTLS:**
+  - `dtls`'s 2 tests and `webrtc`'s 4, on `ceetls_dtls`;
+  - interop with OpenSSL's DTLS (`s_server -dtls1_2` and `s_client -dtls1_2`), with loss, reordering and
+    duplication injected;
+  - by hand, a WebRTC call with Chrome and with Firefox through `webrtc`, recorded in the progress section.
+- **Fuzzing:**
+  - the server fuzzer gets QUIC-mode and DTLS scenarios;
+  - the client fuzzer gets the same;
+  - a million inputs each in CI.
+- **The AES block:** FIPS 197's vectors, and Wycheproof's where they apply, if lib/std's is new (§2.5).
+- **Throughout:** compiled, interpreted, and under the allocation sweep, as before.
+
+## 4. Questions for the owner
+
+1. **The bridge.** *Recommended as §2.4: A, a C backend over leaf exports.* It reverses Web ADR 0014's "CeeSafe is
+   never called from C" for one package, and only for calls that cannot re-enter ngtcp2.
+2. **The AES block cipher.** *Recommended: lib/std's `Aes128` and `Aes256` with `encryptBlock`, under a CeeSafe ADR
+   (§2.5).* ceetls then waits on it for 4b. 4a goes first and does not wait.
+3. **Code shared with `web_quic`.** `web_quic`'s CeeSafe is about 2 200 lines, and only its TLS half changes. Two
+   ways:
+   - a copy of `web_quic` in `ceetls_quic`, with the TLS half replaced, as `ceetls_web` stands beside `web_tls`
+     (simple, but two copies to keep);
+   - or a seam in `web_quic` that takes either TLS, a change in CeeSafe.Web.
+
+   *Recommended: the copy now, and the seam in CeeSafe.Web's own ADR when it switches, which then deletes the
+   copy.*
+4. **The order.** *Recommended as §2.2: DTLS first (4a), then QUIC (4b).* ADR 0001 lists QUIC first, but DTLS
+   needs nothing from outside.
+5. **DTLS's extended master secret.** *Recommended: required, as for TLS 1.2.* Both browsers send it. A WebRTC peer
+   that does not would be refused.
+
+## 5. Estimate
+
+| Part | Time |
+|---|---|
+| **4a** | |
+| The DTLS record layer, fragmentation, reassembly and retransmission | 5 days |
+| The cookie exchange, use_srtp, the exporter, and the X.509 writer | 3 days |
+| `ceetls_dtls`; `dtls`'s and `webrtc`'s tests; OpenSSL interop with loss; the browsers | 3 days |
+| **4b** | |
+| QUIC mode in the TLS 1.3 core, both sides, and RFC 9001's vectors | 4 days |
+| 0-RTT, both sides, with the replay window | 4 days |
+| The ngtcp2 backend and the leaf exports | 5 days |
+| `ceetls_quic`, `web_quic`'s 27 tests, interop and the runner | 4 days |
+| Fuzzing, both halves | 2 days |
+
+4a is about 2 weeks, and 4b about 3½, not counting lib/std's AES. That is 5 to 6 weeks in all, more than ADR
+0001's 3 to 4. The risk is in the bridge, and in 0-RTT's replay window.
+
+## 6. Progress
+
+- 2026-12-07: proposed, on branch stage-4 (from stage-3b, which is PR #4).
