@@ -65,6 +65,9 @@ struct ClientHello {
     cookie: Vector<u8>;
     hasCookie: bool;
     recordSizeLimit: u16; // 0 when absent
+    /// quic_transport_parameters (RFC 9001 §8.2), opaque.
+    quicParameters: Vector<u8>;
+    hasQuicParameters: bool;
     /// legacy_version, and whether the compression methods include null.
     legacyVersion: u16;
     nullCompression: bool;
@@ -104,6 +107,8 @@ struct ClientHello {
         cookie: Vector<u8>.create(),
         hasCookie: false,
         recordSizeLimit: 0,
+        quicParameters: Vector<u8>.create(),
+        hasQuicParameters: false,
         legacyVersion: 0,
         nullCompression: false,
         extendedMasterSecret: false,
@@ -326,6 +331,10 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
                 return Err(illegal()); // RFC 8449 §4
             }
             ch.recordSizeLimit = limit;
+        } else if (kind == EXT_QUIC_TRANSPORT_PARAMETERS) {
+            ch.quicParameters = copyOf(message, body)?;
+            ch.hasQuicParameters = true;
+            body.at = body.end;
         } else if (kind == EXT_EXTENDED_MASTER_SECRET) {
             ch.extendedMasterSecret = true;
         } else if (kind == EXT_SESSION_TICKET) {

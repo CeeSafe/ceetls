@@ -119,6 +119,7 @@ public struct ServerConnection {
     ephemeralGroup: u16;
     issueTicket12: bool;
     messages12: Vector<u8>; // the handshake's messages, for a client's TLS 1.2 CertificateVerify
+    quic: QuicState;        // QUIC's mode (quic.cee), off over TCP
 
     /// A connection that waits for a ClientHello.
     public fn create(config: Arc<ServerConfig>) -> ServerConnection {
@@ -179,15 +180,61 @@ public struct ServerConnection {
             ephemeralGroup: 0,
             issueTicket12: false,
             messages12: Vector<u8>.create(),
+            quic: QuicState.off(),
         };
     }
+
+    /// A connection for QUIC (RFC 9001, quic.cee) that waits for a ClientHello, with the server's transport
+    /// parameters. Its handshake goes through `feedHandshake` and `takeHandshake`, not `feed` and `takeOutput`; it
+    /// carries no application data. The ClientHello must offer ALPN and quic_transport_parameters.
+    public fn createQuic(
+        config: Arc<ServerConfig>,
+        transportParameters: Slice<u8>,
+    ) -> Result<ServerConnection, AllocError> {
+        var conn = ServerConnection.create(config);
+        conn.quic = QuicState.create(transportParameters)?;
+        return Ok(conn);
+    }
+
+    // ---- QUIC's side (quic.cee) ----
+
+    /// Takes the bytes of the peer's CRYPTO frames at `level`. Bytes at a level other than the one the handshake
+    /// reads at are refused with unexpected_message.
+    public fn feedHandshake(borrow mut this, level: QuicLevel, bytes: Slice<u8>) -> Result<void, TlsError> {
+        if (!this.quic.on || this.failure.isSome() || this.isClosed()) {
+            return Err(TlsError.Closed);
+        }
+        if (quicLevelIndex(level) != this.quic.readLevel) {
+            return this.fail(TlsError.Alert(AlertDescription.UnexpectedMessage));
+        }
+        let result = this.processPlaintext(CONTENT_HANDSHAKE, bytes);
+        return match (result) {
+            Ok(_) => Ok(),
+            Err(e) => this.fail(e),
+        };
+    }
+
+    /// The handshake bytes for the peer at `level`, for its CRYPTO frames; they are the caller's from now on.
+    public fn takeHandshake(borrow mut this, level: QuicLevel) -> Vector<u8> => this.quic.take(level);
+
+    /// How many handshake bytes wait at `level`.
+    public fn pendingHandshake(borrow this, level: QuicLevel) -> usize => this.quic.pending(level);
+
+    /// The next traffic secret for QUIC's packet protection, in the order the connection made them, or null.
+    public fn takeQuicSecret(borrow mut this) -> QuicSecret? => this.quic.nextSecret();
+
+    /// The client's transport parameters, from its ClientHello.
+    public fn peerTransportParameters(borrow this) -> Slice<u8> => this.quic.peer.view();
+
+    /// The suite the handshake chose: the AEAD and hash of QUIC's packet protection.
+    public fn cipherSuite(borrow this) -> CipherSuite => this.suite;
 
     // ---- The caller's side ----
 
     /// Takes bytes from the peer. On an error the alert to send is already in the output, and every later call
     /// gives `Closed`.
     public fn feed(borrow mut this, bytes: Slice<u8>) -> Result<void, TlsError> {
-        if (this.failure.isSome() || this.isClosed()) {
+        if (this.failure.isSome() || this.isClosed() || this.quic.on) {
             return Err(TlsError.Closed);
         }
         if (this.peerClosed) {
@@ -238,7 +285,7 @@ public struct ServerConnection {
     /// Seals application data for the peer, in records of at most the peer's limit. Only once the handshake is
     /// done.
     public fn write(borrow mut this, data: Slice<u8>) -> Result<void, TlsError> {
-        if (this.failure.isSome() || this.isClosed() || this.sentClose) {
+        if (this.failure.isSome() || this.isClosed() || this.sentClose || this.quic.on) {
             return Err(TlsError.Closed);
         }
         match (this.state) {
@@ -345,6 +392,13 @@ public struct ServerConnection {
     // ---- Records ----
 
     fn plainRecord(borrow mut this, contentType: u8, body: Slice<u8>) -> Result<void, TlsError> {
+        if (this.quic.on) {
+            // QUIC: no records, no ChangeCipherSpec, and alerts only as the connection's error (RFC 9001 §4.8).
+            if (contentType == CONTENT_HANDSHAKE) {
+                memory(this.quic.send(body))?;
+            }
+            return Ok();
+        }
         var at: usize = 0;
         while (at < body.length || at == 0) {
             let n = if (body.length - at < RECORD_PLAINTEXT_MAX) body.length - at else RECORD_PLAINTEXT_MAX;
@@ -364,6 +418,9 @@ public struct ServerConnection {
 
     /// Seals one record under the write keys, after a KeyUpdate of its own when they have done enough.
     fn sealRecord(borrow mut this, contentType: u8, body: Slice<u8>) -> Result<void, TlsError> {
+        if (this.quic.on) {
+            return this.plainRecord(contentType, body);
+        }
         let due = match (borrow this.writing) {
             Some(w) => w.sequence >= KEY_UPDATE_AFTER,
             null => false,
@@ -614,7 +671,7 @@ public struct ServerConnection {
                 Ok(true)
             }
             ServerState.Connected => {
-                if (kind != HANDSHAKE_KEY_UPDATE) {
+                if (kind != HANDSHAKE_KEY_UPDATE || this.quic.on) {
                     return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
                 }
                 this.handleKeyUpdate(message)?;
@@ -634,6 +691,20 @@ public struct ServerConnection {
             Err(ParseError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
         };
         this.clientRandom = ch.random;
+        if (this.quic.on) {
+            // RFC 9001: TLS 1.3 only (§4.2), no compatibility mode (§8.4), and the client's transport parameters
+            // (§8.2).
+            if (!ch.offersVersion(TLS13)) {
+                return Err(TlsError.Alert(AlertDescription.ProtocolVersion));
+            }
+            if (ch.sessionId.length > 0) {
+                return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+            }
+            if (!ch.hasQuicParameters) {
+                return Err(TlsError.Alert(AlertDescription.MissingExtension));
+            }
+            memory(this.quic.received(ch.quicParameters.view()))?;
+        }
         if (!ch.offersVersion(TLS13)) {
             if (retried) {
                 return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // a second ClientHello is TLS 1.3's
@@ -680,7 +751,8 @@ public struct ServerConnection {
             return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // §4.2.10
         }
         // Early data is skipped up to the second ClientHello; after it, a record that does not open is an error.
-        this.skipEarlyData = !retried && ch.earlyData;
+        // QUIC's early data is not TLS's: it comes in 0-RTT packets.
+        this.skipEarlyData = !retried && ch.earlyData && !this.quic.on;
 
         // The key share: x25519, else secp256r1. None of those shared but one supported: a HelloRetryRequest.
         var share: usize? = null;
@@ -778,9 +850,12 @@ public struct ServerConnection {
                     }
                 }
             }
-            if (this.chosenAlpn.length == 0 && !c.alpnFallback) {
+            if (this.chosenAlpn.length == 0 && (!c.alpnFallback || this.quic.on)) {
                 return Err(TlsError.Alert(AlertDescription.NoApplicationProtocol));
             }
+        }
+        if (this.quic.on && this.chosenAlpn.length == 0) {
+            return Err(TlsError.Alert(AlertDescription.NoApplicationProtocol)); // QUIC requires ALPN (§8.1)
         }
         memory(this.serverName.extend(ch.serverName.view()))?;
         if (ch.recordSizeLimit != 0) {
@@ -888,6 +963,10 @@ public struct ServerConnection {
         }
         this.writing = RecordProtection.create(suite, serverHandshakeSecret.view());
         this.reading = RecordProtection.create(suite, this.clientHandshakeSecret.view());
+        if (this.quic.on) {
+            memory(this.quic.install(2, true, serverHandshakeSecret.view()))?;
+            memory(this.quic.install(2, false, this.clientHandshakeSecret.view()))?;
+        }
 
         // EncryptedExtensions, Certificate, CertificateVerify, Finished.
         var flight = Writer.create();
@@ -922,6 +1001,9 @@ public struct ServerConnection {
             flight.close(name, 1);
             flight.close(list, 2);
             flight.close(a, 2);
+        }
+        if (this.quic.on) {
+            memory(this.quic.writeExtension(mut flight))?;
         }
         flight.close(eeExts, 2);
         flight.close(eeAt, 3);
@@ -980,6 +1062,9 @@ public struct ServerConnection {
             logKey(mut this.keyLog, "EXPORTER_SECRET", theirs[..], exporter.view())?;
         }
         this.writing = RecordProtection.create(suite, this.serverTrafficSecret.view());
+        if (this.quic.on) {
+            memory(this.quic.install(3, true, this.serverTrafficSecret.view()))?;
+        }
         this.state = if (this.certificateRequested) ServerState.ExpectClientCertificate else ServerState.ExpectFinished;
         return Ok();
     }
@@ -1093,6 +1178,9 @@ public struct ServerConnection {
         this.transcript.update(message);
         this.resumptionSecret = this.schedule.derive("res master", this.transcript.current().view());
         this.reading = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
+        if (this.quic.on) {
+            memory(this.quic.install(3, false, this.clientTrafficSecret.view()))?;
+        }
         this.state = ServerState.Connected;
         memory(this.events.push(TlsEvent.HandshakeDone))?;
         return this.sendTickets();

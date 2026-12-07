@@ -1,0 +1,145 @@
+// QUIC's use of TLS 1.3 (RFC 9001, ADR 0004 §2.3): the TLS 1.3 connections in a mode without records. Handshake
+// messages go in and out per encryption level, as the bytes of QUIC's CRYPTO frames; each traffic secret goes out
+// once the connection has it, per level and direction, and the caller derives its packet keys from it (RFC 9001
+// §5.1). The connection still runs the whole TLS 1.3 handshake; what QUIC removes, it does not send:
+// ChangeCipherSpec, KeyUpdate and alerts (a failure's alert is the `TlsError`, which QUIC carries as CRYPTO_ERROR,
+// 0x100 plus the alert, §4.8).
+
+/// quic_transport_parameters (RFC 9001 §8.2): QUIC's own parameters, opaque to TLS.
+const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x39;
+
+/// QUIC's encryption levels (RFC 9001 §4.1.4): the packet number spaces' keys, in the order they come.
+public enum QuicLevel {
+    Initial,
+    /// 0-RTT: the client's early data, under the early traffic secret.
+    EarlyData,
+    Handshake,
+    /// 1-RTT.
+    Application,
+}
+
+/// The level's index, 0 to 3, in the order of `QuicLevel`.
+public fn quicLevelIndex(level: QuicLevel) -> usize => match (level) {
+    QuicLevel.Initial => 0,
+    QuicLevel.EarlyData => 1,
+    QuicLevel.Handshake => 2,
+    QuicLevel.Application => 3,
+};
+
+fn quicLevelAt(index: usize) -> QuicLevel {
+    if (index == 0) {
+        return QuicLevel.Initial;
+    }
+    if (index == 1) {
+        return QuicLevel.EarlyData;
+    }
+    if (index == 2) {
+        return QuicLevel.Handshake;
+    }
+    return QuicLevel.Application;
+}
+
+/// A traffic secret for QUIC's packet protection: the level's, for reading the peer's packets or for writing.
+public struct QuicSecret {
+    public level: QuicLevel;
+    /// True for the secret this side writes with, false for the peer's.
+    public write: bool;
+    public secret: Vector<u8>;
+}
+
+/// A connection's QUIC side: off for a connection over TCP.
+struct QuicState {
+    on: bool;
+    readLevel: usize;
+    writeLevel: usize;
+    writeInstalled: bool;    // a secret went out for writeLevel
+    out: Vector<Vector<u8>>; // the handshake bytes for the peer, per level (four when on)
+    secrets: Vector<QuicSecret>;
+    local: Vector<u8>; // this side's transport parameters
+    peer: Vector<u8>;  // the peer's
+    peerSent: bool;    // the peer sent quic_transport_parameters
+
+    fn off() -> QuicState {
+        return QuicState {
+            on: false,
+            readLevel: 0,
+            writeLevel: 0,
+            writeInstalled: false,
+            out: Vector<Vector<u8>>.create(),
+            secrets: Vector<QuicSecret>.create(),
+            local: Vector<u8>.create(),
+            peer: Vector<u8>.create(),
+            peerSent: false,
+        };
+    }
+
+    /// QUIC's mode, with this side's transport parameters.
+    fn create(parameters: Slice<u8>) -> Result<QuicState, AllocError> {
+        var q = QuicState.off();
+        q.on = true;
+        for (i in 0..4) {
+            q.out.push(Vector<u8>.create())?;
+        }
+        q.local.extend(parameters)?;
+        return Ok(q);
+    }
+
+    /// Handshake bytes for the peer, at the level this side writes at.
+    fn send(borrow mut this, bytes: Slice<u8>) -> Result<void, AllocError> {
+        return this.out[this.writeLevel].extend(bytes);
+    }
+
+    /// A secret goes out; the side reads or writes at `level` from now on. A write secret already given for the
+    /// level is not given again.
+    fn install(borrow mut this, level: usize, write: bool, secret: Slice<u8>) -> Result<void, AllocError> {
+        if (write) {
+            if (this.writeInstalled && this.writeLevel == level) {
+                return Ok();
+            }
+            this.writeLevel = level;
+            this.writeInstalled = true;
+        } else {
+            this.readLevel = level;
+        }
+        var copy = Vector<u8>.withCapacity(secret.length)?;
+        copy.extend(secret)?;
+        return this.secrets.push(QuicSecret { level: quicLevelAt(level), write: write, secret: copy });
+    }
+
+    fn take(borrow mut this, level: QuicLevel) -> Vector<u8> {
+        if (!this.on) {
+            return Vector<u8>.create();
+        }
+        return replace(mut this.out[quicLevelIndex(level)], Vector<u8>.create());
+    }
+
+    fn pending(borrow this, level: QuicLevel) -> usize {
+        if (!this.on) {
+            return 0;
+        }
+        return this.out[quicLevelIndex(level)].length;
+    }
+
+    fn nextSecret(borrow mut this) -> QuicSecret? {
+        if (this.secrets.length == 0) {
+            return null;
+        }
+        return this.secrets.remove(0);
+    }
+
+    /// quic_transport_parameters with this side's parameters, into an extension list.
+    fn writeExtension(borrow this, w: borrow mut Writer) -> Result<void, AllocError> {
+        w.u16(EXT_QUIC_TRANSPORT_PARAMETERS)?;
+        let at = w.open(2)?;
+        w.put(this.local.view())?;
+        w.close(at, 2);
+        return Ok();
+    }
+
+    /// The peer's quic_transport_parameters.
+    fn received(borrow mut this, parameters: Slice<u8>) -> Result<void, AllocError> {
+        this.peer.clear();
+        this.peerSent = true;
+        return this.peer.extend(parameters);
+    }
+}

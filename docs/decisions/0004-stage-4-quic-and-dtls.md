@@ -254,3 +254,27 @@ On TLS 1.2's handshake, which PR #4 adds:
     `cee-peer` heard Chrome's 440 Hz tone, and each browser received `cee-peer`'s. Firefox's own tone stayed silent
     without a click, but its packets came and opened.
   - Left: `cee-peer` on ceetls still links OpenSSL's libcrypto, for CeeSafeLibs' `srtp`, which is not stage 4's.
+- 2026-12-07: 4a merged (PR #5, 457767a), after PR #4 (stage 3b). lib/std's AES block cipher (§2.5, §4 question 2)
+  is CeeSafe's ADR 0329, accepted as written and released in ceesafec 0.95.68: `Aes128` and `Aes256`, `create` and
+  `encryptBlock`. 4b waits on nothing more.
+- 2026-12-08: 4b's first step (branch stage-4b), QUIC's mode in the TLS 1.3 core (§2.3, `src/tls/quic.cee`):
+  - `ServerConnection.createQuic(config, transportParameters)` and `ClientConnection.createQuic(config, host,
+    session, transportParameters)`. Handshake bytes go through `feedHandshake(level, bytes)` and
+    `takeHandshake(level)` per `QuicLevel`. Bytes at a level other than the reading one get unexpected_message.
+  - Each traffic secret goes out once through `takeQuicSecret()`, with its level and direction. The client gives
+    both Handshake secrets at the ServerHello, since QUIC acknowledges the server's Handshake packets.
+  - quic_transport_parameters (0x39) goes out opaque in the ClientHello and EncryptedExtensions. One missing from
+    the peer gets missing_extension (§8.2). ALPN is required both ways (§8.1): `createQuic` refuses a client
+    configuration without it, and a server without a common protocol sends no_application_protocol even with
+    `setAlpnFallback`.
+  - The rest of QUIC's rules:
+    - no records, no ChangeCipherSpec, and no compatibility mode: a non-empty legacy_session_id gets
+      illegal_parameter (§8.4);
+    - no KeyUpdate (unexpected_message, §6);
+    - no alert bytes: the error is the alert;
+    - no application data through TLS;
+    - TLS 1.3 only.
+  - `tests/quic_tests.cee`: a handshake (four secrets a side, in QUIC's order, each direction's equal on both
+    sides; the parameters cross; the ticket comes at the 1-RTT level), a resumption, a HelloRetryRequest, ALPN's
+    refusals, and the refusals above. They pass compiled, interpreted and under `--sweep alloc` (843 runs).
+  - Next: 0-RTT (§2.3), then the ngtcp2 backend and `ceetls_quic` (§2.4).
