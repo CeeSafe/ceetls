@@ -55,7 +55,7 @@ jobs:
       - name: Tests, compiled
         run: ceesafec test --deny-warnings
       - name: Allocation sweep
-        run: ceesafec test --sweep alloc --jobs "$(nproc)"
+        run: ceesafec test --sweep alloc --jobs "$(getconf _NPROCESSORS_ONLN)"
       - name: ceetls_web, web_tls's tests (ADR 0003 §2.1)
         run: cd web && ceesafec test --deny-warnings
       - name: ceetls_dtls, dtls's tests (ADR 0004 §2.1)
