@@ -94,8 +94,8 @@ struct RecordProtection {
     }
 
     /// Opens a record in place: `header` is its 5 bytes, `body` the ciphertext and tag after them. The content
-    /// type and the length of the plaintext now at the front of `body`; null when the tag is wrong or the
-    /// plaintext is all padding (both `bad_record_mac` and `unexpected_message` end the connection, §5.2, §5.4).
+    /// type and the length of the plaintext now at the front of `body`, type 0 when it is all padding; null
+    /// when the tag is wrong.
     fn open(borrow mut this, header: Slice<u8>, body: SliceMut<u8>) -> (u8, usize)? {
         if (body.length < TAG_LENGTH + 1 || this.exhausted()) {
             return null;
@@ -116,16 +116,12 @@ struct RecordProtection {
         // The content type is the last byte that is not zero. Every byte is read, whatever the padding, so the
         // time depends on the record's length only (§5.4).
         var last: u64 = 0;
-        var found: u64 = 0;
         for (i in 0..split) {
             let nonZero = (((body[i] as u64) | 0u64.wrappingSub(body[i] as u64)) >> 63);
             let mask = 0u64.wrappingSub(nonZero);
             last = (last & ~mask) | ((i as u64) & mask);
-            found = found | nonZero;
         }
-        if (found == 0) {
-            return null;
-        }
+        // All padding: content type 0, which no record has, so the caller sends unexpected_message (§5.4).
         let at = last as usize;
         return (body[at], at);
     }

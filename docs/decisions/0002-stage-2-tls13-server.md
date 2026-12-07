@@ -372,3 +372,25 @@ The risk is in interop: what real clients send that the RFC allows and the trace
     - h2load: 10 000 requests on 100 streams, and 2 000 64 KiB bodies on 20 connections, all succeeded.
   - CI runs the same script on Ubuntu in a new `interop` job (OpenSSL 3.0, curl and nghttp2 from apt). Chrome and
     Firefox by hand, the fuzzing and the timing additions of §3 remain.
+- 2026-12-07: fuzzing (§3.3).
+  - `ceesafec` has no fuzzer, so `tests/tls_fuzz_tests.cee` is the seeded generator, with xorshift64* for
+    its choices.
+  - Its seeds are RFC 8448's four client flights, each fed to a server replaying its trace, so a mutation reaches
+    every state. Seven `openssl s_client` ClientHellos are seeds too (`tools/capture_clienthellos.py`,
+    `tests/fuzz_seeds.cee`).
+  - The mutations change bytes, cut, insert, duplicate, drop, swap and splice records, and may fix the lengths.
+    Each input is fed whole or in random pieces.
+  - The invariants are §3.3's, checked after every piece. A failure prints the seed, the input's number and
+    its bytes.
+  - A test run takes 40 inputs, which the allocation sweep can afford. CI's `fuzz` job takes a million, from
+    the run number as seed. Two runs of a million each, seeds 20261207 and 20261208, found nothing.
+  - tlsfuzzer's 57 TLS 1.3 scripts, run by hand, found 14 faults; the results are in `docs/tlsfuzzer.md`.
+    All 14 are fixed, and tested in `serverRefusesWhatTlsfuzzerSends`. Among them:
+    - a peer's fatal alert is now an error of `feed`: before, ceetls_web never closed such a connection;
+    - a ClientHello may now be up to 64 KiB;
+    - a second ClientHello must repeat the first (§4.1.2);
+    - a resumption now brings one ticket.
+  - 20 scripts pass in full. The rest fail on what stage 2 leaves out (TLS 1.2, FFDHE, CCM, RSA, client
+    certificates, external PSKs) or need a particular server.
+  - 165 tests pass, the allocation sweep is clean (12 037 runs), and `tools/interop.sh` passes. Next: the timing
+    additions of §3.4.

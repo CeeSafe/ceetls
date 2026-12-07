@@ -216,10 +216,11 @@ fn recordRefusals() -> Result<void, TestFailure> {
     p8.seal(0, [], 10, mut allPadding)!;
     var p9 = RecordProtection.create(suite, cAp.view());
     var body9 = joined(allPadding.view()[5..], []);
-    return Check.isTrue(
-        p9.open(allPadding.view()[..5], body9.viewMut()).isNull(),
-        "a record of padding only was opened",
-    );
+    // A record of padding only opens with content type 0, which the caller refuses.
+    let (kind, _) = p9.open(allPadding.view()[..5], body9.viewMut()) ?? {
+        return Check.fail("a record of padding only did not open");
+    };
+    return Check.equalU64(kind as u64, 0);
 }
 
 @test

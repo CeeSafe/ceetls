@@ -6,6 +6,7 @@ const EXT_SERVER_NAME: u16 = 0;
 const EXT_SUPPORTED_GROUPS: u16 = 10;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 const EXT_ALPN: u16 = 16;
+const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50;
 const EXT_RECORD_SIZE_LIMIT: u16 = 28;
 const EXT_PRE_SHARED_KEY: u16 = 41;
 const EXT_EARLY_DATA: u16 = 42;
@@ -13,6 +14,7 @@ const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const EXT_COOKIE: u16 = 44;
 const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const EXT_KEY_SHARE: u16 = 51;
+const EXT_PADDING: u16 = 21;
 
 const TLS13: u16 = 0x0304;
 const GROUP_SECP256R1: u16 = 0x0017;
@@ -56,6 +58,9 @@ struct ClientHello {
     cookie: Vector<u8>;
     hasCookie: bool;
     recordSizeLimit: u16; // 0 when absent
+    /// The bytes a second ClientHello must repeat (§4.1.2): every field after the header, and every extension
+    /// in its place but key_share, early_data, cookie, pre_shared_key and padding, which may change.
+    unchanging: Vector<u8>;
 
     fn create() -> ClientHello => ClientHello {
         random: [0u8; 32],
@@ -80,6 +85,7 @@ struct ClientHello {
         cookie: Vector<u8>.create(),
         hasCookie: false,
         recordSizeLimit: 0,
+        unchanging: Vector<u8>.create(),
     };
 
     fn offersVersion(borrow this, version: u16) -> bool {
@@ -154,9 +160,13 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
         // No extensions: TLS 1.2 or earlier, which this server does not speak.
         return Err(ParseError.Alert(AlertDescription.ProtocolVersion));
     }
+    let fieldsEnd = top.at;
     var extensions = top.vector(message, 2, 8, 65535) ?? { return Err(decodeError()); };
     if (!top.finished()) {
         return Err(decodeError());
+    }
+    if (ch.unchanging.extend(message[4..fieldsEnd]).isErr()) {
+        return Err(ParseError.OutOfMemory);
     }
 
     var seen = Vector<u16>.create();
@@ -165,8 +175,14 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
             // pre_shared_key must be the last extension (§4.2.11).
             return Err(illegal());
         }
+        let extensionAt = extensions.at;
         let kind = extensions.u16(message) ?? { return Err(decodeError()); };
         var body = extensions.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
+        let mayChange = kind == EXT_KEY_SHARE || kind == EXT_EARLY_DATA || kind == EXT_COOKIE ||
+            kind == EXT_PRE_SHARED_KEY || kind == EXT_PADDING;
+        if (!mayChange && ch.unchanging.extend(message[extensionAt..body.end]).isErr()) {
+            return Err(ParseError.OutOfMemory);
+        }
         for (s in seen.view()) {
             if (s == kind) {
                 return Err(illegal());
@@ -195,11 +211,18 @@ fn parseClientHello(message: Slice<u8>) -> Result<ClientHello, ParseError> {
             }
             readU16List(message, mut list, mut ch.schemes)?;
             ch.hasSchemes = true;
+        } else if (kind == EXT_SIGNATURE_ALGORITHMS_CERT) {
+            // Not used, the server having one chain for a name, but read so that a malformed one is refused.
+            let list = body.vector(message, 2, 2, 65534) ?? { return Err(decodeError()); };
+            if ((list.end - list.at) % 2 != 0) {
+                return Err(decodeError());
+            }
         } else if (kind == EXT_KEY_SHARE) {
             var list = body.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
             while (!list.finished()) {
                 let group = list.u16(message) ?? { return Err(decodeError()); };
-                let key = list.vector(message, 2, 1, 65535) ?? { return Err(decodeError()); };
+                // An empty key is read, and refused by its group with illegal_parameter.
+                let key = list.vector(message, 2, 0, 65535) ?? { return Err(decodeError()); };
                 for (e in ch.keyShares.view()) {
                     if (e.group == group) {
                         return Err(illegal()); // §4.2.8: one share per group

@@ -90,6 +90,8 @@ public struct ServerConnection {
     ticketsSent: u16;
     pskAccepted: bool;   // the handshake resumed a session
     skipEarlyData: bool; // the client offered early data, which is skipped (§4.2.10)
+    sawChangeCipherSpec: bool;
+    firstHello: Vector<u8>; // the first ClientHello's unchanging bytes, after a HelloRetryRequest
     earlySkipped: usize;
     retryPrefix: Vector<u8>; // after a HelloRetryRequest: message_hash and the HelloRetryRequest, for binders
     peerClosed: bool;        // the peer sent close_notify: its later input is ignored (§6.1), the server may still write
@@ -134,6 +136,8 @@ public struct ServerConnection {
             ticketsSent: 0,
             pskAccepted: false,
             skipEarlyData: false,
+            sawChangeCipherSpec: false,
+            firstHello: Vector<u8>.create(),
             earlySkipped: 0,
             retryPrefix: Vector<u8>.create(),
             peerClosed: false,
@@ -354,9 +358,11 @@ public struct ServerConnection {
                 ServerState.Closed => false,
                 _ => true,
             };
-            if (!waiting || record.length != RECORD_HEADER + 1 || record[RECORD_HEADER] != 1) {
+            if (!waiting || this.sawChangeCipherSpec || record.length != RECORD_HEADER + 1 ||
+                record[RECORD_HEADER] != 1) {
                 return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
             }
+            this.sawChangeCipherSpec = true; // one is all a client in compatibility mode sends (§D.4)
             return Ok();
         }
         if (this.reading.isNull()) {
@@ -373,8 +379,16 @@ public struct ServerConnection {
             memory(copy.extend(record.view()[RECORD_HEADER..]))?;
             return this.processPlaintext(contentType, copy.view());
         }
+        if (contentType == CONTENT_ALERT && !this.isHandshakeDone()) {
+            // A client that failed on the server's flight may report it in the clear.
+            return this.processPlaintext(contentType, record.view()[RECORD_HEADER..]);
+        }
         if (contentType != CONTENT_APPLICATION_DATA) {
             return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+        }
+        if (record.length - RECORD_HEADER > RECORD_PLAINTEXT_MAX + 1 + TAG_LENGTH) {
+            // TLSInnerPlaintext, content, type and padding, is at most 2^14 + 1 bytes (§5.4).
+            return Err(TlsError.Alert(AlertDescription.RecordOverflow));
         }
         var header = [0u8; 5];
         header[..].copyFrom(record.view()[..RECORD_HEADER]);
@@ -421,6 +435,9 @@ public struct ServerConnection {
             return this.processHandshake();
         }
         if (contentType == CONTENT_ALERT) {
+            if (body.length == 0) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage)); // a zero-length alert (§5.1)
+            }
             if (body.length != 2) {
                 return Err(TlsError.Alert(AlertDescription.DecodeError));
             }
@@ -430,9 +447,7 @@ public struct ServerConnection {
                 this.input.clear();
                 return Ok();
             }
-            this.failure = TlsError.PeerAlert(body[1]);
-            this.state = ServerState.Closed;
-            return Ok();
+            return Err(TlsError.PeerAlert(body[1]));
         }
         if (contentType == CONTENT_APPLICATION_DATA) {
             match (this.state) {
@@ -454,7 +469,12 @@ public struct ServerConnection {
         while (this.handshake.length >= 4) {
             let length = ((this.handshake[1] as usize) << 16) | ((this.handshake[2] as usize) << 8) |
                 (this.handshake[3] as usize);
-            if (length > HANDSHAKE_MESSAGE_MAX) {
+            let limit = match (this.state) {
+                ServerState.ExpectClientHello => HANDSHAKE_INPUT_MAX,
+                ServerState.ExpectSecondClientHello => HANDSHAKE_INPUT_MAX,
+                _ => HANDSHAKE_MESSAGE_MAX,
+            };
+            if (length > limit) {
                 return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
             }
             if (this.handshake.length < 4 + length) {
@@ -541,9 +561,24 @@ public struct ServerConnection {
         if (!ch.hasGroups || !ch.hasKeyShare) {
             return Err(TlsError.Alert(AlertDescription.MissingExtension));
         }
-        if (!retried) {
-            this.skipEarlyData = ch.earlyData;
+        // A share for a group the client does not list is a broken client (§4.2.8).
+        for (e in ch.keyShares.view()) {
+            var listed = false;
+            for (g in ch.groups.view()) {
+                listed = listed || g == e.group;
+            }
+            if (!listed) {
+                return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+            }
         }
+        if (retried && ch.unchanging.view() != this.firstHello.view()) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // §4.1.2: the same ClientHello
+        }
+        if (retried && ch.earlyData) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // §4.2.10
+        }
+        // Early data is skipped up to the second ClientHello; after it, a record that does not open is an error.
+        this.skipEarlyData = !retried && ch.earlyData;
 
         // The key share: x25519, else secp256r1. None of those shared but one supported: a HelloRetryRequest.
         var share: usize? = null;
@@ -580,6 +615,7 @@ public struct ServerConnection {
             if (wanted == 0) {
                 return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
             }
+            memory(this.firstHello.extend(ch.unchanging.view()))?;
             return this.sendRetry(suite, wanted, message, ch.sessionId.view());
         };
 
@@ -919,7 +955,10 @@ public struct ServerConnection {
 
     fn handleFinished(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
         let expected = finishedData(this.sha384, this.clientHandshakeSecret.view(), this.transcript.current().view());
-        if (message.length != 4 + expected.length || !ConstantTime.equal(message[4..], expected.view())) {
+        if (message.length != 4 + expected.length) {
+            return Err(TlsError.Alert(AlertDescription.DecodeError));
+        }
+        if (!ConstantTime.equal(message[4..], expected.view())) {
             return Err(TlsError.Alert(AlertDescription.DecryptError));
         }
         this.transcript.update(message);
@@ -931,12 +970,13 @@ public struct ServerConnection {
     }
 
     /// The NewSessionTickets after a full handshake (§4.6.1): each with its own nonce, age_add and PSK, sealed
-    /// under the current ticket key. None after a resumption: the client still has its ticket.
+    /// under the current ticket key. One after a resumption, so that a client that uses each ticket once (§C.4) can
+    /// resume again.
     fn sendTickets(borrow mut this) -> Result<void, TlsError> {
         let config = this.config.clone();
         let c = config.get();
         let replaying = c.replayTicket.length > 0;
-        let count: u16 = if (replaying) 1 else if (this.pskAccepted) 0 else c.ticketCount;
+        let count: u16 = if (replaying) 1 else if (this.pskAccepted && c.ticketCount > 1) 1 else c.ticketCount;
         while (this.ticketsSent < count) {
             var ageBytes = [0u8; 4];
             if (!this.entropy.fill(mut ageBytes[..])) {
@@ -987,8 +1027,11 @@ public struct ServerConnection {
     }
 
     fn handleKeyUpdate(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
-        if (message.length != 5 || message[4] > 1) {
+        if (message.length != 5) {
             return Err(TlsError.Alert(AlertDescription.DecodeError));
+        }
+        if (message[4] > 1) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // §4.6.3
         }
         this.clientTrafficSecret = nextTrafficSecret(this.sha384, this.clientTrafficSecret.view());
         this.reading = RecordProtection.create(this.suite, this.clientTrafficSecret.view());

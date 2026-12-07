@@ -52,6 +52,23 @@ jobs:
       - name: Allocation sweep
         run: ceesafec test --sweep alloc
 
+  # ADR 0002 §3.3: a million mutated client flights fed to the server, from a new seed each run (the run number), so
+  # that the runs together cover more. A failure prints its seed and input; CEETLS_FUZZ_SEED repeats it.
+  fuzz:
+    name: fuzz (a million inputs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: Fuzz
+        run: >-
+          CEETLS_FUZZ_INPUTS=1000000 CEETLS_FUZZ_SEED=${{ github.run_number }}
+          ceesafec test --filter fuzzServerInput --timeout 3000 --show-output
+
   # ADR 0002 §3: real clients against httpserver over ceetls_web (tools/interop.sh): curl over HTTP/2 and HTTP/1.1,
   # OpenSSL's s_client on every suite and group, a HelloRetryRequest and resumption, and h2load.
   interop:

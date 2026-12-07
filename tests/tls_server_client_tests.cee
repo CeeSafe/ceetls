@@ -342,11 +342,11 @@ fn connect(
     Check.equalBytes(server.alpn(), "http/1.1".bytes())?;
     Check.equalBytes(server.requestedName(), "example.com".bytes())?;
 
-    // A full handshake brings one ticket; a resumption none.
+    // A handshake brings one ticket, a resumption too.
     reading = RecordProtection.create(suite, sAp.view());
     var outcome = Outcome { resumed: resumed, ticket: Vector<u8>.create(), psk: HashValue.empty(0) };
     let tickets = recordsOf(drained(mut server).view());
-    Check.equalU64(tickets.length as u64, if (resumed) 0 else 1)?;
+    Check.equalU64(tickets.length as u64, 1)?;
     for (r in tickets.view()) {
         let (inner, nst) = opened(mut reading, r.view());
         Check.equalU64(inner as u64, 22)?;
