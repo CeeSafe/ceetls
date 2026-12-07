@@ -148,8 +148,12 @@ def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=
                 pass
             pump.join(5)
             sock.close()
-            process.stdin.write(struct.pack(">I", 0xffffffff))
-            process.stdin.flush()
+            try:
+                # The tool may have closed and stopped, on a failure.
+                process.stdin.write(struct.pack(">I", 0xffffffff))
+                process.stdin.flush()
+            except (BrokenPipeError, ValueError):
+                pass
     status = process.wait()
     return status, process.stderr.read().decode().splitlines()
 
