@@ -422,4 +422,12 @@ signing carry the risk.
     - `TlsSession.copy`, and `alertCode` made public.
   - The tests are `web_tls`'s files unchanged, except `bad_configurations`, which loses its three lines on
     `opensslVersion`. They run in CI. `roots.cee` reads `web/c/roots_mozilla.pem`, a copy of `web_tls`'s.
-  - Left for the next step: `writeKeyLog`.
+- 2026-12-07: `writeKeyLog` (§2.9).
+  - ceetls: `setKeyLogging` on `ServerConfig` and `ClientConfig`; their connections keep NSS key log lines for the
+    five TLS 1.3 secrets (both handshake traffic secrets, both application traffic secrets, the exporter secret),
+    which `takeKeyLog` gives out.
+  - `ceetls_web`: `TlsConfig.writeKeyLog(path)` turns it on, and refuses a file it cannot open with `BadSetting`.
+    Each connection appends its lines after the handshake, on a worker thread (`Async.blocking`).
+  - Tests: the server's lines for RFC 8448 §3 carry the trace's own secrets; a client's lines equal its server's;
+    no lines without the setting; in `ceetls_web`, both sides' files agree, and an unopenable path is refused.
+  - Every function of `web_tls`'s API that §2.1 keeps is now in `ceetls_web`.

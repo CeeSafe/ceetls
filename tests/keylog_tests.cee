@@ -1,0 +1,87 @@
+// The key log (ADR 0003 §2.9): NSS's format, checked against RFC 8448 §3's secrets, and the client's log against the
+// server's.
+
+/// "label random secret\n" in lower-case hexadecimal, appended to `out`.
+fn keyLine(out: borrow mut Vector<u8>, label: StringView, random: Slice<u8>, secret: Slice<u8>) {
+    let hex = "0123456789abcdef".bytes();
+    out.extend(label.bytes())!;
+    out.push(0x20)!;
+    for (b in random) {
+        out.push(hex[(b >> 4) as usize])!;
+        out.push(hex[(b & 0xf) as usize])!;
+    }
+    out.push(0x20)!;
+    for (b in secret) {
+        out.push(hex[(b >> 4) as usize])!;
+        out.push(hex[(b & 0xf) as usize])!;
+    }
+    out.push(0x0a)!;
+}
+
+@test
+fn serverKeyLogHasRfc8448Secrets() -> Result<void, TestFailure> {
+    let T = RFC8448_SIMPLE;
+    var config = replayingConfig(T, 0, false);
+    config.setKeyLogging(true);
+    var server = ServerConnection.create(Arc.create(config)!);
+    let ch = traceValue(T, "client send handshake record", "complete record", 0);
+    fed(mut server, ch.view())?;
+    let _ = drained(mut server);
+    fed(mut server, traceValue(T, "client send handshake record", "complete record", 1).view())?;
+    var log = Vector<u8>.create();
+    server.takeKeyLog(mut log)!;
+    // The ClientHello's random: after the record's header (5), the message's (4) and legacy_version (2).
+    let random = ch.view()[11..43];
+    var expected = Vector<u8>.create();
+    let names = [
+        "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+        "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+        "CLIENT_TRAFFIC_SECRET_0",
+        "SERVER_TRAFFIC_SECRET_0",
+        "EXPORTER_SECRET",
+    ];
+    let steps = [
+        "server derive secret \"tls13 c hs traffic\"",
+        "server derive secret \"tls13 s hs traffic\"",
+        "server derive secret \"tls13 c ap traffic\"",
+        "server derive secret \"tls13 s ap traffic\"",
+        "server derive secret \"tls13 exp master\"",
+    ];
+    for (i in 0..5) {
+        keyLine(mut expected, names[i], random, trace1(T, steps[i], "expanded").view());
+    }
+    Check.equalBytes(log.view(), expected.view())?;
+    // Taken: the next call gives nothing more.
+    var again = Vector<u8>.create();
+    server.takeKeyLog(mut again)!;
+    return Check.equalU64(again.length as u64, 0);
+}
+
+@test
+fn clientAndServerLogTheSameKeys() -> Result<void, TestFailure> {
+    var client = webClientConfig()!;
+    client.setKeyLogging(true);
+    var server = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(s) => s,
+        Err(_) => { return Check.fail("the server"); }
+    };
+    server.setKeyLogging(true);
+    var p = pairOf(Arc.create(client)!, "localhost", null, Arc.create(server)!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    var fromClient = Vector<u8>.create();
+    var fromServer = Vector<u8>.create();
+    p.client.takeKeyLog(mut fromClient)!;
+    p.server.takeKeyLog(mut fromServer)!;
+    Check.isTrue(fromClient.length > 400, "five lines")?;
+    return Check.equalBytes(fromClient.view(), fromServer.view());
+}
+
+@test
+fn noKeyLogUnlessAsked() -> Result<void, TestFailure> {
+    var p = pairOf(Arc.create(webClientConfig()!)!, "localhost", null, webServer(webServerPem(), webServerKey())!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    var log = Vector<u8>.create();
+    p.client.takeKeyLog(mut log)!;
+    p.server.takeKeyLog(mut log)!;
+    return Check.equalU64(log.length as u64, 0);
+}

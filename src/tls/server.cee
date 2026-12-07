@@ -100,6 +100,8 @@ public struct ServerConnection {
     retryPrefix: Vector<u8>; // after a HelloRetryRequest: message_hash and the HelloRetryRequest, for binders
     peerClosed: bool;        // the peer sent close_notify: its later input is ignored (§6.1), the server may still write
     sentClose: bool;         // this side sent close_notify: it writes nothing more, and may still read (§6.1)
+    clientRandom: [u8; 32];  // for the key log
+    keyLog: Vector<u8>;
     certificateRequested: bool;
     clientChain: Vector<Vector<u8>>; // the client's certificates (DER, the leaf first); its leaf after a resumption
     failure: TlsError?;
@@ -149,6 +151,8 @@ public struct ServerConnection {
             retryPrefix: Vector<u8>.create(),
             peerClosed: false,
             sentClose: false,
+            clientRandom: [0u8; 32],
+            keyLog: Vector<u8>.create(),
             certificateRequested: false,
             clientChain: Vector<Vector<u8>>.create(),
             failure: null,
@@ -239,6 +243,14 @@ public struct ServerConnection {
             ServerState.Connected => {}
             _ => { this.state = ServerState.Closed; }
         }
+    }
+
+    /// Appends the key log lines the connection has made since the last call, when its configuration logs keys
+    /// (`setKeyLogging`): NSS's format, for SSLKEYLOGFILE.
+    public fn takeKeyLog(borrow mut this, into: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        into.extend(this.keyLog.view())?;
+        this.keyLog.clear();
+        return Ok();
     }
 
     public fn isHandshakeDone(borrow this) -> bool => match (this.state) {
@@ -576,6 +588,7 @@ public struct ServerConnection {
         };
         let config = this.config.clone();
         let c = config.get();
+        this.clientRandom = ch.random;
 
         // The suite: the server's first that the client offers. After a HelloRetryRequest, the same one.
         var chosen: CipherSuite? = null;
@@ -816,6 +829,11 @@ public struct ServerConnection {
         let helloHash = this.transcript.current();
         this.clientHandshakeSecret = this.schedule.derive("c hs traffic", helloHash.view());
         let serverHandshakeSecret = this.schedule.derive("s hs traffic", helloHash.view());
+        if (this.config.get().keyLogging) {
+            let theirs = this.clientRandom;
+            logKey(mut this.keyLog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", theirs[..], this.clientHandshakeSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_HANDSHAKE_TRAFFIC_SECRET", theirs[..], serverHandshakeSecret.view())?;
+        }
         this.writing = RecordProtection.create(suite, serverHandshakeSecret.view());
         this.reading = RecordProtection.create(suite, this.clientHandshakeSecret.view());
 
@@ -902,6 +920,13 @@ public struct ServerConnection {
         let finishedHash = this.transcript.current();
         this.clientTrafficSecret = this.schedule.derive("c ap traffic", finishedHash.view());
         this.serverTrafficSecret = this.schedule.derive("s ap traffic", finishedHash.view());
+        if (this.config.get().keyLogging) {
+            let theirs = this.clientRandom;
+            let exporter = this.schedule.derive("exp master", finishedHash.view());
+            logKey(mut this.keyLog, "CLIENT_TRAFFIC_SECRET_0", theirs[..], this.clientTrafficSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_TRAFFIC_SECRET_0", theirs[..], this.serverTrafficSecret.view())?;
+            logKey(mut this.keyLog, "EXPORTER_SECRET", theirs[..], exporter.view())?;
+        }
         this.writing = RecordProtection.create(suite, this.serverTrafficSecret.view());
         this.state = if (this.certificateRequested) ServerState.ExpectClientCertificate else ServerState.ExpectFinished;
         return Ok();

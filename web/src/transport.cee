@@ -30,6 +30,8 @@ public struct TlsTransport {
     cutShort: bool;
     /// The connection reported its handshake done (it may have closed since, in the same read).
     doneSeen: bool;
+    /// Where the connection's secrets go (`TlsConfig.writeKeyLog`), empty for nowhere.
+    keyLogPath: Vector<u8>;
 
     /// A server connection over `stream` with `config`, its handshake finished by `deadline`.
     public async fn accept(
@@ -38,15 +40,16 @@ public struct TlsTransport {
         deadline: Deadline,
     ) -> Result<TlsTransport, NetError> {
         let shared = config.serverSnapshot() ?? { return Err(NetError.Tls(TlsReason.Internal)); };
-        return await TlsTransport.acceptWith(stream, shared, deadline);
+        return await TlsTransport.acceptWith(stream, shared, config.keyLogPath(), deadline);
     }
 
     async fn acceptWith(
         stream: PlainStream,
         config: Arc<ServerConfig>,
+        keyLog: Slice<u8>,
         deadline: Deadline,
     ) -> Result<TlsTransport, NetError> {
-        var t = TlsTransport.wrap(stream, Engine.Server(ServerConnection.create(config)))?;
+        var t = TlsTransport.wrap(stream, Engine.Server(ServerConnection.create(config)), keyLog)?;
         await t.handshake(deadline)?;
         return Ok(t);
     }
@@ -92,14 +95,18 @@ public struct TlsTransport {
             Ok(c) => c,
             Err(e) => { return Err(netError(e, false)); }
         };
-        var t = TlsTransport.wrap(stream, Engine.Client(conn))?;
+        var t = TlsTransport.wrap(stream, Engine.Client(conn), config.keyLogPath())?;
         await t.handshake(deadline)?;
         return Ok(t);
     }
 
-    fn wrap(stream: PlainStream, engine: Engine) -> Result<TlsTransport, NetError> {
+    fn wrap(stream: PlainStream, engine: Engine, keyLog: Slice<u8>) -> Result<TlsTransport, NetError> {
         var incoming = Vector<u8>.create();
         if (incoming.resize(READ_BYTES, 0).isErr()) {
+            return Err(NetError.OutOfMemory);
+        }
+        var keyLogPath = Vector<u8>.create();
+        if (keyLogPath.extend(keyLog).isErr()) {
             return Err(NetError.OutOfMemory);
         }
         return Ok(TlsTransport {
@@ -114,6 +121,7 @@ public struct TlsTransport {
             ticket: null,
             cutShort: false,
             doneSeen: false,
+            keyLogPath: keyLogPath,
         });
     }
 
@@ -127,9 +135,31 @@ public struct TlsTransport {
             }
         }
         await this.sendOutput(deadline)?;
+        await this.writeKeyLog()?;
         this.handshaken = true;
         this.negotiated = alpnOf(this.agreedAlpn());
         return Ok();
+    }
+
+    /// Appends the handshake's secrets to the key log, if there is one: on a worker thread, as a file's writes block.
+    async fn writeKeyLog(borrow mut this) -> Result<void, NetError> {
+        if (this.keyLogPath.length == 0) {
+            return Ok();
+        }
+        var lines = Vector<u8>.create();
+        let taken = match (borrow mut this.engine) {
+            Engine.Server(s) => s.takeKeyLog(mut lines),
+            Engine.Client(c) => c.takeKeyLog(mut lines),
+        };
+        if (taken.isErr()) {
+            return Err(NetError.OutOfMemory);
+        }
+        let path = this.keyLogPath.view();
+        let text = lines.view();
+        match (await Async.blocking(() => appendToFile(path, text))) {
+            Ok() => { return Ok(); }
+            Err(e) => { return Err(NetErrors.fromAsync(AsyncError.Io(e))); }
+        }
     }
 
     /// This client connection's session, to resume a later connection with; null if it cannot be resumed (TLS 1.3
@@ -493,6 +523,12 @@ fn identityOf(der: Slice<u8>, into: borrow mut PeerIdentity) -> bool {
         return false;
     }
     return c.namesText(into.namesBuffer()).isOk();
+}
+
+/// Appends `bytes` to the file at `path`, made if missing (owner-only).
+fn appendToFile(path: Slice<u8>, bytes: Slice<u8>) -> Result<void, IoError> {
+    var file = File.openWith(OsStringView.fromBytes(path), OpenOptions.of().write().append().create(0o600))?;
+    return file.write(bytes);
 }
 
 /// Reads from the plain stream by `deadline`, calling `PlainStream` directly, as web_tls does (through `dyn` the

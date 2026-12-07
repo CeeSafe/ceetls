@@ -31,6 +31,8 @@ public enum TlsSetupError {
 public struct TlsConfig {
     serving: Mutex<ServerSlot>?;
     connecting: Arc<ClientConfig>?;
+    /// The key log's path, empty for none.
+    keyLog: Vector<u8>;
 
     /// A server configuration presenting `chainPem` (the leaf certificate first, then intermediates) with `keyPem`
     /// (a P-256 key, PKCS#8 or SEC 1).
@@ -39,13 +41,13 @@ public struct TlsConfig {
         config.setAlpnFallback(true); // as web_tls's server: no protocol in common is no ALPN, not a refusal
         let shared = memory(Arc.create(config))?;
         let slot = ServerSlot { config: shared, version: 0 };
-        return Ok(TlsConfig { serving: memory(Mutex.create(slot))?, connecting: null });
+        return Ok(TlsConfig { serving: memory(Mutex.create(slot))?, connecting: null, keyLog: Vector<u8>.create() });
     }
 
     /// A client configuration that trusts nothing yet: add `trustPem` or `trustSystem`.
     public fn client() -> Result<TlsConfig, TlsSetupError> {
         let config = memory(ClientConfig.create())?;
-        return Ok(TlsConfig { serving: null, connecting: memory(Arc.create(config))? });
+        return Ok(TlsConfig { serving: null, connecting: memory(Arc.create(config))?, keyLog: Vector<u8>.create() });
     }
 
     /// Trusts every certificate in `pem` as a root.
@@ -62,6 +64,36 @@ public struct TlsConfig {
             Err(_) => { return Err(TlsSetupError.BadTrust); }
         }
     }
+
+    /// Appends this configuration's TLS secrets to the key log at `path` (NSS's key log format, the one
+    /// `SSLKEYLOGFILE` names for curl and browsers), so captures of its connections can be decrypted. For tests and
+    /// debugging only: whoever reads the file can decrypt those connections.
+    public fn writeKeyLog(borrow mut this, path: StringView) -> Result<void, TlsSetupError> {
+        let options = OpenOptions.of().write().append().create(0o600);
+        match (File.openWith(path, options)) {
+            Ok(_) => {}
+            Err(_) => { return Err(TlsSetupError.BadSetting); }
+        }
+        if (this.connecting.isSome()) {
+            let c = this.clientToChange()?;
+            c.setKeyLogging(true);
+        } else {
+            let m = this.serverLock()?;
+            while (true) {
+                let (shared, version) = snapshotOf(m);
+                var next = memory(shared.get().copy())?;
+                next.setKeyLogging(true);
+                if (installed(m, memory(Arc.create(next))?, version)) {
+                    break;
+                }
+            }
+        }
+        this.keyLog.clear();
+        return memory(this.keyLog.extend(path.bytes()));
+    }
+
+    /// The key log's path, empty for none.
+    fn keyLogPath(borrow this) -> Slice<u8> => this.keyLog.view();
 
     /// Trusts the system's roots and Mozilla's list built in (ADR 0003 §2.7).
     public fn trustSystem(borrow mut this) -> Result<void, TlsSetupError> {

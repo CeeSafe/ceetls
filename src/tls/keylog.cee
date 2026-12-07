@@ -1,0 +1,26 @@
+// The key log (ADR 0003 §2.9): NSS's format, the one SSLKEYLOGFILE names for curl and browsers, so that captures of
+// a connection can be decrypted with Wireshark. For tests and debugging only: whoever reads the lines can decrypt the
+// connection. A configuration with key logging on has its connections keep the lines, which `takeKeyLog` gives out.
+
+/// Appends one line: `label`, the client's random and `secret`, in lower-case hexadecimal.
+fn logKey(
+    log: borrow mut Vector<u8>,
+    label: StringView,
+    random: Slice<u8>,
+    secret: Slice<u8>,
+) -> Result<void, TlsError> {
+    let hex = "0123456789abcdef".bytes();
+    memory(log.extend(label.bytes()))?;
+    memory(log.push(0x20))?;
+    for (b in random) {
+        memory(log.push(hex[(b >> 4) as usize]))?;
+        memory(log.push(hex[(b & 0xf) as usize]))?;
+    }
+    memory(log.push(0x20))?;
+    for (b in secret) {
+        memory(log.push(hex[(b >> 4) as usize]))?;
+        memory(log.push(hex[(b & 0xf) as usize]))?;
+    }
+    memory(log.push(0x0a))?;
+    return Ok();
+}

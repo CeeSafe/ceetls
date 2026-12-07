@@ -148,6 +148,8 @@ public struct ServerConfig {
     /// Client certificates (ADR 0003 §2.6): CLIENT_AUTH_NONE, _REQUEST or _REQUIRE, and the roots a client's chain
     /// must reach.
     clientAuth: u8;
+    /// Connections keep their secrets as key log lines (`ServerConnection.takeKeyLog`).
+    keyLogging: bool;
     clientRoots: TrustStore;
     /// The trace tests: the client's RSA key (modulus, exponent) in place of a chain, and the signature schemes of
     /// the CertificateRequest (RFC 8448 §6 lists fifteen).
@@ -277,6 +279,7 @@ public struct ServerConfig {
             replayCookie: Vector<u8>.create(),
             replayTicketState: null,
             clientAuth: CLIENT_AUTH_NONE,
+            keyLogging: false,
             clientRoots: TrustStore.create(),
             replayClientKey: Vector<Vector<u8>>.create(),
             replayRequestSchemes: Vector<u16>.create(),
@@ -355,6 +358,7 @@ public struct ServerConfig {
             replayCookie: copyBytes(this.replayCookie.view())?,
             replayTicketState: ticketState,
             clientAuth: this.clientAuth,
+            keyLogging: this.keyLogging,
             clientRoots: this.clientRoots.copy().ok() ?? { return Err(AllocError.OutOfMemory); },
             replayClientKey: copyAll(this.replayClientKey.view())?,
             replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
@@ -380,6 +384,12 @@ public struct ServerConfig {
             return this.clockMillis;
         }
         return saturatingTruncate<u64>(Clock.unixMillis());
+    }
+
+    /// Whether connections keep their TLS secrets as key log lines (NSS's format), for `takeKeyLog`: for tests and
+    /// debugging only, since the lines decrypt the connection.
+    public fn setKeyLogging(borrow mut this, on: bool) {
+        this.keyLogging = on;
     }
 
     /// Whether a client that offers ALPN but none of the server's protocols is let in without one, as servers on

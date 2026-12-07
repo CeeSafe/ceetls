@@ -1,0 +1,67 @@
+// ceetls_web's own test (not one of web_tls's): writeKeyLog on both sides of a connection gives the same five lines
+// of NSS's key log format (ADR 0003 §2.9).
+import web_core;
+import web_transport;
+
+/// The file at `path`, read whole.
+fn readWhole(path: StringView) -> Result<Vector<u8>, IoError> {
+    var file = File.open(path)?;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    while (true) {
+        let n = file.read(mut buffer[..])?;
+        if (n == 0) {
+            break;
+        }
+        match (out.extend(buffer[..n])) {
+            Ok() => {}
+            Err(_) => { return Err(IoError.OutOfMemory); }
+        }
+    }
+    return Ok(out);
+}
+
+/// Logs `config`'s keys to `path`, emptied first.
+fn logKeysTo(config: borrow mut TlsConfig, path: StringView) -> Result<void, TestFailure> {
+    let _ = File.remove(path);
+    return setupDone(config.writeKeyLog(path));
+}
+
+@test
+fn a_key_log_path_that_cannot_be_opened_is_refused() -> Result<void, TestFailure> {
+    var c = setupOk(TlsConfig.client())?;
+    let refused = match (c.writeKeyLog("/nonexistent-directory/keys.txt")) {
+        Err(TlsSetupError.BadSetting) => true,
+        _ => false,
+    };
+    return Check.isTrue(refused, "BadSetting");
+}
+
+@test
+async fn both_sides_log_the_same_keys() -> Result<void, TestFailure> {
+    let serverPath = "out/keylog-server.txt";
+    let clientPath = "out/keylog-client.txt";
+    var server = serverConfig()?;
+    var client = clientConfig()?;
+    await Async.blocking(() => logKeysTo(mut server, serverPath))?;
+    await Async.blocking(() => logKeysTo(mut client, clientPath))?;
+    let seen = await connectOnce(server, client, "localhost", null)?;
+    Check.isTrue(ok(seen), "the connection")?;
+    let fromServer = match (await Async.blocking(() => readWhole(serverPath))) {
+        Ok(b) => b,
+        Err(_) => { return Check.fail("the server's key log"); }
+    };
+    let fromClient = match (await Async.blocking(() => readWhole(clientPath))) {
+        Ok(b) => b,
+        Err(_) => { return Check.fail("the client's key log"); }
+    };
+    var lines: u64 = 0;
+    for (b in fromServer.view()) {
+        if (b == 0x0a) {
+            lines += 1;
+        }
+    }
+    Check.equalU64(lines, 5)?;
+    Check.isTrue(same(fromServer.view()[..32], "CLIENT_HANDSHAKE_TRAFFIC_SECRET "), "NSS's labels")?;
+    return Check.equalBytes(fromServer.view(), fromClient.view());
+}

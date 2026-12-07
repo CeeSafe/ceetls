@@ -75,6 +75,8 @@ public struct ClientConfig {
     offeredGroups: Vector<u16>;
     /// Middlebox compatibility mode (§D.4): a session ID, and a ChangeCipherSpec before the second flight.
     compatibility: bool;
+    /// Connections keep their secrets as key log lines (`ClientConnection.takeKeyLog`).
+    keyLogging: bool;
     /// The time in Unix milliseconds, fixed by the trace tests; 0 reads the clock.
     clockMillis: u64;
     // The trace tests' replays: the bytes the randomness gives out; the ClientHellos sent in place of the client's
@@ -107,6 +109,7 @@ public struct ClientConfig {
             shareGroups: shares,
             offeredGroups: groups,
             compatibility: true,
+            keyLogging: false,
             clockMillis: 0,
             replayEntropy: Vector<u8>.create(),
             replayHellos: Vector<Vector<u8>>.create(),
@@ -193,6 +196,12 @@ public struct ClientConfig {
         return true;
     }
 
+    /// Whether connections keep their TLS secrets as key log lines (NSS's format), for `takeKeyLog`: for tests and
+    /// debugging only, since the lines decrypt the connection.
+    public fn setKeyLogging(borrow mut this, on: bool) {
+        this.keyLogging = on;
+    }
+
     /// Turns middlebox compatibility mode (RFC 8446 §D.4) on, the default, or off.
     public fn setCompatibilityMode(borrow mut this, on: bool) {
         this.compatibility = on;
@@ -275,7 +284,9 @@ public struct ClientConnection {
     sentChangeCipherSpec: bool;
     sawChangeCipherSpec: bool;
     peerClosed: bool;
-    sentClose: bool; // this side sent close_notify: it writes nothing more, and may still read (§6.1)
+    sentClose: bool;        // this side sent close_notify: it writes nothing more, and may still read (§6.1)
+    clientRandom: [u8; 32]; // for the key log
+    keyLog: Vector<u8>;
     failure: TlsError?;
 
     /// A connection to `host` (a DNS name, sent as SNI, or an IP address), with its ClientHello waiting in the
@@ -349,6 +360,8 @@ public struct ClientConnection {
             sawChangeCipherSpec: false,
             peerClosed: false,
             sentClose: false,
+            clientRandom: [0u8; 32],
+            keyLog: Vector<u8>.create(),
             failure: null,
         };
         var random = [0u8; 32];
@@ -365,6 +378,7 @@ public struct ClientConnection {
         for (group in c.shareGroups.view()) {
             conn.makeShare(group)?;
         }
+        conn.clientRandom = random;
         conn.sendHello(random, [])?;
         return Ok(conn);
     }
@@ -447,6 +461,14 @@ public struct ClientConnection {
             ClientState.Connected => {}
             _ => { this.state = ClientState.Closed; }
         }
+    }
+
+    /// Appends the key log lines the connection has made since the last call, when its configuration logs keys
+    /// (`setKeyLogging`): NSS's format, for SSLKEYLOGFILE.
+    public fn takeKeyLog(borrow mut this, into: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        into.extend(this.keyLog.view())?;
+        this.keyLog.clear();
+        return Ok();
     }
 
     public fn isHandshakeDone(borrow this) -> bool => match (this.state) {
@@ -1091,6 +1113,11 @@ public struct ClientConnection {
         let helloHash = this.transcript.current();
         this.clientHandshakeSecret = this.schedule.derive("c hs traffic", helloHash.view());
         this.serverHandshakeSecret = this.schedule.derive("s hs traffic", helloHash.view());
+        if (this.config.get().keyLogging) {
+            let random = this.clientRandom;
+            logKey(mut this.keyLog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", random[..], this.clientHandshakeSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_HANDSHAKE_TRAFFIC_SECRET", random[..], this.serverHandshakeSecret.view())?;
+        }
         this.reading = RecordProtection.create(this.suite, this.serverHandshakeSecret.view());
         this.state = ClientState.ExpectEncryptedExtensions;
         return Ok();
@@ -1300,6 +1327,13 @@ public struct ClientConnection {
         let finishedHash = this.transcript.current();
         this.clientTrafficSecret = this.schedule.derive("c ap traffic", finishedHash.view());
         this.serverTrafficSecret = this.schedule.derive("s ap traffic", finishedHash.view());
+        if (this.config.get().keyLogging) {
+            let random = this.clientRandom;
+            let exporter = this.schedule.derive("exp master", finishedHash.view());
+            logKey(mut this.keyLog, "CLIENT_TRAFFIC_SECRET_0", random[..], this.clientTrafficSecret.view())?;
+            logKey(mut this.keyLog, "SERVER_TRAFFIC_SECRET_0", random[..], this.serverTrafficSecret.view())?;
+            logKey(mut this.keyLog, "EXPORTER_SECRET", random[..], exporter.view())?;
+        }
         this.reading = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
 
         // The client's flight: its Certificate (and CertificateVerify) when one was asked for, then its Finished, under its handshake
