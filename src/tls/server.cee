@@ -118,8 +118,10 @@ public struct ServerConnection {
     ephemeral: [u8; 32];
     ephemeralGroup: u16;
     issueTicket12: bool;
-    messages12: Vector<u8>; // the handshake's messages, for a client's TLS 1.2 CertificateVerify
-    quic: QuicState;        // QUIC's mode (quic.cee), off over TCP
+    messages12: Vector<u8>;   // the handshake's messages, for a client's TLS 1.2 CertificateVerify
+    quic: QuicState;          // QUIC's mode (quic.cee), off over TCP
+    earlyContext: Vector<u8>; // QUIC's early data context, which a 0-RTT ticket must have been issued with
+    earlyAccepted: bool;      // the ClientHello's early data was accepted
 
     /// A connection that waits for a ClientHello.
     public fn create(config: Arc<ServerConfig>) -> ServerConnection {
@@ -181,6 +183,8 @@ public struct ServerConnection {
             issueTicket12: false,
             messages12: Vector<u8>.create(),
             quic: QuicState.off(),
+            earlyContext: Vector<u8>.create(),
+            earlyAccepted: false,
         };
     }
 
@@ -225,6 +229,18 @@ public struct ServerConnection {
 
     /// The client's transport parameters, from its ClientHello.
     public fn peerTransportParameters(borrow this) -> Slice<u8> => this.quic.peer.view();
+
+    /// The context 0-RTT depends on, before the ClientHello: the transport parameters RFC 9000 §7.4.1 has the client
+    /// remember, and the application's settings that early data relies on (RFC 9001 §4.6.2). Tickets carry its hash,
+    /// and early data is accepted only with a ticket issued under the same context. Empty at first.
+    public fn setEarlyDataContext(borrow mut this, context: Slice<u8>) -> Result<void, AllocError> {
+        this.earlyContext.clear();
+        return this.earlyContext.extend(context);
+    }
+
+    /// Whether the client's 0-RTT data is accepted (`ServerConfig.setQuicEarlyData`): its secret is the EarlyData
+    /// level's, read only, given out with the Handshake ones.
+    public fn earlyDataAccepted(borrow this) -> bool => this.earlyAccepted;
 
     /// The suite the handshake chose: the AEAD and hash of QUIC's packet protection.
     public fn cipherSuite(borrow this) -> CipherSuite => this.suite;
@@ -797,6 +813,10 @@ public struct ServerConnection {
         // that verifies. Without one, the handshake goes on in full with the certificate.
         var psk: HashValue? = null;
         var pskIndex: usize = 0;
+        // 0-RTT (RFC 9001 §4.6): the first ticket, allowing it under this context, fresh; its ALPN and the record follow.
+        var earlyOffered = false;
+        var earlyAlpn = Vector<u8>.create();
+        var earlyNonce = Vector<u8>.create();
         var dheKe = false;
         for (mode in ch.pskModes.view()) {
             dheKe = dheKe || mode == PSK_DHE_KE;
@@ -817,6 +837,15 @@ public struct ServerConnection {
                             )) {
                             psk = t.psk.clone();
                             pskIndex = i;
+                            let identity = ch.pskIdentities[i].identity.view();
+                            if (i == 0 && ch.earlyData && !retried && this.quic.on && c.earlyData.isSome() &&
+                                t.earlyData && identity.length >= 12 &&
+                                t.context.view() == hashOf(false, this.earlyContext.view()).view() &&
+                                earlyDataFresh(t, ch.pskIdentities[i].age, now)) {
+                                earlyOffered = true;
+                                memory(earlyAlpn.extend(t.alpn.view()))?;
+                                memory(earlyNonce.extend(identity[..12]))?;
+                            }
                             this.clientChain.clear();
                             if (t.peerCertificate.length > 0) {
                                 memory(this.clientChain.push(memory(copyBytes(t.peerCertificate.view()))?))?;
@@ -871,6 +900,36 @@ public struct ServerConnection {
             memory(this.sessionId.extend(ch.sessionId.view()))?;
         }
         this.transcript.update(message);
+
+        // 0-RTT: the same ALPN protocol (RFC 8446 §4.2.10), and a ticket not taken before (§8.2).
+        if (earlyOffered && this.chosenAlpn.view() == earlyAlpn.view()) {
+            let admitted = match (borrow c.earlyData) {
+                // Not `lock`, which may wait, and the handshake runs in async code: a record another connection holds
+                // refuses this early data, which then comes again at 1-RTT.
+                Some(record) => match (record.get().tryLock()) {
+                    Some(held) => {
+                        var guard = held;
+                        memory(guard.data().admit(earlyNonce.view(), c.now()))?
+                    }
+                    null => false,
+                },
+                null => false,
+            };
+            if (admitted) {
+                let earlySecret = match (borrow psk) {
+                    Some(p) => KeySchedule.create(this.sha384, p.view()).derive(
+                        "c e traffic", this.transcript.current().view(),
+                    ),
+                    null => { return Err(TlsError.Alert(AlertDescription.InternalError)); }
+                };
+                if (c.keyLogging) {
+                    let theirs = this.clientRandom;
+                    logKey(mut this.keyLog, "CLIENT_EARLY_TRAFFIC_SECRET", theirs[..], earlySecret.view())?;
+                }
+                memory(this.quic.install(1, false, earlySecret.view()))?;
+                this.earlyAccepted = true;
+            }
+        }
 
         // The key exchange.
         var serverShare = memory(Vector<u8>.withCapacity(65))?;
@@ -1004,6 +1063,10 @@ public struct ServerConnection {
         }
         if (this.quic.on) {
             memory(this.quic.writeExtension(mut flight))?;
+        }
+        if (this.earlyAccepted) {
+            memory(flight.u16(EXT_EARLY_DATA))?;
+            memory(flight.u16(0))?;
         }
         flight.close(eeExts, 2);
         flight.close(eeAt, 3);
@@ -1194,6 +1257,7 @@ public struct ServerConnection {
         let c = config.get();
         let replaying = c.replayTicket.length > 0;
         let count: u16 = if (replaying) 1 else if (this.pskAccepted && c.ticketCount > 1) 1 else c.ticketCount;
+        let early = this.quic.on && c.earlyData.isSome() && !replaying;
         while (this.ticketsSent < count) {
             var ageBytes = [0u8; 4];
             if (!this.entropy.fill(mut ageBytes[..])) {
@@ -1220,6 +1284,9 @@ public struct ServerConnection {
                     serverName: name,
                     peerCertificate: if (this.clientChain.length > 0) memory(copyBytes(this.clientChain[0].view()))?
                         else Vector<u8>.create(),
+                    earlyData: early,
+                    context: if (early) memory(copyBytes(hashOf(false, this.earlyContext.view()).view()))?
+                        else Vector<u8>.create(),
                 };
                 var sealNonce = [0u8; 12];
                 if (!this.entropy.fill(mut sealNonce[..])) {
@@ -1238,7 +1305,14 @@ public struct ServerConnection {
             let t = memory(w.open(2))?;
             memory(w.put(ticket.view()))?;
             w.close(t, 2);
-            memory(w.u16(0))?; // no extensions: no early data in stage 2
+            let exts = memory(w.open(2))?;
+            if (early) {
+                // QUIC's max_early_data_size is always 0xffffffff (RFC 9001 §4.6.1).
+                memory(w.u16(EXT_EARLY_DATA))?;
+                memory(w.u16(4))?;
+                memory(w.u32(0xffffffff))?;
+            }
+            w.close(exts, 2);
             w.close(at, 3);
             this.ticketsSent += 1;
             this.sealHandshake(w.bytes.view())?;

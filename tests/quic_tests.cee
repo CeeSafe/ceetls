@@ -285,3 +285,123 @@ fn quicHelloRetry() -> Result<void, TestFailure> {
     Check.isTrue(client.count == 4 && server.count == 4, "four secrets a side")?;
     return Check.equalBytes(client.slots[7].view(), server.slots[6].view());
 }
+
+/// A server with 0-RTT on, offering h3, at a fixed time.
+fn earlyServerConfig() -> Result<ServerConfig, AllocError> {
+    var s = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(c) => c,
+        Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the server's certificate"); }
+    };
+    let _ = s.setAlpn(["h3"][..])?;
+    s.setQuicEarlyData(true)?;
+    s.clockMillis = 1800000000000;
+    return Ok(s);
+}
+
+fn earlyClientConfig() -> Result<Arc<ClientConfig>, AllocError> {
+    var c = webClientConfig()?;
+    let _ = c.setAlpn(["h3"][..])?;
+    c.setQuicEarlyData(true);
+    return Arc.create(c);
+}
+
+/// A first handshake with `server`, for its session.
+fn earlySession(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> Result<TlsSession, TestFailure> {
+    var first = quicPair(client, null, server)!;
+    Check.isTrue(quicPumped(mut first), "the first handshake")?;
+    Check.isTrue(!first.server.earlyDataAccepted(), "no early data without a ticket")?;
+    let session = first.client.takeSession();
+    Check.isTrue(session.isSome(), "a session")?;
+    return Ok(session ?? { panic("a session"); });
+}
+
+/// A resumption with `session` against `server`: whether the server took the early data, after checking that the
+/// handshake completed, resumed, and that both sides agree.
+fn earlyResumed(
+    client: Arc<ClientConfig>,
+    session: TlsSession,
+    server: Arc<ServerConfig>,
+    context: StringView,
+) -> Result<bool, TestFailure> {
+    var p = quicPair(client, session, server)!;
+    p.server.setEarlyDataContext(context.bytes())!;
+    Check.isTrue(p.client.earlyDataOffered(), "0-RTT offered")?;
+    Check.isTrue(quicPumped(mut p), "the resumption")?;
+    Check.isTrue(p.client.isHandshakeDone() && p.server.isHandshakeDone() && p.server.resumed(), "resumed")?;
+    Check.isTrue(p.client.earlyDataAccepted() == p.server.earlyDataAccepted(), "both sides agree")?;
+    return Ok(p.server.earlyDataAccepted());
+}
+
+@test
+fn quicEarlyData() -> Result<void, TestFailure> {
+    let client = earlyClientConfig()!;
+    let server = Arc.create(earlyServerConfig()!)!;
+    let session = earlySession(client.clone(), server.clone())?;
+    Check.isTrue(session.allowsEarlyData(), "the ticket allows 0-RTT")?;
+    Check.equalBytes(session.transportParameters(), QUIC_SERVER_PARAMETERS[..])?;
+
+    var p = quicPair(client, session, server)!;
+    // The 0-RTT secret comes with the ClientHello, before any answer.
+    Check.isTrue(p.client.earlyDataOffered(), "offered")?;
+    let early = p.client.takeQuicSecret() ?? { return Check.fail("no 0-RTT secret"); };
+    Check.isTrue(quicLevelIndex(early.level) == 1 && early.write, "the EarlyData level's write secret")?;
+    Check.isTrue(quicPumped(mut p), "the resumption")?;
+    Check.isTrue(p.server.earlyDataAccepted() && p.client.earlyDataAccepted(), "accepted")?;
+    Check.isTrue(p.client.resumed() && p.server.resumed(), "resumed")?;
+    let theirs = serverQuicSecrets(mut p.server)!;
+    Check.isTrue(theirs.count == 5 && theirs.order[0] == 2, "the server reads 0-RTT first")?;
+    Check.equalBytes(theirs.slots[2].view(), early.secret.view())?;
+    let mine = clientQuicSecrets(mut p.client)!;
+    Check.isTrue(mine.count == 4, "then the client's usual four")?;
+    Check.equalBytes(mine.slots[7].view(), theirs.slots[6].view())?;
+    // The new ticket allows 0-RTT again.
+    let next = p.client.takeSession() ?? { return Check.fail("no new session"); };
+    return Check.isTrue(next.allowsEarlyData(), "the next ticket allows 0-RTT");
+}
+
+@test
+fn quicEarlyDataRefusals() -> Result<void, TestFailure> {
+    let client = earlyClientConfig()!;
+    let config = earlyServerConfig()!;
+    let server = Arc.create(config.copy()!)!;
+    let session = earlySession(client.clone(), server.clone())?;
+
+    // A replay: the ticket's early data is taken once, by this configuration and its copies (RFC 8446 §8.2).
+    Check.isTrue(earlyResumed(client.clone(), session.copy()!, server.clone(), "")?, "the first use")?;
+    Check.isTrue(!earlyResumed(client.clone(), session.copy()!, server.clone(), "")?, "a replay")?;
+    let copied = Arc.create(config.copy()!)!;
+    Check.isTrue(!earlyResumed(client.clone(), session.copy()!, copied, "")?, "a replay to a copy")?;
+
+    // Each of these refuses 0-RTT, and resumes.
+    let fresh = earlySession(client.clone(), server.clone())?;
+    // Another early data context (RFC 9001 §4.6.2).
+    Check.isTrue(!earlyResumed(client.clone(), fresh.copy()!, server.clone(), "other")?, "another context")?;
+    // A server with 0-RTT off.
+    var off = config.copy()!;
+    off.setQuicEarlyData(false)!;
+    Check.isTrue(!earlyResumed(client.clone(), fresh.copy()!, Arc.create(off)!, "")?, "0-RTT off")?;
+    // A ClientHello 20 seconds older than the client says: not fresh (§8.3).
+    var later = config.copy()!;
+    later.clockMillis += 20000;
+    Check.isTrue(!earlyResumed(client.clone(), fresh.copy()!, Arc.create(later)!, "")?, "not fresh")?;
+    // A HelloRetryRequest: no early data in the second ClientHello (§4.1.2).
+    var retrying = config.copy()!;
+    retrying.groups.clear();
+    retrying.groups.push(GROUP_X25519)!;
+    var sharing = webClientConfig()!;
+    let _ = sharing.setAlpn(["h3"][..])!;
+    sharing.setQuicEarlyData(true);
+    sharing.shareGroups.clear();
+    sharing.shareGroups.push(GROUP_SECP256R1)!;
+    Check.isTrue(!earlyResumed(Arc.create(sharing)!, fresh.copy()!, Arc.create(retrying)!, "")?, "a retry")?;
+    // And with everything right, accepted.
+    Check.isTrue(earlyResumed(client.clone(), fresh, server, "")?, "accepted")?;
+
+    // A client with 0-RTT off does not offer it.
+    var plain = webClientConfig()!;
+    let _ = plain.setAlpn(["h3"][..])!;
+    let other = earlySession(client, Arc.create(earlyServerConfig()!)!)?;
+    let p = quicPair(Arc.create(plain)!, other, Arc.create(earlyServerConfig()!)!)!;
+    return Check.isTrue(!p.client.earlyDataOffered(), "not offered");
+}

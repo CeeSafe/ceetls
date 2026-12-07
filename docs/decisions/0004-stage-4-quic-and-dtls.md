@@ -278,3 +278,32 @@ On TLS 1.2's handshake, which PR #4 adds:
     sides; the parameters cross; the ticket comes at the 1-RTT level), a resumption, a HelloRetryRequest, ALPN's
     refusals, and the refusals above. They pass compiled, interpreted and under `--sweep alloc` (843 runs).
   - Next: 0-RTT (§2.3), then the ngtcp2 backend and `ceetls_quic` (§2.4).
+- 2026-12-08: 4b's second step, 0-RTT (§2.3, RFC 9001 §4.6):
+  - **Switches:** `ServerConfig.setQuicEarlyData` and `ClientConfig.setQuicEarlyData`, both off at first.
+  - **Tickets:** a QUIC server's tickets carry early_data with max_early_data_size 0xffffffff, and the SHA-256 of the
+    connection's early data context (`ServerConnection.setEarlyDataContext`: the transport parameters RFC 9000
+    §7.4.1 names, and the application's settings). Ticket versions are now 4 and 5, so older tickets no longer open
+    and their clients do a full handshake.
+  - **Acceptance:** the server takes early data only when all of these hold:
+    - the ticket is the client's first PSK and allows early data;
+    - its context and ALPN protocol match;
+    - there was no HelloRetryRequest;
+    - its age is within 10 s of the server's (RFC 8446 §8.3);
+    - the configuration has not taken that ticket before (§8.2).
+  - **The record of taken tickets:** an `Arc<Mutex<EarlyDataRecord>>` that a configuration's copies share. It
+    holds at most 16 384 tickets, each for two windows; when full it refuses early data. A handshake takes it with
+    `tryLock`, since the handshake runs in async code (ceetls_web's), where `lock` may not wait. If another
+    connection holds it, the early data is refused, and the client sends it again at 1-RTT. This replaces web_quic's
+    OpenSSL single-use cache. The remaining replay is RFC 9001 §9.2's: a copy that arrives before the client's own.
+  - **Client:** it offers 0-RTT on a resumption whose ticket allows it and whose ALPN protocol it still speaks. The
+    EarlyData write secret comes with the ClientHello, and the server's EarlyData read secret comes first among
+    its own. The client refuses an acceptance with another ticket, suite or protocol (illegal_parameter), and a
+    QUIC ticket whose max_early_data_size is not 0xffffffff.
+  - **Session:** `TlsSession` keeps the server's transport parameters, `transportParameters()`, as RFC 9000 §7.4.1
+    remembers them.
+  - **Fixed:** the client's obfuscated ticket age is a wrapping sum. It had been `+`, which panics on overflow.
+  - **Tests:** `quicEarlyData` and `quicEarlyDataRefusals` cover:
+    - acceptance with equal secrets;
+    - a replay, both to the same configuration and to a copy;
+    - another context, 0-RTT off, a stale ticket, and a HelloRetryRequest;
+    - a client that does not offer it.

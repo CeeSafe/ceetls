@@ -536,6 +536,8 @@ fn handleTicket12(c: borrow mut ClientConnection, message: Slice<u8>) -> Result<
         lifetime: lifetime,
         serverName: memory(copyBytes(c.host.view()))?,
         protocol: memory(copyBytes(c.chosenAlpn.view()))?,
+        maxEarlyData: 0,
+        quicParameters: Vector<u8>.create(),
     };
     return memory(c.sessions.push(session));
 }

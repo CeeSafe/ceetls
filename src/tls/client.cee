@@ -33,9 +33,20 @@ public struct TlsSession {
     lifetime: u32;
     serverName: Vector<u8>;
     protocol: Vector<u8>;
+    /// The ticket's max_early_data_size, 0 when it allows no early data.
+    maxEarlyData: u32;
+    /// QUIC: the server's transport parameters on the connection that received it (RFC 9000 §7.4.1).
+    quicParameters: Vector<u8>;
 
     /// The protocol ALPN chose on the connection that received it, empty for none.
     public fn alpn(borrow this) -> Slice<u8> => this.protocol.view();
+
+    /// Whether its ticket allows 0-RTT (QUIC's, `ClientConfig.setQuicEarlyData`).
+    public fn allowsEarlyData(borrow this) -> bool => this.maxEarlyData != 0;
+
+    /// QUIC: the server's transport parameters when the ticket came, which 0-RTT remembers (RFC 9000 §7.4.1); empty
+    /// over TCP.
+    public fn transportParameters(borrow this) -> Slice<u8> => this.quicParameters.view();
 
     /// A copy, to resume more than one connection from (a server may accept a ticket more than once).
     public fn copy(borrow this) -> Result<TlsSession, AllocError> {
@@ -45,6 +56,8 @@ public struct TlsSession {
         serverName.extend(this.serverName.view())?;
         var protocol = Vector<u8>.create();
         protocol.extend(this.protocol.view())?;
+        var parameters = Vector<u8>.create();
+        parameters.extend(this.quicParameters.view())?;
         return Ok(TlsSession {
             suite: this.suite,
             tls12Suite: this.tls12Suite,
@@ -55,6 +68,8 @@ public struct TlsSession {
             lifetime: this.lifetime,
             serverName: serverName,
             protocol: protocol,
+            maxEarlyData: this.maxEarlyData,
+            quicParameters: parameters,
         });
     }
 
@@ -94,6 +109,8 @@ public struct ClientConfig {
     /// for a client of TLS 1.2 alone.
     tls12: bool;
     offer13: bool;
+    /// QUIC's 0-RTT: a resumption whose ticket allows it offers early data.
+    earlyData: bool;
 
     /// A configuration that trusts no root yet: add some with `trustPem` or `trustDer`.
     public fn create() -> Result<ClientConfig, AllocError> {
@@ -123,6 +140,7 @@ public struct ClientConfig {
             certificate: null,
             tls12: true,
             offer13: true,
+            earlyData: false,
         });
     }
 
@@ -215,6 +233,14 @@ public struct ClientConfig {
     /// debugging only, since the lines decrypt the connection.
     public fn setKeyLogging(borrow mut this, on: bool) {
         this.keyLogging = on;
+    }
+
+    /// Whether QUIC connections (`ClientConnection.createQuic`) offer 0-RTT (RFC 9001 §4.6) when they resume with a
+    /// ticket that allows it and with its ALPN protocol among the configuration's: the EarlyData level's write secret
+    /// then comes with the ClientHello. Off at first. Early data can be replayed (RFC 9001 §9.2): only what can safely
+    /// run twice belongs in it.
+    public fn setQuicEarlyData(borrow mut this, on: bool) {
+        this.earlyData = on;
     }
 
     /// Turns middlebox compatibility mode (RFC 8446 §D.4) on, the default, or off.
@@ -319,6 +345,8 @@ public struct ClientConnection {
     ticketDue12: bool;
     messages12: Vector<u8>; // the handshake's messages until the client's flight, for its CertificateVerify
     quic: QuicState;        // QUIC's mode (quic.cee), off over TCP
+    earlyOffered: bool;     // the first ClientHello offers 0-RTT
+    earlyAccepted: bool;    // the server accepted it
 
     /// A connection to `host` (a DNS name, sent as SNI, or an IP address), with its ClientHello waiting in the
     /// output. The server's certificate must name `host`; an empty `host` checks no name. `session`, when it is
@@ -430,6 +458,18 @@ public struct ClientConnection {
             ticketDue12: false,
             messages12: Vector<u8>.create(),
             quic: quic,
+            earlyOffered: false,
+            earlyAccepted: false,
+        };
+        conn.earlyOffered = match (borrow conn.session) {
+            Some(s) => {
+                var spoken = false;
+                for (p in c.alpn.view()) {
+                    spoken = spoken || p.view() == s.protocol.view();
+                }
+                quicOn && c.earlyData && s.tls12Suite == 0 && s.maxEarlyData != 0 && spoken
+            }
+            null => false,
         };
         var random = [0u8; 32];
         if (!conn.entropy.fill(mut random[..])) {
@@ -484,6 +524,13 @@ public struct ClientConnection {
 
     /// The server's transport parameters, from its EncryptedExtensions.
     public fn peerTransportParameters(borrow this) -> Slice<u8> => this.quic.peer.view();
+
+    /// Whether the ClientHello offered 0-RTT: its EarlyData write secret was given out.
+    public fn earlyDataOffered(borrow this) -> bool => this.earlyOffered;
+
+    /// Whether the server accepted the 0-RTT data, known at its EncryptedExtensions. When it did not, the data is
+    /// lost and goes again at the 1-RTT level (RFC 9001 §4.6.2).
+    public fn earlyDataAccepted(borrow this) -> bool => this.earlyAccepted;
 
     // ---- The caller's side ----
 
@@ -1110,6 +1157,10 @@ public struct ClientConnection {
         if (this.quic.on) {
             memory(this.quic.writeExtension(mut w))?;
         }
+        if (this.earlyOffered && !this.retried) {
+            memory(w.u16(EXT_EARLY_DATA))?; // not after a HelloRetryRequest (§4.1.2)
+            memory(w.u16(0))?;
+        }
         // pre_shared_key, last (§4.2.11), with a binder of zeros for now.
         let hashLength: usize = match (borrow this.session) {
             Some(s) => if (s.tls12Suite != 0) 0 else if (suiteUsesSha384(s.suite)) 48 else 32,
@@ -1120,7 +1171,7 @@ public struct ClientConnection {
                 if (s.tls12Suite != 0) {
                     return this.finishHello(w, exts, bodyAt, 0);
                 }
-                let age = truncate<u32>(c.now() - s.receivedMillis) + s.ageAdd; // wraps, as §4.2.11.1 says
+                let age = truncate<u32>(c.now() - s.receivedMillis).wrappingAdd(s.ageAdd); // §4.2.11.1
                 memory(w.u16(EXT_PRE_SHARED_KEY))?;
                 let psk = memory(w.open(2))?;
                 let identities = memory(w.open(2))?;
@@ -1167,6 +1218,24 @@ public struct ClientConnection {
             let binderAt = hello.length - hashLength;
             let binder = this.binderOf(hello.view()[..binderAt - 3])?;
             hello.viewMut()[binderAt..].copyFrom(binder.view());
+            if (this.earlyOffered && !this.retried) {
+                // The 0-RTT secret, over the ClientHello (RFC 8446 §7.1).
+                let secret = match (borrow this.session) {
+                    Some(s) => {
+                        let sha384 = suiteUsesSha384(s.suite);
+                        KeySchedule.create(sha384, s.psk.view()).derive(
+                            "c e traffic",
+                            hashOf(sha384, hello.view()).view(),
+                        )
+                    }
+                    null => { return Err(TlsError.Alert(AlertDescription.InternalError)); }
+                };
+                if (c.keyLogging) {
+                    let mine = this.clientRandom;
+                    logKey(mut this.keyLog, "CLIENT_EARLY_TRAFFIC_SECRET", mine[..], secret.view())?;
+                }
+                memory(this.quic.install(1, true, secret.view()))?;
+            }
         }
         this.offered.clear();
         listExtensions(hello.view(), mut this.offered)?;
@@ -1431,8 +1500,24 @@ public struct ClientConnection {
                 this.recordLimit = if (plain < RECORD_PLAINTEXT_MAX) plain else RECORD_PLAINTEXT_MAX;
             } else if (kind == EXT_QUIC_TRANSPORT_PARAMETERS) {
                 memory(this.quic.received(message[body.at..body.end]))?;
+            } else if (kind == EXT_EARLY_DATA) {
+                if (!body.finished()) {
+                    return Err(decode);
+                }
+                this.earlyAccepted = true;
             }
             // supported_groups (the server's preference, §4.2.7) and the rest are only noted.
+        }
+        if (this.earlyAccepted) {
+            // Only with the offered ticket, its suite and its ALPN protocol (RFC 8446 §4.2.10).
+            let consistent = match (borrow this.session) {
+                Some(s) => this.pskAccepted && suiteCode(s.suite) == suiteCode(this.suite) &&
+                    s.protocol.view() == this.chosenAlpn.view(),
+                null => false,
+            };
+            if (!consistent) {
+                return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+            }
         }
         if (this.quic.on && !this.quic.peerSent) {
             return Err(TlsError.Alert(AlertDescription.MissingExtension)); // RFC 9001 §8.2
@@ -1600,9 +1685,19 @@ public struct ClientConnection {
         if (!c.finished()) {
             return Err(decode);
         }
+        var maxEarlyData: u32 = 0;
         while (!exts.finished()) {
-            let _ = exts.u16(message) ?? { return Err(decode); };
-            let _ = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+            let kind = exts.u16(message) ?? { return Err(decode); };
+            var body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+            if (kind == EXT_EARLY_DATA) {
+                maxEarlyData = body.u32(message) ?? { return Err(decode); };
+                if (!body.finished()) {
+                    return Err(decode);
+                }
+                if (this.quic.on && maxEarlyData != 0xffffffff) {
+                    return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // RFC 9001 §4.6.1
+                }
+            }
         }
         if (lifetime > TICKET_LIFETIME_MAX) {
             return Err(TlsError.Alert(AlertDescription.IllegalParameter));
@@ -1621,6 +1716,8 @@ public struct ClientConnection {
             lifetime: lifetime,
             serverName: memory(copyBytes(this.host.view()))?,
             protocol: memory(copyBytes(this.chosenAlpn.view()))?,
+            maxEarlyData: maxEarlyData,
+            quicParameters: memory(copyBytes(this.quic.peer.view()))?,
         };
         return memory(this.sessions.push(session));
     }

@@ -102,6 +102,8 @@ fn resumptionServer() -> Arc<ServerConfig> {
         alpn: Vector<u8>.create(),
         serverName: name,
         peerCertificate: Vector<u8>.create(),
+        earlyData: false,
+        context: Vector<u8>.create(),
     };
     return Arc.create(config)!;
 }

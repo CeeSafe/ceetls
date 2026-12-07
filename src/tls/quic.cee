@@ -92,7 +92,9 @@ struct QuicState {
     /// A secret goes out; the side reads or writes at `level` from now on. A write secret already given for the
     /// level is not given again.
     fn install(borrow mut this, level: usize, write: bool, secret: Slice<u8>) -> Result<void, AllocError> {
-        if (write) {
+        if (level == 1) {
+            // 0-RTT carries no handshake bytes (no EndOfEarlyData, RFC 9001 §8.3): the levels stay.
+        } else if (write) {
             if (this.writeInstalled && this.writeLevel == level) {
                 return Ok();
             }
