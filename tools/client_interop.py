@@ -48,13 +48,14 @@ def make_certificates(work):
                 "-extfile", "leaf.ext", "-out", name + ".pem", cwd=work)
     openssl("x509", "-req", "-in", "p256.csr", "-CA", "other.pem", "-CAkey", "other.key", "-days", "30",
             "-extfile", "leaf.ext", "-out", "stranger.pem", cwd=work)
-    # A client certificate (P-256, clientAuth).
+    # Client certificates (clientAuth): P-256, and RSA-2048 (signed with RSA-PSS, ADR 0003 §2.4).
     (work / "client.ext").write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
                                      "extendedKeyUsage=clientAuth\n")
-    openssl("req", *keys["p256"], "-nodes", "-subj", "/CN=ceetls interop client", "-keyout", "client.key",
-            "-out", "client.csr", cwd=work)
-    openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "30",
-            "-extfile", "client.ext", "-out", "client.pem", cwd=work)
+    for name, key in (("client", keys["p256"]), ("clientrsa", keys["rsa"])):
+        openssl("req", *key, "-nodes", "-subj", "/CN=ceetls interop client", "-keyout", name + ".key",
+                "-out", name + ".csr", cwd=work)
+        openssl("x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "30",
+                "-extfile", "client.ext", "-out", name + ".pem", cwd=work)
 
 
 class Server:
@@ -215,6 +216,9 @@ def main():
             status, lines = run_client(ca, certificate=(work / "client.pem").read_text(),
                                        key=(work / "client.key").read_text())
             expect("a client certificate", status == 0 and len(lines) == 1 and "certificate=sent" in lines[0])
+            status, lines = run_client(ca, certificate=(work / "clientrsa.pem").read_text(),
+                                       key=(work / "clientrsa.key").read_text())
+            expect("an RSA client certificate", status == 0 and len(lines) == 1 and "certificate=sent" in lines[0])
             status, lines = run_client(ca, certificate=(work / "client.pem").read_text(),
                                        key=(work / "client.key").read_text(), connections=2)
             expect("a client certificate, then resumption",

@@ -47,6 +47,21 @@ echo "s_client: a HelloRetryRequest (a share for X448 only)"
     | grep -q "^Reused, TLSv1.3" || fail "resumption"
 echo "s_client: resumption with a ticket"
 
+# ADR 0003 §2.4: a server with an RSA certificate (tests/vectors/pem/rsa.crt, self-signed for rsa.example.com) signs
+# with RSA-PSS, under whichever of SHA-256, SHA-384 and SHA-512 the client allows.
+RSA_PORT=$((PORT + 1))
+"$ROOT/web/examples/https/out/https" "$ROOT/tests/vectors/pem/rsa.crt" "$ROOT/tests/vectors/pem/rsa.key" "$RSA_PORT" \
+    >/dev/null &
+RSA_SERVER=$!
+trap 'kill $SERVER $RSA_SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
+sleep 2
+for sigalg in rsa_pss_rsae_sha256 rsa_pss_rsae_sha384 rsa_pss_rsae_sha512; do
+    echo | "$OPENSSL" s_client -connect "127.0.0.1:$RSA_PORT" -servername rsa.example.com \
+        -CAfile "$ROOT/tests/vectors/pem/rsa.crt" -verify_return_error -sigalgs "$sigalg" 2>&1 \
+        | grep -q "Verify return code: 0 (ok)" || fail "s_client with an RSA certificate, $sigalg"
+done
+echo "s_client: an RSA certificate, RSA-PSS with SHA-256, SHA-384 and SHA-512"
+
 out=$(printf '\026\003\001\000\005\001\000\000\001\000' | nc -w 2 127.0.0.1 "$PORT" | od -An -tx1 | tr -d ' \n')
 [ "$out" = "15030300020232" ] || fail "a truncated ClientHello gets decode_error"
 echo "a truncated ClientHello: decode_error"

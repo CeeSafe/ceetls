@@ -1346,14 +1346,13 @@ public struct ClientConnection {
             let config = this.config.clone();
             match (borrow config.get().certificate) {
                 Some(k) => {
-                    var taken = false;
-                    for (scheme in this.requestedSchemes.view()) {
-                        taken = taken || scheme == signingScheme(k);
-                    }
-                    if (taken) {
-                        writeCertificateMessage(mut flight, mut this.transcript, k.chain.view())?;
-                        writeCertificateVerify(mut flight, mut this.transcript, k, false)?;
-                        this.certificateSent = true;
+                    match (signingScheme(k, this.requestedSchemes.view())) {
+                        Some(scheme) => {
+                            writeCertificateMessage(mut flight, mut this.transcript, k.chain.view())?;
+                            writeCertificateVerify(mut flight, mut this.transcript, k, false, scheme)?;
+                            this.certificateSent = true;
+                        }
+                        null => {}
                     }
                 }
                 null => {}

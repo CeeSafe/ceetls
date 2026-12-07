@@ -67,7 +67,10 @@ fn configurationFromPem() -> Result<void, TestFailure> {
     Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_B_PKCS8_KEY, TlsSetupError.BadCertificate), "the wrong key")?;
     Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_P384_KEY, TlsSetupError.UnsupportedKey), "P-384")?;
     Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_EXPLICIT_KEY, TlsSetupError.UnsupportedKey), "explicit")?;
-    Check.isTrue(refusedWith(PEM_DEFAULT_CRT, PEM_RSA_KEY, TlsSetupError.UnsupportedKey), "RSA")?;
+    Check.isTrue(
+        refusedWith(PEM_DEFAULT_CRT, PEM_RSA_KEY, TlsSetupError.BadCertificate),
+        "an RSA key, not the leaf's",
+    )?;
     var two = joined(PEM_A_PKCS8_KEY.bytes(), PEM_B_PKCS8_KEY.bytes());
     Check.isTrue(
         outcome(ServerConfig.create(PEM_DEFAULT_CRT.bytes(), two.view()))! == setupCode(TlsSetupError.UnsupportedKey),

@@ -1,0 +1,472 @@
+// RSA signing (RFC 8017, ADR 0003 §2.4): RSASSA-PKCS1-v1_5 (§8.2.1) and RSASSA-PSS (§8.1.1, MGF1 over the same
+// hash, a salt as long as the digest), for the keys verification takes (2048 to 8192 bits). Both primes are worked
+// on with the larger one's limb count (a smaller prime's top limb is then 0), so a 2049-bit key's 1025- and
+// 1024-bit primes are taken.
+//
+// The private operation is constant time for a given key size (ADR 0001 §4): its loops run over the limb counts,
+// which are public, and nothing else decides a branch or an index.
+//   - Montgomery multiplication (CIOS) with its final subtraction masked;
+//   - exponentiation by a fixed 4-bit window: every window squared four times and multiplied by the table entry
+//     that a scan of the whole table selects, over every limb of the exponent;
+//   - CRT, with the base blinded by r^e for a random r, and unblinded modulo each prime by r^(p - 2) (Fermat), so
+//     that no inverse needs a gcd that branches;
+//   - the signature checked against the public key before it is given out: a fault in one half of the CRT would
+//     otherwise give out a factor of n (Boneh, DeMillo and Lipton, 1997).
+// Loading a key compares its parts with branches; that happens once, at setup.
+
+/// The most limbs of a prime: half of an 8192-bit modulus.
+const RSA_MAX_PRIME_LIMBS: usize = 64;
+
+/// x - m when `carry` is 1 or x ≥ m, else x, on the first `size` limbs: masked, without a branch on either.
+fn ctReduceOnce(x: borrow mut [u64; 128], m: borrow [u64; 128], size: usize, carry: u64) {
+    var d = [0u64; 128];
+    var owing: u64 = 0;
+    for (i in 0..size) {
+        let (v, b) = sbb(x[i], m[i], owing);
+        d[i] = v;
+        owing = b;
+    }
+    let keep = 0u64.wrappingSub(carry | (owing ^ 1));
+    for (i in 0..size) {
+        x[i] = (d[i] & keep) | (x[i] & ~keep);
+    }
+}
+
+/// a · b on their first `size` limbs: 2·`size` limbs (at most 128).
+fn ctMultiply(a: borrow [u64; 128], b: borrow [u64; 128], size: usize) -> [u64; 128] {
+    var r = [0u64; 128];
+    for (i in 0..size) {
+        var c: u64 = 0;
+        for (j in 0..size) {
+            let (lo, hi) = mac(r[i + j], a[i], b[j], c);
+            r[i + j] = lo;
+            c = hi;
+        }
+        r[i + size] = c;
+    }
+    return r;
+}
+
+/// Arithmetic modulo an odd m of `size` limbs, in Montgomery form with R = 2^(64·size), in constant time.
+struct CtModulus {
+    m: [u64; 128];
+    size: usize;
+    m0: u64;        // -m^-1 mod 2^64
+    r2: [u64; 128]; // R² mod m
+
+    fn of(m: [u64; 128], size: usize) -> CtModulus {
+        // m^-1 mod 2^64 by Newton's iteration, as for the public key.
+        var inverse = m[0];
+        for (i in 0..5) {
+            inverse = inverse.wrappingMul(2u64.wrappingSub(m[0].wrappingMul(inverse)));
+        }
+        var c = CtModulus { m: m, size: size, m0: 0u64.wrappingSub(inverse), r2: [0u64; 128] };
+        // R² mod m: 1, doubled 128·size times, each time reduced once (masked).
+        var x = [0u64; 128];
+        x[0] = 1;
+        for (step in 0..128 * size) {
+            var carry: u64 = 0;
+            for (i in 0..size) {
+                let next = x[i] >> 63;
+                x[i] = (x[i] << 1) | carry;
+                carry = next;
+            }
+            ctReduceOnce(mut x, c.m, size, carry);
+        }
+        c.r2 = x;
+        return c;
+    }
+
+    fn duplicate(borrow this) -> CtModulus => CtModulus { m: this.m, size: this.size, m0: this.m0, r2: this.r2 };
+
+    /// a · b · R^-1 mod m, for a below R and b below m.
+    fn mul(borrow this, a: borrow [u64; 128], b: borrow [u64; 128]) -> [u64; 128] {
+        let size = this.size;
+        var t = [0u64; 130];
+        for (i in 0..size) {
+            var c: u64 = 0;
+            for (j in 0..size) {
+                let (lo, hi) = mac(t[j], a[j], b[i], c);
+                t[j] = lo;
+                c = hi;
+            }
+            let (s, c1) = adc(t[size], c, 0);
+            t[size] = s;
+            t[size + 1] = c1;
+            let q = t[0].wrappingMul(this.m0);
+            let (zero, h0) = mac(t[0], q, this.m[0], 0);
+            c = h0;
+            for (j in 1..size) {
+                let (lo, hi) = mac(t[j], q, this.m[j], c);
+                t[j - 1] = lo;
+                c = hi;
+            }
+            let (s2, c2) = adc(t[size], c, 0);
+            t[size - 1] = s2;
+            t[size] = t[size + 1].wrappingAdd(c2);
+        }
+        var r = [0u64; 128];
+        for (i in 0..size) {
+            r[i] = t[i];
+        }
+        ctReduceOnce(mut r, this.m, size, t[size]);
+        Secret.wipe(mut t);
+        return r;
+    }
+
+    /// x·R mod m, for x below R.
+    fn toMontgomery(borrow this, x: borrow [u64; 128]) -> [u64; 128] => this.mul(x, this.r2);
+
+    /// x·R^-1 mod m: x out of Montgomery form.
+    fn fromMontgomery(borrow this, x: borrow [u64; 128]) -> [u64; 128] {
+        var one = [0u64; 128];
+        one[0] = 1;
+        return this.mul(one, x);
+    }
+
+    /// x mod m in Montgomery form, for an x of 2·size limbs below m·R (Montgomery reduction, then R³).
+    fn reduceWide(borrow this, x: borrow [u64; 128]) -> [u64; 128] {
+        let size = this.size;
+        var t = [0u64; 129];
+        for (i in 0..2 * size) {
+            t[i] = x[i];
+        }
+        for (i in 0..size) {
+            let q = t[i].wrappingMul(this.m0);
+            var c: u64 = 0;
+            for (j in 0..size) {
+                let (lo, hi) = mac(t[i + j], q, this.m[j], c);
+                t[i + j] = lo;
+                c = hi;
+            }
+            for (j in i + size..2 * size + 1) {
+                let (s, carry) = adc(t[j], c, 0);
+                t[j] = s;
+                c = carry;
+            }
+        }
+        var r = [0u64; 128];
+        for (i in 0..size) {
+            r[i] = t[size + i];
+        }
+        ctReduceOnce(mut r, this.m, size, t[2 * size]);
+        Secret.wipe(mut t);
+        // r = x·R^-1; times R³ (R² squared in Montgomery form) gives x·R.
+        let r3 = this.mul(this.r2, this.r2);
+        let result = this.mul(r, r3);
+        Secret.wipe(mut r);
+        return result;
+    }
+
+    /// base^exponent in Montgomery form, for `base` in Montgomery form and an exponent of `limbs` limbs: a fixed
+    /// 4-bit window over every bit of those limbs.
+    fn power(borrow this, base: borrow [u64; 128], exponent: borrow [u64; 128], limbs: usize) -> [u64; 128] {
+        let size = this.size;
+        var one = [0u64; 128];
+        one[0] = 1;
+        var table = [[0u64; 128]; 16];
+        table[0] = this.toMontgomery(one);
+        table[1] = base;
+        for (i in 2..16usize) {
+            table[i] = this.mul(table[i - 1], base);
+        }
+        var acc = table[0];
+        var window = 16 * limbs;
+        while (window > 0) {
+            window -= 1;
+            for (k in 0..4) {
+                acc = this.mul(acc, acc);
+            }
+            let digit = (exponent[window / 16] >> ((window % 16) * 4) as u64) & 15;
+            var chosen = [0u64; 128];
+            for (i in 0..16usize) {
+                let mask = zeroMask(digit ^ (i as u64));
+                for (j in 0..size) {
+                    chosen[j] = chosen[j] | (table[i][j] & mask);
+                }
+            }
+            acc = this.mul(acc, chosen);
+            Secret.wipe(mut chosen);
+        }
+        Secret.wipe(mut table);
+        return acc;
+    }
+
+    /// base^e for a public exponent e, in Montgomery form: square and multiply, which branches on e's bits only.
+    fn powerPublic(borrow this, base: borrow [u64; 128], e: u64) -> [u64; 128] {
+        var acc: [u64; 128] = base;
+        var bit: u64 = 63;
+        while ((e >> bit) & 1 == 0) {
+            bit -= 1;
+        }
+        while (bit > 0) {
+            bit -= 1;
+            acc = this.mul(acc, acc);
+            if ((e >> bit) & 1 == 1) {
+                acc = this.mul(acc, base);
+            }
+        }
+        return acc;
+    }
+}
+
+/// A component of a private key as limbs, if it is at most `limbs` limbs long.
+fn rsaPart(bytes: Slice<u8>, limbs: usize) -> [u64; 128]? {
+    let b = withoutLeadingZeros(bytes);
+    if (b.length > 8 * limbs) {
+        return null;
+    }
+    return bigFromBytes(b);
+}
+
+/// An RSA private key in CRT form (RFC 8017 §3.2, the second representation), with its public key.
+public struct RsaPrivateKey {
+    verifier: RsaPublicKey;
+    n: CtModulus;
+    p: CtModulus;
+    q: CtModulus;
+    dp: [u64; 128];
+    dq: [u64; 128];
+    qInverse: [u64; 128];
+    pMinus2: [u64; 128];
+    qMinus2: [u64; 128];
+
+    /// The key of RFC 8017's RSAPrivateKey parts, big-endian, with or without leading zeros (d itself is not
+    /// needed). Null unless the public key is one `RsaPublicKey.fromComponents` takes, p and q are odd and multiply
+    /// to n, dP, dQ and qInv are below their primes, and a signature made with the key
+    /// verifies with its public key.
+    public fn fromComponents(
+        modulus: Slice<u8>,
+        exponent: Slice<u8>,
+        prime1: Slice<u8>,
+        prime2: Slice<u8>,
+        exponent1: Slice<u8>,
+        exponent2: Slice<u8>,
+        coefficient: Slice<u8>,
+    ) -> RsaPrivateKey? {
+        let verifier = RsaPublicKey.fromComponents(modulus, exponent) ?? { return null; };
+        let pBytes = withoutLeadingZeros(prime1);
+        let qBytes = withoutLeadingZeros(prime2);
+        let pLimbs = (pBytes.length + 7) / 8;
+        let qLimbs = (qBytes.length + 7) / 8;
+        let half = if (pLimbs > qLimbs) pLimbs else qLimbs;
+        if (pLimbs == 0 || qLimbs == 0 || half > RSA_MAX_PRIME_LIMBS) {
+            return null;
+        }
+        if ((pBytes[pBytes.length - 1] & 1) == 0 || (qBytes[qBytes.length - 1] & 1) == 0) {
+            return null;
+        }
+        let p = bigFromBytes(pBytes);
+        let q = bigFromBytes(qBytes);
+        // p·q = n.
+        let product = ctMultiply(p, q, half);
+        for (i in 0..128) {
+            if (product[i] != (if (i < verifier.size) verifier.n[i] else 0)) {
+                return null;
+            }
+        }
+        let dp = rsaPart(exponent1, half) ?? { return null; };
+        let dq = rsaPart(exponent2, half) ?? { return null; };
+        let qInverse = rsaPart(coefficient, half) ?? { return null; };
+        if (!bigLess(dp, p, half) || !bigLess(dq, q, half) || !bigLess(qInverse, p, half)) {
+            return null;
+        }
+        var two = [0u64; 128];
+        two[0] = 2;
+        var pMinus2 = p;
+        let _ = bigSubtract(mut pMinus2, two, half);
+        var qMinus2 = q;
+        let _ = bigSubtract(mut qMinus2, two, half);
+        let size = verifier.size;
+        let key = RsaPrivateKey {
+            verifier: verifier,
+            n: CtModulus.of(verifier.n, size),
+            p: CtModulus.of(p, half),
+            q: CtModulus.of(q, half),
+            dp: dp,
+            dq: dq,
+            qInverse: qInverse,
+            pMinus2: pMinus2,
+            qMinus2: qMinus2,
+        };
+        // A signature of 2 must verify: dP, dQ and qInv belong to p, q and e. (Unblinded: 2 is no secret.)
+        var em = [0u8; 1024];
+        em[key.verifier.length - 1] = 2;
+        var s = [0u8; 1024];
+        if (!key.privateOperation(em[..key.verifier.length], mut s[..key.verifier.length], false)) {
+            return null;
+        }
+        return key;
+    }
+
+    /// The key of a DER RSAPrivateKey (PKCS#1, two primes) or PKCS#8 PrivateKeyInfo on rsaEncryption; null as for
+    /// `fromComponents`, or when the DER is malformed.
+    public fn fromDer(der: Slice<u8>) -> RsaPrivateKey? => rsaKeyFromDer(der);
+
+    /// A copy of this key.
+    public fn duplicate(borrow this) -> RsaPrivateKey => RsaPrivateKey {
+        verifier: this.verifier.duplicate(),
+        n: this.n.duplicate(),
+        p: this.p.duplicate(),
+        q: this.q.duplicate(),
+        dp: this.dp,
+        dq: this.dq,
+        qInverse: this.qInverse,
+        pMinus2: this.pMinus2,
+        qMinus2: this.qMinus2,
+    };
+
+    /// The public key.
+    public fn publicKey(borrow this) -> RsaPublicKey => this.verifier.duplicate();
+
+    /// The modulus's length in bytes: the length of every signature.
+    public fn modulusLength(borrow this) -> usize => this.verifier.length;
+
+    /// One half of the CRT: (x·r^e)^d · r^-1 mod the prime `c`, out of Montgomery form, for x·r^e as `blinded`
+    /// (below n) and the blinding r; without blinding, x^d.
+    fn half(
+        borrow this,
+        c: borrow CtModulus,
+        blinded: borrow [u64; 128],
+        r: borrow [u64; 128],
+        exponent: borrow [u64; 128],
+        minus2: borrow [u64; 128],
+        blind: bool,
+    ) -> [u64; 128] {
+        let x = c.reduceWide(blinded);
+        var s = c.power(x, exponent, c.size);
+        if (blind) {
+            let rm = c.reduceWide(r);
+            let inverse = c.power(rm, minus2, c.size);
+            s = c.mul(s, inverse);
+        }
+        return c.fromMontgomery(s);
+    }
+
+    /// RSASP1 (§5.2.1) on `em`, k bytes below n, into `out` (k bytes): false when the system's randomness fails or
+    /// the result does not verify (then `out` is zeros). Every signature is blinded; only the key's own check, at
+    /// loading, is not.
+    fn privateOperation(borrow this, em: Slice<u8>, out: SliceMut<u8>, blind: bool) -> bool {
+        let k = this.verifier.length;
+        let x = bigFromBytes(em);
+        // r below n: k - 1 random bytes.
+        var r = [0u64; 128];
+        var blinded = x;
+        if (blind) {
+            var rBytes = [0u8; 1024];
+            if (Random.fill(mut rBytes[..k - 1]).isErr()) {
+                return false;
+            }
+            r = bigFromBytes(rBytes[..k - 1]);
+            Secret.wipe(mut rBytes);
+            // x·r^e mod n
+            let rE = this.n.powerPublic(this.n.toMontgomery(r), this.verifier.e);
+            blinded = this.n.fromMontgomery(this.n.mul(this.n.toMontgomery(x), rE));
+        }
+        var s1 = this.half(this.p, blinded, r, this.dp, this.pMinus2, blind);
+        var s2 = this.half(this.q, blinded, r, this.dq, this.qMinus2, blind);
+        Secret.wipe(mut blinded);
+        Secret.wipe(mut r);
+        // h = (s1 - s2)·qInv mod p, then s = s2 + h·q.
+        let p = this.p;
+        let half = p.size;
+        let a = p.toMontgomery(s1);
+        let b = p.toMontgomery(s2);
+        var difference = [0u64; 128];
+        var owing: u64 = 0;
+        for (i in 0..half) {
+            let (v, o) = sbb(a[i], b[i], owing);
+            difference[i] = v;
+            owing = o;
+        }
+        let mask = 0u64.wrappingSub(owing);
+        var carry: u64 = 0;
+        for (i in 0..half) {
+            let (v, c) = adc(difference[i], p.m[i] & mask, carry);
+            difference[i] = v;
+            carry = c;
+        }
+        var h = p.mul(difference, this.qInverse);
+        var s = ctMultiply(h, this.q.m, half);
+        carry = 0;
+        for (i in 0..2 * half) {
+            let (v, c) = adc(s[i], if (i < half) s2[i] else 0, carry);
+            s[i] = v;
+            carry = c;
+        }
+        Secret.wipe(mut s1);
+        Secret.wipe(mut s2);
+        Secret.wipe(mut difference);
+        Secret.wipe(mut h);
+        for (i in 0..k) {
+            out[k - 1 - i] = truncate<u8>(s[i / 8] >> (8 * (i % 8)) as u64);
+        }
+        Secret.wipe(mut s);
+        // The check: s^e must give em back.
+        var check = [0u8; 1024];
+        if (!this.verifier.publicOperation(out, mut check[..k]) || !ConstantTime.equal(check[..k], em)) {
+            out.fill(0);
+            return false;
+        }
+        return true;
+    }
+
+    /// RSASSA-PKCS1-v1_5 (§8.2.1): this key's signature over `digest`, a digest by `hash`, into `out`, which must be
+    /// `modulusLength()` bytes. False when `digest` or `out` has the wrong length, the system's randomness fails, or
+    /// the signature does not verify.
+    public fn signPkcs1(borrow this, hash: RsaHash, digest: Slice<u8>, out: SliceMut<u8>) -> bool {
+        let k = this.verifier.length;
+        if (digest.length != rsaHashLength(hash) || out.length != k) {
+            return false;
+        }
+        var em = [0u8; 1024];
+        pkcs1Encoding(hash, digest, mut em[..k]);
+        return this.privateOperation(em[..k], out, true);
+    }
+
+    /// RSASSA-PSS (§8.1.1): this key's signature over `digest`, with MGF1 and the message hashed by `hash`, and a
+    /// random salt as long as the digest (as TLS 1.3 requires), into `out` (`modulusLength()` bytes). False as for
+    /// `signPkcs1`.
+    public fn signPss(borrow this, hash: RsaHash, digest: Slice<u8>, out: SliceMut<u8>) -> bool {
+        var salt = [0u8; 64];
+        let saltLength = rsaHashLength(hash);
+        if (Random.fill(mut salt[..saltLength]).isErr()) {
+            return false;
+        }
+        return this.signPssWithSalt(hash, digest, salt[..saltLength], out);
+    }
+
+    /// As `signPss`, with the salt given: for the tests.
+    fn signPssWithSalt(borrow this, hash: RsaHash, digest: Slice<u8>, salt: Slice<u8>, out: SliceMut<u8>) -> bool {
+        let k = this.verifier.length;
+        let hashLength = rsaHashLength(hash);
+        if (digest.length != hashLength || out.length != k) {
+            return false;
+        }
+        // EMSA-PSS-ENCODE (§9.1.1) with emBits = modBits - 1: EM is one byte shorter than k when emBits is a
+        // multiple of 8, and the integer's first byte is then 0.
+        let emBits = this.verifier.bits - 1;
+        let emLength = (emBits + 7) / 8;
+        if (emLength < hashLength + salt.length + 2) {
+            return false;
+        }
+        var m = [0u8; 1024];
+        let skip = k - emLength;
+        let dbLength = emLength - hashLength - 1;
+        // H = Hash(0x00 × 8 ‖ mHash ‖ salt)
+        let zeros = [0u8; 8];
+        var h = [0u8; 64];
+        rsaHashOf(hash, zeros[..], digest, salt, mut h[..]);
+        // DB = PS ‖ 0x01 ‖ salt, masked with MGF1(H), its leftmost 8·emLen - emBits bits cleared.
+        // EM is m[skip..k].
+        let db = skip + dbLength;
+        m[db - salt.length - 1] = 0x01;
+        m[db - salt.length..db].copyFrom(salt);
+        mgf1Xor(hash, h[..hashLength], mut m[skip..db]);
+        let unusedBits = 8 * emLength - emBits;
+        m[skip] = m[skip] & truncate<u8>(0xffu32 >> truncate<u32>(unusedBits));
+        m[db..db + hashLength].copyFrom(h[..hashLength]);
+        m[k - 1] = 0xbc;
+        return this.privateOperation(m[..k], out, true);
+    }
+}

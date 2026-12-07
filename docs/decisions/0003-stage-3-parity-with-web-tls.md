@@ -455,3 +455,34 @@ signing carry the risk.
     for the next connection to read. A close is now acknowledged (0xffffffff), and the tool drains to it.
   - The client's Finished is compared with `ConstantTime.equal`, as the server's is, so the branch-free scan
     covers it.
+- 2026-12-07: 3b begins, on branch stage-3b (3a is PR #3). RSA signing (§2.4).
+  - `RsaPrivateKey` (src/crypto/rsa_sign.cee): from RSAPrivateKey (PKCS#1) or PKCS#8, 2048 to 8192 bits.
+    - The private operation is constant time: Montgomery multiplication with a masked final subtraction, and a
+      fixed 4-bit window whose table entry is selected by a scan.
+    - It uses CRT, with the base blinded by r^e and unblinded modulo each prime by r^(p - 2), so no gcd branches.
+    - Every signature is checked with the public key before it is given out.
+    - Both primes use the larger one's limb count, so a 2049-bit key (primes of 1025 and 1024 bits) works.
+    - Loading checks p·q = n and the ranges of dP, dQ and qInv, then signs 2 (unblinded) and verifies it.
+  - `signPkcs1`, and `signPss` with a random salt as long as the digest. The PKCS#1 v1.5 encoding and MGF1 are
+    shared with verification.
+  - TLS 1.3: a certificate's key may be RSA (`PRIVATE KEY`, or `RSA PRIVATE KEY`), on the server and the client.
+    It signs its CertificateVerify with the first of rsa_pss_rsae_sha256, sha384 and sha512 that the peer offers.
+    A P-256 key still signs with ecdsa_secp256r1_sha256.
+  - Tests:
+    - Wycheproof's rsa_pkcs1_{2048,3072,4096}_sig_gen sets: 77 cases on SHA-2, each signature equal byte for
+      byte.
+    - A 2049-bit key: OpenSSL's PKCS#1 v1.5 signature, and a PSS known answer computed apart (Python) and
+      verified by OpenSSL; damaged keys are refused.
+    - TLS: an RSA server (PKCS#8 and PKCS#1 keys) and an RSA client certificate, against ceetls's own client
+      and server.
+    - Interop: `s_client` verifies the server's RSA-PSS under each of the three hashes, and `s_server`
+      verifies an RSA client certificate (44 cases in all).
+  - Constant time:
+    - The timing targets `rsa-sign` (two keys, the digest fixed) and `rsa-sign-message` (one key, the digest
+      fixed or random): |t| 2.03 and 2.78 with 10 000 samples, 2048 bits, arm64.
+    - The scan lists the Montgomery functions and the private operation. Clang's branches there are on limb
+      counts and loop bounds only, and the table scan compiles to `csel`.
+  - A 2048-bit signature takes some 5 to 6 ms, compiled. Interpreted it is slow: some 30 s at 2048 bits and
+    three minutes at 4096. Wycheproof's signing tests run two cases each (some 11 minutes at 4096 bits), and the cases sign with PKCS#1 v1.5 only.
+  - The interpreted run of the 8192-bit verification tests: six exited with status 1 when run six at a time. The
+    one tried alone passed (184 s), so the cause looks like the load, not the code.

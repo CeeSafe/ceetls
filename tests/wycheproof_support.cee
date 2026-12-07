@@ -217,6 +217,21 @@ fn rsaPkcs1Case(n: StringView, e: StringView, bits: i32, msg: StringView, sig: S
     return result == 1 || accepted == (result == 0);
 }
 
+/// A Wycheproof RSASSA-PKCS1-v1_5 signing case: the key (PKCS#8) must load and sign `msg` to exactly `sig`, which
+/// verifies; an acceptable case may instead be refused. (PSS signing is tested in rsa_sign_tests.cee and by the TLS
+/// tests: here it would make the interpreted run too slow.)
+fn rsaSignCase(pkcs8: StringView, bits: i32, msg: StringView, sig: StringView, result: i32) -> bool {
+    let der = unhex(pkcs8);
+    let key = rsaKeyFromDer(der.view()) ?? { return result == 1; };
+    let hash = rsaHashOfBits(bits);
+    let m = unhex(msg);
+    var digest = [0u8; 64];
+    let length = rsaDigest(hash, m.view(), mut digest[..]);
+    let k = key.modulusLength();
+    var out = [0u8; 1024];
+    return key.signPkcs1(hash, digest[..length], mut out[..k]) && out[..k] == unhex(sig).view();
+}
+
 /// A Wycheproof RSASSA-PSS case, MGF1 over the same hash, a salt of `saltLength` bytes.
 fn rsaPssCase(
     n: StringView,

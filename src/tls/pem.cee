@@ -243,3 +243,67 @@ fn p256KeyFromDer(der: Slice<u8>) -> P256PrivateKey? {
     let wrapped = expectTlv(der, algorithm.end, outer.end, TAG_OCTET_STRING) ?? { return null; };
     return keyFromSec1(der, wrapped.start, wrapped.end);
 }
+
+/// An RSAPrivateKey (RFC 8017 §A.1.2): version 0 (two primes), then n, e, d, p, q, dP, dQ and qInv, each a
+/// non-negative INTEGER.
+fn rsaKeyFromPkcs1(der: Slice<u8>, at: usize, limit: usize) -> RsaPrivateKey? {
+    let key = expectTlv(der, at, limit, TAG_SEQUENCE) ?? { return null; };
+    if (key.end != limit) {
+        return null;
+    }
+    let version = expectTlv(der, key.start, key.end, TAG_INTEGER) ?? { return null; };
+    if (version.end - version.start != 1 || der[version.start] != 0) {
+        return null;
+    }
+    var parts = [Tlv { tag: 0, start: 0, end: 0 }; 8];
+    var next = version.end;
+    for (i in 0..8) {
+        let part = expectTlv(der, next, key.end, TAG_INTEGER) ?? { return null; };
+        if (part.end == part.start || (der[part.start] & 0x80) != 0) {
+            return null;
+        }
+        parts[i] = part;
+        next = part.end;
+    }
+    if (next != key.end) {
+        return null;
+    }
+    // n, e, (d), p, q, dP, dQ, qInv
+    return RsaPrivateKey.fromComponents(
+        der[parts[0].start..parts[0].end],
+        der[parts[1].start..parts[1].end],
+        der[parts[3].start..parts[3].end],
+        der[parts[4].start..parts[4].end],
+        der[parts[5].start..parts[5].end],
+        der[parts[6].start..parts[6].end],
+        der[parts[7].start..parts[7].end],
+    );
+}
+
+/// An RSA private key in PKCS#8 (RFC 5958: version 0, rsaEncryption (OID_RSA_ENCRYPTION, src/x509/certificate.cee) with NULL parameters, the RSAPrivateKey) or
+/// PKCS#1.
+fn rsaKeyFromDer(der: Slice<u8>) -> RsaPrivateKey? {
+    let outer = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
+    if (outer.end != der.length) {
+        return null;
+    }
+    let version = expectTlv(der, outer.start, outer.end, TAG_INTEGER) ?? { return null; };
+    if (version.end - version.start != 1 || der[version.start] != 0) {
+        return null;
+    }
+    let second = readTlv(der, version.end, outer.end) ?? { return null; };
+    if (second.tag == TAG_INTEGER) {
+        return rsaKeyFromPkcs1(der, 0, der.length);
+    }
+    if (second.tag != TAG_SEQUENCE) {
+        return null;
+    }
+    let kind = expectTlv(der, second.start, second.end, TAG_OID) ?? { return null; };
+    let parameters = readTlv(der, kind.end, second.end) ?? { return null; };
+    if (der[kind.start..kind.end] != OID_RSA_ENCRYPTION[..] || parameters.tag != 0x05 ||
+        parameters.end != parameters.start || parameters.end != second.end) {
+        return null;
+    }
+    let wrapped = expectTlv(der, second.end, outer.end, TAG_OCTET_STRING) ?? { return null; };
+    return rsaKeyFromPkcs1(der, wrapped.start, wrapped.end);
+}

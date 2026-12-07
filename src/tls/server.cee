@@ -92,8 +92,9 @@ public struct ServerConnection {
     serverName: Vector<u8>;
     recordLimit: usize; // the most plaintext in one record this server sends
     ticketsSent: u16;
-    pskAccepted: bool;   // the handshake resumed a session
-    skipEarlyData: bool; // the client offered early data, which is skipped (§4.2.10)
+    pskAccepted: bool;    // the handshake resumed a session
+    signatureScheme: u16; // the CertificateVerify's, in a full handshake
+    skipEarlyData: bool;  // the client offered early data, which is skipped (§4.2.10)
     sawChangeCipherSpec: bool;
     firstHello: Vector<u8>; // the first ClientHello's unchanging bytes, after a HelloRetryRequest
     earlySkipped: usize;
@@ -144,6 +145,7 @@ public struct ServerConnection {
             recordLimit: RECORD_PLAINTEXT_MAX,
             ticketsSent: 0,
             pskAccepted: false,
+            signatureScheme: 0,
             skipEarlyData: false,
             sawChangeCipherSpec: false,
             firstHello: Vector<u8>.create(),
@@ -705,14 +707,13 @@ public struct ServerConnection {
         }
         this.pskAccepted = psk.isSome();
         let certified = c.certificateFor(ch.serverName.view());
-        let scheme = signingScheme(certified);
         if (!this.pskAccepted) {
             if (!ch.hasSchemes) {
                 return Err(TlsError.Alert(AlertDescription.MissingExtension));
             }
-            if (!ch.offersScheme(scheme)) {
+            this.signatureScheme = signingScheme(certified, ch.schemes.view()) ?? {
                 return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
-            }
+            };
         }
 
         // ALPN: the server's first protocol the client offers.
@@ -904,7 +905,7 @@ public struct ServerConnection {
 
         if (!this.pskAccepted) {
             writeCertificateMessage(mut flight, mut this.transcript, certified.chain.view())?;
-            writeCertificateVerify(mut flight, mut this.transcript, certified, true)?;
+            writeCertificateVerify(mut flight, mut this.transcript, certified, true, this.signatureScheme)?;
         }
         let finishedAt = flight.bytes.length;
 

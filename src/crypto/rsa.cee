@@ -90,6 +90,45 @@ fn rsaHashOf(hash: RsaHash, a: Slice<u8>, b: Slice<u8>, c: Slice<u8>, out: Slice
     }
 }
 
+/// EMSA-PKCS1-v1_5 (§9.2) of `digest`, a digest by `hash`, filling `em`: 0x00 0x01, 0xff bytes, 0x00, then the
+/// DigestInfo. `em` must hold at least the DigestInfo and 11 bytes more.
+fn pkcs1Encoding(hash: RsaHash, digest: Slice<u8>, em: SliceMut<u8>) {
+    let k = em.length;
+    let hashLength = rsaHashLength(hash);
+    let prefix: [u8; 19] = match (hash) {
+        RsaHash.Sha256 => DIGEST_INFO_SHA256,
+        RsaHash.Sha384 => DIGEST_INFO_SHA384,
+        RsaHash.Sha512 => DIGEST_INFO_SHA512,
+    };
+    let t = 19 + hashLength;
+    em.fill(0);
+    em[1] = 0x01;
+    em[2..k - t - 1].fill(0xff);
+    em[k - t..k - hashLength].copyFrom(prefix[..]);
+    em[k - hashLength..k].copyFrom(digest);
+}
+
+/// `out` xor MGF1(`seed`) (§B.2.1) under `hash`, in place: MGF1's output is as long as `out`.
+fn mgf1Xor(hash: RsaHash, seed: Slice<u8>, out: SliceMut<u8>) {
+    let hashLength = rsaHashLength(hash);
+    var counter: u32 = 0;
+    var at: usize = 0;
+    while (at < out.length) {
+        var c = [0u8; 4];
+        c[..].writeBE(0, counter);
+        var mask = [0u8; 64];
+        let empty: Slice<u8> = [];
+        rsaHashOf(hash, seed, c[..], empty, mut mask[..]);
+        var i: usize = 0;
+        while (i < hashLength && at < out.length) {
+            out[at] = out[at] ^ mask[i];
+            i += 1;
+            at += 1;
+        }
+        counter += 1;
+    }
+}
+
 /// `bytes` without its leading zero bytes.
 fn withoutLeadingZeros(bytes: Slice<u8>) -> Slice<u8> {
     var start: usize = 0;
@@ -224,6 +263,30 @@ public struct RsaPublicKey {
     /// The modulus's length in bytes: the length of every signature.
     public fn modulusLength(borrow this) -> usize => this.length;
 
+    /// Whether this is the same key as `other`.
+    fn sameAs(borrow this, other: borrow RsaPublicKey) -> bool {
+        if (this.size != other.size || this.e != other.e) {
+            return false;
+        }
+        for (i in 0..this.size) {
+            if (this.n[i] != other.n[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// A copy of this key.
+    public fn duplicate(borrow this) -> RsaPublicKey => RsaPublicKey {
+        n: this.n,
+        size: this.size,
+        length: this.length,
+        bits: this.bits,
+        n0: this.n0,
+        r2: this.r2,
+        e: this.e,
+    };
+
     /// The modulus's length in bits.
     public fn modulusBits(borrow this) -> usize => this.bits;
 
@@ -309,16 +372,7 @@ public struct RsaPublicKey {
             return false;
         }
         var expected = [0u8; 1024];
-        let prefix: [u8; 19] = match (hash) {
-            RsaHash.Sha256 => DIGEST_INFO_SHA256,
-            RsaHash.Sha384 => DIGEST_INFO_SHA384,
-            RsaHash.Sha512 => DIGEST_INFO_SHA512,
-        };
-        let t = 19 + hashLength;
-        expected[1] = 0x01;
-        expected[2..k - t - 1].fill(0xff);
-        expected[k - t..k - hashLength].copyFrom(prefix[..]);
-        expected[k - hashLength..k].copyFrom(digest);
+        pkcs1Encoding(hash, digest, mut expected[..k]);
         return ConstantTime.equal(em[..k], expected[..k]);
     }
 
@@ -361,22 +415,7 @@ public struct RsaPublicKey {
         // DB = maskedDB xor MGF1(H, dbLength)
         var db = [0u8; 1024];
         db[..dbLength].copyFrom(em[..dbLength]);
-        var counter: u32 = 0;
-        var at: usize = 0;
-        while (at < dbLength) {
-            var c = [0u8; 4];
-            c[..].writeBE(0, counter);
-            var mask = [0u8; 64];
-            let empty: Slice<u8> = [];
-            rsaHashOf(hash, h, c[..], empty, mut mask[..]);
-            var i: usize = 0;
-            while (i < hashLength && at < dbLength) {
-                db[at] = db[at] ^ mask[i];
-                i += 1;
-                at += 1;
-            }
-            counter += 1;
-        }
+        mgf1Xor(hash, h, mut db[..dbLength]);
         db[0] = db[0] & topMask;
         let ones = dbLength - saltLength - 1; // where the 0x01 lies; zeros before it
         for (i in 0..ones) {
