@@ -142,6 +142,14 @@ public struct ServerConfig {
     replayCookie: Vector<u8>;
     /// What the replayed ticket stands for, when a client offers it back (RFC 8448 §4 offers §3's).
     replayTicketState: TicketState?;
+    /// Client certificates (ADR 0003 §2.6): CLIENT_AUTH_NONE, _REQUEST or _REQUIRE, and the roots a client's chain
+    /// must reach.
+    clientAuth: u8;
+    clientRoots: TrustStore;
+    /// The trace tests: the client's RSA key (modulus, exponent) in place of a chain, and the signature schemes of
+    /// the CertificateRequest (RFC 8448 §6 lists fifteen).
+    replayClientKey: Vector<Vector<u8>>;
+    replayRequestSchemes: Vector<u16>;
 
     /// A server with a P-256 key and its certificate chain (DER, the leaf first).
     public fn withP256(chain: Slice<Vector<u8>>, key: P256PrivateKey) -> Result<ServerConfig, AllocError> {
@@ -257,7 +265,33 @@ public struct ServerConfig {
             replayTicket: Vector<u8>.create(),
             replayCookie: Vector<u8>.create(),
             replayTicketState: null,
+            clientAuth: CLIENT_AUTH_NONE,
+            clientRoots: TrustStore.create(),
+            replayClientKey: Vector<Vector<u8>>.create(),
+            replayRequestSchemes: Vector<u16>.create(),
         });
+    }
+
+    /// Asks every client for a certificate whose chain reaches one of the roots in `rootsPem` (those ceetls cannot
+    /// use are skipped), with clientAuth when it has extendedKeyUsage; a client without one is refused with
+    /// certificate_required. How many roots were added; an error, and nothing changed, for none.
+    public fn requireClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<usize, CertificateError> =>
+        this.askClientCertificates(rootsPem, CLIENT_AUTH_REQUIRE);
+
+    /// As `requireClientCertificates`, except that a client without a certificate goes on anonymously. One that
+    /// sends a chain that does not verify is still refused.
+    public fn requestClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<usize, CertificateError> =>
+        this.askClientCertificates(rootsPem, CLIENT_AUTH_REQUEST);
+
+    fn askClientCertificates(borrow mut this, rootsPem: Slice<u8>, mode: u8) -> Result<usize, CertificateError> {
+        var roots = TrustStore.create();
+        let n = roots.addPem(rootsPem, true)?;
+        if (n == 0) {
+            return Err(CertificateError.Malformed);
+        }
+        this.clientRoots = roots;
+        this.clientAuth = mode;
+        return Ok(n);
     }
 
     /// A new ticket key; tickets sealed under the one before still open until the next rotation.
@@ -308,6 +342,10 @@ public struct ServerConfig {
             replayTicket: copyBytes(this.replayTicket.view())?,
             replayCookie: copyBytes(this.replayCookie.view())?,
             replayTicketState: ticketState,
+            clientAuth: this.clientAuth,
+            clientRoots: this.clientRoots.copy().ok() ?? { return Err(AllocError.OutOfMemory); },
+            replayClientKey: copyAll(this.replayClientKey.view())?,
+            replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
         });
     }
 
@@ -372,6 +410,11 @@ fn suitesNamed(names: StringView) -> Result<Vector<CipherSuite>?, AllocError> {
     }
     return Ok(chosen);
 }
+
+/// ServerConfig.clientAuth's values.
+const CLIENT_AUTH_NONE: u8 = 0;
+const CLIENT_AUTH_REQUEST: u8 = 1;
+const CLIENT_AUTH_REQUIRE: u8 = 2;
 
 fn freshTicketKey() -> [u8; 32] {
     var key = [0u8; 32];

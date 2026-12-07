@@ -63,6 +63,9 @@ public struct ClientConfig {
     replayEntropy: Vector<u8>;
     replayHellos: Vector<Vector<u8>>;
     replayServerKey: Vector<Vector<u8>>;
+    /// The certificate and key sent when a server asks for one (ADR 0003 §2.6); in the trace tests, a recorded
+    /// signature in place of the key.
+    certificate: CertifiedKey?;
 
     /// A configuration that trusts no root yet: add some with `trustPem` or `trustDer`.
     public fn create() -> Result<ClientConfig, AllocError> {
@@ -88,7 +91,15 @@ public struct ClientConfig {
             replayEntropy: Vector<u8>.create(),
             replayHellos: Vector<Vector<u8>>.create(),
             replayServerKey: Vector<Vector<u8>>.create(),
+            certificate: null,
         });
+    }
+
+    /// The certificate chain (PEM, the leaf first) and its P-256 key (PKCS#8 or SEC 1 PEM) to answer a server's
+    /// CertificateRequest with. Without one, the client answers with no certificate.
+    public fn setCertificate(borrow mut this, chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<void, TlsSetupError> {
+        this.certificate = certifiedFromPem(chainPem, keyPem)?;
+        return Ok();
     }
 
     /// Trusts the certificates of `pem` as roots, skipping those ceetls cannot use: how many were added.
@@ -226,6 +237,8 @@ public struct ClientConnection {
     session: TlsSession?; // the session offered
     pskAccepted: bool;
     certificateRequested: bool;
+    requestedSchemes: Vector<u16>; // the CertificateRequest's signature_algorithms
+    certificateSent: bool;
     chosenAlpn: Vector<u8>;
     peerChain: Vector<Vector<u8>>;
     sessions: Vector<TlsSession>; // the tickets received
@@ -296,6 +309,8 @@ public struct ClientConnection {
             session: offer,
             pskAccepted: false,
             certificateRequested: false,
+            requestedSchemes: Vector<u16>.create(),
+            certificateSent: false,
             chosenAlpn: Vector<u8>.create(),
             peerChain: Vector<Vector<u8>>.create(),
             sessions: Vector<TlsSession>.create(),
@@ -412,6 +427,9 @@ public struct ClientConnection {
 
     /// Whether the handshake resumed a session.
     public fn resumed(borrow this) -> bool => this.pskAccepted;
+
+    /// Whether the client sent its certificate, the server having asked for one.
+    public fn sentCertificate(borrow this) -> bool => this.certificateSent;
 
     /// The suite the server chose (valid once the handshake is done).
     public fn cipherSuite(borrow this) -> CipherSuite => this.suite;
@@ -1175,8 +1193,20 @@ public struct ClientConnection {
         var schemes = false;
         while (!exts.finished()) {
             let kind = exts.u16(message) ?? { return Err(decode); };
-            let body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
-            schemes = schemes || (kind == EXT_SIGNATURE_ALGORITHMS && body.remaining() > 2);
+            var body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+            if (kind == EXT_SIGNATURE_ALGORITHMS) {
+                if (schemes) {
+                    return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+                }
+                schemes = true;
+                var list = body.vector(message, 2, 2, 65534) ?? { return Err(decode); };
+                if (!body.finished() || list.remaining() % 2 != 0) {
+                    return Err(decode);
+                }
+                while (!list.finished()) {
+                    memory(this.requestedSchemes.push(list.u16(message) ?? { return Err(decode); }))?;
+                }
+            }
         }
         if (!schemes) {
             return Err(TlsError.Alert(AlertDescription.MissingExtension));
@@ -1187,31 +1217,9 @@ public struct ClientConnection {
     }
 
     fn handleCertificate(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
-        let decode = TlsError.Alert(AlertDescription.DecodeError);
-        var c = Cursor.over(message);
-        c.at = 4;
-        let context = c.vector(message, 1, 0, 255) ?? { return Err(decode); };
-        var list = c.vector(message, 3, 0, 16777215) ?? { return Err(decode); };
-        if (!c.finished()) {
-            return Err(decode);
-        }
-        if (!context.finished()) {
-            return Err(TlsError.Alert(AlertDescription.IllegalParameter));
-        }
-        while (!list.finished()) {
-            let data = list.vector(message, 3, 1, 16777215) ?? { return Err(decode); };
-            let exts = list.vector(message, 2, 0, 65535) ?? { return Err(decode); };
-            if (!exts.finished()) {
-                // status_request and signed_certificate_timestamp are not offered (§4.4.2).
-                return Err(TlsError.Alert(AlertDescription.UnsupportedExtension));
-            }
-            if (this.peerChain.length == CHAIN_MAX_PEER) {
-                return Err(TlsError.PeerCertificate(ChainError.TooLong));
-            }
-            memory(this.peerChain.push(memory(copyBytes(message[data.at..data.end]))?))?;
-        }
+        readCertificateList(message, mut this.peerChain)?;
         if (this.peerChain.length == 0) {
-            return Err(decode); // §4.4.2.4
+            return Err(TlsError.Alert(AlertDescription.DecodeError)); // §4.4.2.4
         }
         let config = this.config.clone();
         let cfg = config.get();
@@ -1232,59 +1240,11 @@ public struct ClientConnection {
     }
 
     fn handleCertificateVerify(borrow mut this, message: Slice<u8>) -> Result<void, TlsError> {
-        let decode = TlsError.Alert(AlertDescription.DecodeError);
-        var c = Cursor.over(message);
-        c.at = 4;
-        let scheme = c.u16(message) ?? { return Err(decode); };
-        let sig = c.vector(message, 2, 1, 65535) ?? { return Err(decode); };
-        if (!c.finished()) {
-            return Err(decode);
-        }
-        // The content signed (§4.4.3).
-        var content = memory(Vector<u8>.withCapacity(64 + 34 + 48))?;
-        for (i in 0..64) {
-            memory(content.push(0x20))?;
-        }
-        memory(content.extend("TLS 1.3, server CertificateVerify".bytes()))?;
-        memory(content.push(0))?;
-        memory(content.extend(this.transcript.current().view()))?;
-        let algorithm = verifySchemeAlgorithm(scheme) ?? {
-            return Err(TlsError.Alert(AlertDescription.IllegalParameter));
-        };
-        let signature = message[sig.at..sig.end];
         let config = this.config.clone();
-        let cfg = config.get();
-        var good = false;
-        if (cfg.replayServerKey.length == 2) {
-            let key = RsaPublicKey.fromComponentsAtLeast(
-                cfg.replayServerKey[0].view(), cfg.replayServerKey[1].view(), 128,
-            ) ?? { return Err(TlsError.Alert(AlertDescription.InternalError)); };
-            var digest = [0u8; 64];
-            let empty: Slice<u8> = [];
-            rsaHashOf(algorithm.hash, content.view(), empty, empty, mut digest[..]);
-            let length = rsaHashLength(algorithm.hash);
-            good = algorithm.kind == SignatureKind.RsaPss &&
-                key.verifyPss(algorithm.hash, digest[..length], signature, algorithm.salt);
-        } else {
-            let leaf = match (Certificate.parse(this.peerChain[0].view())) {
-                Ok(l) => l,
-                Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
-                Err(e) => { return Err(TlsError.PeerCertificate(ChainError.BadCertificate(e))); }
-            };
-            // ECDSA's scheme names its curve (§4.2.3).
-            let fits = match (leaf.keyKind()) {
-                CertificateKeyKind.P256 => scheme == SCHEME_ECDSA_SECP256R1_SHA256,
-                CertificateKeyKind.P384 => scheme == SCHEME_ECDSA_SECP384R1_SHA384,
-                CertificateKeyKind.Rsa => algorithm.kind == SignatureKind.RsaPss,
-            };
-            if (!fits) {
-                return Err(TlsError.Alert(AlertDescription.IllegalParameter));
-            }
-            good = leaf.verifyWith(algorithm, content.view(), signature);
-        }
-        if (!good) {
-            return Err(TlsError.Alert(AlertDescription.DecryptError));
-        }
+        let hash = this.transcript.current();
+        checkCertificateVerify(
+            message, hash.view(), true, this.peerChain[0].view(), config.get().replayServerKey.view(),
+        )?;
         this.transcript.update(message);
         this.state = ClientState.ExpectFinished;
         return Ok();
@@ -1305,14 +1265,32 @@ public struct ClientConnection {
         this.serverTrafficSecret = this.schedule.derive("s ap traffic", finishedHash.view());
         this.reading = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
 
-        // The client's flight: an empty Certificate when one was asked for, then its Finished, under its handshake
+        // The client's flight: its Certificate (and CertificateVerify) when one was asked for, then its Finished, under its handshake
         // keys, after compatibility mode's ChangeCipherSpec.
         this.sendChangeCipherSpec()?;
         this.writing = RecordProtection.create(this.suite, this.clientHandshakeSecret.view());
         var flight = Writer.create();
         if (this.certificateRequested) {
-            memory(flight.put([HANDSHAKE_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0][..]))?;
-            this.transcript.update(flight.bytes.view());
+            // The certificate, when the client has one whose scheme the server takes; else none (§4.4.2).
+            let config = this.config.clone();
+            match (borrow config.get().certificate) {
+                Some(k) => {
+                    var taken = false;
+                    for (scheme in this.requestedSchemes.view()) {
+                        taken = taken || scheme == signingScheme(k);
+                    }
+                    if (taken) {
+                        writeCertificateMessage(mut flight, mut this.transcript, k.chain.view())?;
+                        writeCertificateVerify(mut flight, mut this.transcript, k, false)?;
+                        this.certificateSent = true;
+                    }
+                }
+                null => {}
+            }
+            if (!this.certificateSent) {
+                let none: Slice<Vector<u8>> = [];
+                writeCertificateMessage(mut flight, mut this.transcript, none)?;
+            }
         }
         let finishedAt = flight.bytes.length;
         let verify = finishedData(this.sha384, this.clientHandshakeSecret.view(), this.transcript.current().view());
@@ -1392,38 +1370,6 @@ public struct ClientConnection {
         this.writing = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
         return Ok();
     }
-}
-
-/// The alert for a refused chain (RFC 8446 §6.2).
-fn chainAlert(e: ChainError) -> AlertDescription => match (e) {
-    ChainError.UnknownIssuer => AlertDescription.UnknownCa,
-    ChainError.Expired => AlertDescription.CertificateExpired,
-    ChainError.NotYetValid => AlertDescription.CertificateExpired,
-    ChainError.BadCertificate(CertificateError.UnsupportedSignature) => AlertDescription.UnsupportedCertificate,
-    ChainError.BadCertificate(CertificateError.UnsupportedKey) => AlertDescription.UnsupportedCertificate,
-    ChainError.OutOfMemory => AlertDescription.InternalError,
-    _ => AlertDescription.BadCertificate,
-};
-
-/// The algorithm of a signature scheme the client verifies in a CertificateVerify: ECDSA with P-256 or P-384, and
-/// RSA-PSS with an rsaEncryption key, its salt the hash's length (§4.2.3). Null for any other.
-fn verifySchemeAlgorithm(scheme: u16) -> SignatureAlgorithm? {
-    if (scheme == SCHEME_ECDSA_SECP256R1_SHA256) {
-        return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: RsaHash.Sha256, salt: 0 };
-    }
-    if (scheme == SCHEME_ECDSA_SECP384R1_SHA384) {
-        return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: RsaHash.Sha384, salt: 0 };
-    }
-    if (scheme == SCHEME_RSA_PSS_RSAE_SHA256) {
-        return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: RsaHash.Sha256, salt: 32 };
-    }
-    if (scheme == SCHEME_RSA_PSS_RSAE_SHA384) {
-        return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: RsaHash.Sha384, salt: 48 };
-    }
-    if (scheme == SCHEME_RSA_PSS_RSAE_SHA512) {
-        return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: RsaHash.Sha512, salt: 64 };
-    }
-    return null;
 }
 
 /// The extension types of a ClientHello this client built or replays.

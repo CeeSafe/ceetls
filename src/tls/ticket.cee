@@ -2,10 +2,10 @@
 // server's ticket key, so that the server stores nothing.
 //
 // A ticket is a 12-byte nonce, the sealed state and its 16-byte tag. The state is a version byte (1), the suite,
-// the issue time in Unix milliseconds, the lifetime in seconds, age_add, then the PSK, the ALPN protocol and the
-// SNI name, each with its length.
+// the issue time in Unix milliseconds, the lifetime in seconds, age_add, then the PSK, the ALPN protocol, the SNI
+// name and the client's certificate (DER, empty for none), each with its length.
 
-const TICKET_VERSION: u8 = 1;
+const TICKET_VERSION: u8 = 2;
 const TICKET_OVERHEAD: usize = 12 + 16;
 /// Ties a sealed ticket to this use of the key.
 const TICKET_CONTEXT: StringView = "ceetls ticket";
@@ -25,6 +25,8 @@ struct TicketState {
     lifetime: u32;
     alpn: Vector<u8>;
     serverName: Vector<u8>;
+    /// The client's certificate on the connection that issued it, which a resumption takes over.
+    peerCertificate: Vector<u8>;
 
     fn copy(borrow this) -> Result<TicketState, AllocError> {
         var alpn = Vector<u8>.create();
@@ -39,6 +41,7 @@ struct TicketState {
             lifetime: this.lifetime,
             alpn: alpn,
             serverName: name,
+            peerCertificate: copyBytes(this.peerCertificate.view())?,
         });
     }
 
@@ -59,6 +62,9 @@ struct TicketState {
         let name = w.open(2)?;
         w.put(this.serverName.view())?;
         w.close(name, 2);
+        let peer = w.open(2)?;
+        w.put(this.peerCertificate.view())?;
+        w.close(peer, 2);
         return Ok(w.bytes);
     }
 
@@ -76,6 +82,7 @@ struct TicketState {
         let psk = c.vector(data, 1, 32, 48) ?? { return Ok(null); };
         let alpn = c.vector(data, 1, 0, 255) ?? { return Ok(null); };
         let name = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
+        let peer = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
         if (!c.finished() || psk.remaining() != (if (suiteUsesSha384(suite)) 48 else 32)) {
             return Ok(null);
         }
@@ -91,6 +98,7 @@ struct TicketState {
             lifetime: lifetime,
             alpn: alpnBytes,
             serverName: nameBytes,
+            peerCertificate: copyBytes(data[peer.at..peer.end])?,
         });
     }
 }

@@ -68,6 +68,15 @@ public struct TrustStore {
     /// How many anchors there are.
     public fn length(borrow this) -> usize => this.roots.length;
 
+    /// A copy, with the same anchors.
+    public fn copy(borrow this) -> Result<TrustStore, CertificateError> {
+        var out = TrustStore.create();
+        for (r in this.roots.view()) {
+            out.addDer(r.der())?;
+        }
+        return Ok(out);
+    }
+
     /// Adds the certificate in `der` as an anchor.
     public fn addDer(borrow mut this, der: Slice<u8>) -> Result<void, CertificateError> {
         let c = Certificate.parseAnchor(der)?;

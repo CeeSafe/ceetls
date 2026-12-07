@@ -18,7 +18,11 @@ fn pumped(p: borrow mut Pair) -> bool {
             let n = p.client.takeOutput(mut buffer[..]);
             moved = true;
             if (p.server.feed(buffer[..n]).isErr()) {
-                // The client's alert for it may still be in its output: the caller reads the errors.
+                // Deliver the server's alert, so that the client sees it.
+                while (p.server.pendingOutput() > 0) {
+                    let m = p.server.takeOutput(mut buffer[..]);
+                    let _ = p.client.feed(buffer[..m]);
+                }
                 return false;
             }
         }

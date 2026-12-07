@@ -1,7 +1,7 @@
 // ceetls's client against a real server (ADR 0003 §3), driven by tools/client_interop.py, which owns the sockets.
 // Arguments: the root's PEM, the host, the suites (OpenSSL's names), the key-share groups ("x25519", "secp256r1",
-// "secp384r1", comma-separated), the ALPN protocols (comma-separated, may be empty), and how many connections
-// (each after the first offers the session of the one before).
+// "secp384r1", comma-separated), the ALPN protocols (comma-separated, may be empty), how many connections (each
+// after the first offers the session of the one before), and optionally a client certificate and its key (PEM).
 //
 // Frames to the harness: a kind byte (1 connect, 2 bytes to send, 3 close), a u32 length, the bytes. Frames from
 // it: a u32 length and the bytes the server sent; a length of 0 is the end of the stream. Each connection sends
@@ -51,7 +51,12 @@ fn main() {
     let groups = Process.argument(4) ?? "";
     let alpn = Process.argument(5) ?? "";
     let connections = (Process.argument(6) ?? "1").parseInt<u32>() ?? 1;
+    let certificate = Process.argument(7) ?? "";
+    let key = Process.argument(8) ?? "";
     var config = ClientConfig.create()!;
+    if (certificate.length > 0 && config.setCertificate(certificate.bytes(), key.bytes()).isErr()) {
+        die("the client certificate");
+    }
     match (config.trustPem(ca.bytes())) {
         Ok(_) => {}
         Err(_) => { die("the root"); }
@@ -156,6 +161,7 @@ fn main() {
         Console.writeError(" alpn=");
         Console.writeError(StringView.fromUtf8(client.alpn()) ?? "?");
         Console.writeError(if (received > 0) " received=yes" else " received=no");
+        Console.writeError(if (client.sentCertificate()) " certificate=sent" else "");
         Console.writeErrorLine("");
         session = client.takeSession();
     }

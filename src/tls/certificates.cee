@@ -1,0 +1,192 @@
+// What the two sides share about certificates in the handshake (RFC 8446 §4.4.2, §4.4.3): reading a Certificate
+// message, writing one with its CertificateVerify, checking a CertificateVerify, and the alert for a refused chain.
+
+/// The signature schemes ceetls verifies in a CertificateVerify, which a server asks a client's certificate for.
+const VERIFY_SCHEMES: [u16; 5] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806];
+
+/// The certificates (DER) of a Certificate message, appended to `chain`. The request context must be empty (a
+/// certificate in the handshake), and no entry may carry an extension, since neither side asks for any (§4.4.2).
+fn readCertificateList(message: Slice<u8>, chain: borrow mut Vector<Vector<u8>>) -> Result<void, TlsError> {
+    let decode = TlsError.Alert(AlertDescription.DecodeError);
+    var c = Cursor.over(message);
+    c.at = 4;
+    let context = c.vector(message, 1, 0, 255) ?? { return Err(decode); };
+    var list = c.vector(message, 3, 0, 16777215) ?? { return Err(decode); };
+    if (!c.finished()) {
+        return Err(decode);
+    }
+    if (!context.finished()) {
+        return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+    }
+    while (!list.finished()) {
+        let data = list.vector(message, 3, 1, 16777215) ?? { return Err(decode); };
+        let exts = list.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+        if (!exts.finished()) {
+            return Err(TlsError.Alert(AlertDescription.UnsupportedExtension));
+        }
+        if (chain.length == CHAIN_MAX_PEER) {
+            return Err(TlsError.PeerCertificate(ChainError.TooLong));
+        }
+        memory(chain.push(memory(copyBytes(message[data.at..data.end]))?))?;
+    }
+    return Ok();
+}
+
+/// The content a CertificateVerify signs (§4.4.3): 64 spaces, the context string, a zero byte, the transcript hash.
+fn verifyContent(server: bool, transcriptHash: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var content = Vector<u8>.withCapacity(64 + 34 + 48)?;
+    for (i in 0..64) {
+        content.push(0x20)?;
+    }
+    content.extend(
+        if (server) "TLS 1.3, server CertificateVerify".bytes() else "TLS 1.3, client CertificateVerify".bytes(),
+    )?;
+    content.push(0)?;
+    content.extend(transcriptHash)?;
+    return Ok(content);
+}
+
+/// Checks a CertificateVerify from the peer (the server's when `server`) against `leaf`'s key, or, in the trace
+/// tests, against the replayed RSA key (modulus, exponent).
+fn checkCertificateVerify(
+    message: Slice<u8>,
+    transcriptHash: Slice<u8>,
+    server: bool,
+    leaf: Slice<u8>,
+    replayKey: Slice<Vector<u8>>,
+) -> Result<void, TlsError> {
+    let decode = TlsError.Alert(AlertDescription.DecodeError);
+    var c = Cursor.over(message);
+    c.at = 4;
+    let scheme = c.u16(message) ?? { return Err(decode); };
+    let sig = c.vector(message, 2, 1, 65535) ?? { return Err(decode); };
+    if (!c.finished()) {
+        return Err(decode);
+    }
+    let content = memory(verifyContent(server, transcriptHash))?;
+    let algorithm = verifySchemeAlgorithm(scheme) ?? { return Err(TlsError.Alert(AlertDescription.IllegalParameter)); };
+    let signature = message[sig.at..sig.end];
+    var good = false;
+    if (replayKey.length == 2) {
+        let key = RsaPublicKey.fromComponentsAtLeast(replayKey[0].view(), replayKey[1].view(), 128) ?? {
+            return Err(TlsError.Alert(AlertDescription.InternalError));
+        };
+        var digest = [0u8; 64];
+        let empty: Slice<u8> = [];
+        rsaHashOf(algorithm.hash, content.view(), empty, empty, mut digest[..]);
+        let length = rsaHashLength(algorithm.hash);
+        good = algorithm.kind == SignatureKind.RsaPss &&
+            key.verifyPss(algorithm.hash, digest[..length], signature, algorithm.salt);
+    } else {
+        let certificate = match (Certificate.parse(leaf)) {
+            Ok(l) => l,
+            Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(e) => { return Err(TlsError.PeerCertificate(ChainError.BadCertificate(e))); }
+        };
+        // ECDSA's scheme names its curve (§4.2.3).
+        let fits = match (certificate.keyKind()) {
+            CertificateKeyKind.P256 => scheme == SCHEME_ECDSA_SECP256R1_SHA256,
+            CertificateKeyKind.P384 => scheme == SCHEME_ECDSA_SECP384R1_SHA384,
+            CertificateKeyKind.Rsa => algorithm.kind == SignatureKind.RsaPss,
+        };
+        if (!fits) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+        }
+        good = certificate.verifyWith(algorithm, content.view(), signature);
+    }
+    if (!good) {
+        return Err(TlsError.Alert(AlertDescription.DecryptError));
+    }
+    return Ok();
+}
+
+/// Appends a Certificate message with `chain` (none, for a client without a certificate) to `flight` and to
+/// `transcript`.
+fn writeCertificateMessage(
+    flight: borrow mut Writer,
+    transcript: borrow mut Transcript,
+    chain: Slice<Vector<u8>>,
+) -> Result<void, TlsError> {
+    let start = flight.bytes.length;
+    memory(flight.u8(HANDSHAKE_CERTIFICATE))?;
+    let certAt = memory(flight.open(3))?;
+    memory(flight.u8(0))?; // certificate_request_context: empty in the handshake
+    let list = memory(flight.open(3))?;
+    for (der in chain) {
+        let entry = memory(flight.open(3))?;
+        memory(flight.put(der.view()))?;
+        flight.close(entry, 3);
+        memory(flight.u16(0))?; // no extensions
+    }
+    flight.close(list, 3);
+    flight.close(certAt, 3);
+    transcript.update(flight.bytes.view()[start..]);
+    return Ok();
+}
+
+/// Appends the CertificateVerify of `certified` (the server's when `server`) to `flight` and to `transcript`: ECDSA
+/// P-256 with SHA-256 for a key, or the recorded signature in the trace tests.
+fn writeCertificateVerify(
+    flight: borrow mut Writer,
+    transcript: borrow mut Transcript,
+    certified: borrow CertifiedKey,
+    server: bool,
+) -> Result<void, TlsError> {
+    let start = flight.bytes.length;
+    let content = memory(verifyContent(server, transcript.current().view()))?;
+    memory(flight.u8(HANDSHAKE_CERTIFICATE_VERIFY))?;
+    let cvAt = memory(flight.open(3))?;
+    memory(flight.u16(signingScheme(certified)))?;
+    let sig = memory(flight.open(2))?;
+    match (borrow certified.key) {
+        Some(key) => {
+            let raw = key.signSha256(Sha256.of(content.view()));
+            var der = [0u8; 72];
+            let n = P256.signatureToDer(raw[..], mut der[..]) ?? {
+                return Err(TlsError.Alert(AlertDescription.InternalError));
+            };
+            memory(flight.put(der[..n]))?;
+        }
+        null => { memory(flight.put(certified.replaySignature.view()))?; }
+    }
+    flight.close(sig, 2);
+    flight.close(cvAt, 3);
+    transcript.update(flight.bytes.view()[start..]);
+    return Ok();
+}
+
+/// The scheme `certified` signs with: ECDSA P-256 for a key, the recorded one in the trace tests.
+fn signingScheme(certified: borrow CertifiedKey) -> u16 =>
+    if (certified.key.isSome()) SCHEME_ECDSA_SECP256R1_SHA256 else certified.replayScheme;
+
+/// The alert for a refused chain (RFC 8446 §6.2).
+fn chainAlert(e: ChainError) -> AlertDescription => match (e) {
+    ChainError.UnknownIssuer => AlertDescription.UnknownCa,
+    ChainError.Expired => AlertDescription.CertificateExpired,
+    ChainError.NotYetValid => AlertDescription.CertificateExpired,
+    ChainError.BadCertificate(CertificateError.UnsupportedSignature) => AlertDescription.UnsupportedCertificate,
+    ChainError.BadCertificate(CertificateError.UnsupportedKey) => AlertDescription.UnsupportedCertificate,
+    ChainError.OutOfMemory => AlertDescription.InternalError,
+    _ => AlertDescription.BadCertificate,
+};
+
+/// The algorithm of a signature scheme the client verifies in a CertificateVerify: ECDSA with P-256 or P-384, and
+/// RSA-PSS with an rsaEncryption key, its salt the hash's length (§4.2.3). Null for any other.
+fn verifySchemeAlgorithm(scheme: u16) -> SignatureAlgorithm? {
+    if (scheme == SCHEME_ECDSA_SECP256R1_SHA256) {
+        return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: RsaHash.Sha256, salt: 0 };
+    }
+    if (scheme == SCHEME_ECDSA_SECP384R1_SHA384) {
+        return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: RsaHash.Sha384, salt: 0 };
+    }
+    if (scheme == SCHEME_RSA_PSS_RSAE_SHA256) {
+        return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: RsaHash.Sha256, salt: 32 };
+    }
+    if (scheme == SCHEME_RSA_PSS_RSAE_SHA384) {
+        return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: RsaHash.Sha384, salt: 48 };
+    }
+    if (scheme == SCHEME_RSA_PSS_RSAE_SHA512) {
+        return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: RsaHash.Sha512, salt: 64 };
+    }
+    return null;
+}

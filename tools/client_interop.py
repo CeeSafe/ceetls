@@ -48,6 +48,13 @@ def make_certificates(work):
                 "-extfile", "leaf.ext", "-out", name + ".pem", cwd=work)
     openssl("x509", "-req", "-in", "p256.csr", "-CA", "other.pem", "-CAkey", "other.key", "-days", "30",
             "-extfile", "leaf.ext", "-out", "stranger.pem", cwd=work)
+    # A client certificate (P-256, clientAuth).
+    (work / "client.ext").write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+                                     "extendedKeyUsage=clientAuth\n")
+    openssl("req", *keys["p256"], "-nodes", "-subj", "/CN=ceetls interop client", "-keyout", "client.key",
+            "-out", "client.csr", cwd=work)
+    openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "30",
+            "-extfile", "client.ext", "-out", "client.pem", cwd=work)
 
 
 class Server:
@@ -78,10 +85,10 @@ def read_exactly(stream, n):
     return data
 
 
-def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=1):
+def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=1, certificate="", key=""):
     """Runs the client: its exit status and the lines it reported."""
     process = subprocess.Popen([str(TOOL / "out" / "client_interop"), ca, host, suites, groups, alpn,
-                                str(connections)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                str(connections), certificate, key], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE)
     sock = None
     pump = None
@@ -181,6 +188,21 @@ def main():
         try:
             status, lines = run_client(ca, alpn="h2,http/1.1")
             expect("ALPN", status == 0 and len(lines) == 1 and "alpn=http/1.1" in lines[0])
+        finally:
+            server.stop()
+
+        # Client certificates: s_server requires one from the CA (-Verify), and fails without it.
+        server = Server(work, "p256.pem", "p256.key", "-Verify", "1", "-verify_return_error", "-CAfile", "ca.pem")
+        try:
+            status, lines = run_client(ca, certificate=(work / "client.pem").read_text(),
+                                       key=(work / "client.key").read_text())
+            expect("a client certificate", status == 0 and len(lines) == 1 and "certificate=sent" in lines[0])
+            status, lines = run_client(ca, certificate=(work / "client.pem").read_text(),
+                                       key=(work / "client.key").read_text(), connections=2)
+            expect("a client certificate, then resumption",
+                   status == 0 and len(lines) == 2 and "resumed=1" in lines[1])
+            status, lines = run_client(ca)
+            expect("no client certificate refused", status != 0)
         finally:
             server.stop()
 

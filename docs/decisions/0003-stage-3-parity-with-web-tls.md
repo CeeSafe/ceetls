@@ -356,7 +356,6 @@ signing carry the risk.
     - it checks the chain with `TrustStore.verify` and the CertificateVerify (ECDSA P-256 and P-384, RSA-PSS);
     - it takes ALPN, record_size_limit and KeyUpdate;
     - it keeps up to four tickets as sessions, each consumed by the connection that offers it.
-  - A CertificateRequest gets an empty Certificate until client certificates come.
   - RFC 8448 from the client's side:
     - §3, §5 and §7 byte for byte, from its ClientHello on;
     - §4 up to the server's Finished, since §4's client also sends 0-RTT data. Its PSK binder, computed from the
@@ -368,3 +367,24 @@ signing carry the risk.
     - every suite on every group, with RSA-2048, P-256 and P-384 certificates;
     - a HelloRetryRequest, ALPN, an IP address, and resumption;
     - wrong names, an unknown issuer and an expired certificate, all refused.
+- 2026-12-07: client certificates on both sides (§2.6).
+  - The server:
+    - `requireClientCertificates` and `requestClientCertificates` take the roots as PEM;
+    - in a full handshake it sends a CertificateRequest listing the schemes it verifies;
+    - it checks the client's chain (clientAuth) and its CertificateVerify;
+    - a missing certificate gets certificate_required when one is required, and goes on anonymously when one is
+      only requested;
+    - `peerCertificates` gives the chain.
+  - A ticket carries the client's leaf, so a resumption keeps the identity. A ticket from an anonymous connection
+    does not resume where certificates are required.
+  - The client: `setCertificate` (P-256, as the server's keys are until RSA signing in 3b). It answers with it when
+    the server takes ECDSA P-256, and with no certificate otherwise.
+  - Certificate and CertificateVerify handling is shared by the two sides (`src/tls/certificates.cee`).
+  - Tests:
+    - RFC 8448 §6 byte for byte from both sides. The server is given the client's 1024-bit RSA key; the client
+      verifies §6's P-256 server certificate for real.
+    - Against the server: web_tls's client certificate, a missing one (required and requested), one from an
+      unknown issuer, one without clientAuth, and across a resumption.
+    - OpenSSL's `s_server -Verify` takes the client's certificate, also with resumption, and refuses a client
+      without one.
+    - The server against OpenSSL's `s_client -cert` comes with `ceetls_web`'s API, which configures it.
