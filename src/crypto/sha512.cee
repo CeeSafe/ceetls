@@ -1,9 +1,12 @@
-// SHA-384 (FIPS 180-4 §6.5): SHA-512's compression with its own initial value, the digest cut to 48 bytes.
-// Laid out as lib/std's Sha256, and its API the same: `create`, `update`, `finish` (which leaves the state as it
-// was), `of`. Nothing allocates.
+// SHA-384 and SHA-512 (FIPS 180-4 §6.4, §6.5): one compression function, two initial values, and the digest cut
+// to 48 or 64 bytes. Laid out as lib/std's Sha256, and their API the same: `create`, `update`, `finish` (which
+// leaves the state as it was), `of`. Nothing allocates.
 
 /// The size of a SHA-384 digest, in bytes.
 public const SHA384_LENGTH: usize = 48;
+
+/// The size of a SHA-512 digest, in bytes.
+public const SHA512_LENGTH: usize = 64;
 
 /// The size of a SHA-384 (and SHA-512) block, in bytes.
 public const SHA384_BLOCK_LENGTH: usize = 128;
@@ -80,12 +83,19 @@ fn sha512Compress(state: borrow mut [u64; 8], data: Slice<u8>, at: usize) {
     Secret.wipe(mut w);
 }
 
-/// SHA-384 (FIPS 180-4): a 48-byte digest.
-public struct Sha384 {
+/// SHA-512's state, partial block and length: what SHA-384 and SHA-512 share.
+struct Sha512Engine {
     state: [u64; 8];
     block: [u8; 128]; // a partial block of `used` bytes
     used: usize;
     length: u64; // bytes fed, modulo 2^64
+
+    fn starting(state: [u64; 8]) -> Sha512Engine => Sha512Engine {
+        state: state,
+        block: [0u8; 128],
+        used: 0,
+        length: 0,
+    };
 
     /// Its state and partial block set to zero, in a way the C compiler keeps (CeeSafe ADR 0197 §2.2): for a digest
     /// that absorbed a key.
@@ -93,19 +103,8 @@ public struct Sha384 {
         Secret.wipe(mut this);
     }
 
-    /// A digest of no bytes yet.
-    public fn create() -> Sha384 => Sha384 {
-        state: [
-            0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
-            0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
-        ],
-        block: [0u8; 128],
-        used: 0,
-        length: 0,
-    };
-
     /// Feeds `bytes`. Whole blocks are compressed straight from `bytes`; only a partial block is copied.
-    public fn update(borrow mut this, bytes: Slice<u8>) {
+    fn update(borrow mut this, bytes: Slice<u8>) {
         let n = bytes.length;
         var k: usize = 0;
         this.length = this.length.wrappingAdd(n as u64);
@@ -132,9 +131,9 @@ public struct Sha384 {
         }
     }
 
-    /// The digest of the bytes fed so far. It does not change the state: more bytes may be fed after it.
-    public fn finish(borrow this) -> [u8; 48] {
-        var h = Sha384 { state: this.state, block: this.block, used: this.used, length: this.length };
+    /// The first `into.length` bytes (48 or 64) of the digest of the bytes fed so far. The state does not change.
+    fn finishInto(borrow this, into: SliceMut<u8>) {
+        var h = Sha512Engine { state: this.state, block: this.block, used: this.used, length: this.length };
         // 0x80, zeros, and the length in bits as 128 bits: its high 64 bits are the length's top 3 bits.
         var pad = [0u8; 144];
         pad[0] = 0x80;
@@ -142,17 +141,77 @@ public struct Sha384 {
         pad[..].writeBE(zeros, this.length >> 61);
         pad[..].writeBE(zeros + 8, this.length.wrappingMul(8));
         h.update(pad[..zeros + 16]);
-        var digest = [0u8; 48];
-        for (k in 0..6usize) {
-            digest[..].writeBE(8 * k, h.state[k]);
+        for (k in 0..into.length / 8) {
+            into.writeBE(8 * k, h.state[k]);
         }
         h.wipe();
+    }
+}
+
+/// SHA-384 (FIPS 180-4): a 48-byte digest.
+public struct Sha384 {
+    engine: Sha512Engine;
+
+    /// Its state and partial block set to zero: for a digest that absorbed a key.
+    fn wipe(borrow mut this) {
+        this.engine.wipe();
+    }
+
+    /// A digest of no bytes yet.
+    public fn create() -> Sha384 => Sha384 {
+        engine: Sha512Engine.starting([
+            0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+            0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+        ]),
+    };
+
+    /// Feeds `bytes`.
+    public fn update(borrow mut this, bytes: Slice<u8>) {
+        this.engine.update(bytes);
+    }
+
+    /// The digest of the bytes fed so far. It does not change the state: more bytes may be fed after it.
+    public fn finish(borrow this) -> [u8; 48] {
+        var digest = [0u8; 48];
+        this.engine.finishInto(mut digest[..]);
         return digest;
     }
 
     /// The digest of `bytes`, in one call.
     public fn of(bytes: Slice<u8>) -> [u8; 48] {
         var h = Sha384.create();
+        h.update(bytes);
+        return h.finish();
+    }
+}
+
+/// SHA-512 (FIPS 180-4): a 64-byte digest.
+public struct Sha512 {
+    engine: Sha512Engine;
+
+    /// A digest of no bytes yet.
+    public fn create() -> Sha512 => Sha512 {
+        engine: Sha512Engine.starting([
+            0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+            0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+        ]),
+    };
+
+    /// Feeds `bytes`.
+    public fn update(borrow mut this, bytes: Slice<u8>) {
+        this.engine.update(bytes);
+    }
+
+    /// The digest of the bytes fed so far. It does not change the state: more bytes may be fed after it.
+    public fn finish(borrow this) -> [u8; 64] {
+        var digest = [0u8; 64];
+        this.engine.finishInto(mut digest[..]);
+        return digest;
+    }
+
+    /// The digest of `bytes`, in one call.
+    public fn of(bytes: Slice<u8>) -> [u8; 64] {
+        var h = Sha512.create();
         h.update(bytes);
         return h.finish();
     }

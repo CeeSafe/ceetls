@@ -27,6 +27,7 @@ and commit both.
 | Test file | Source |
 |---|---|
 | `sha384_tests.cee` | FIPS 180-4's SHA-384 examples (NIST), the one-million-`a` message; digests at the padding's edges from Python's `hashlib`; RFC 4231 §4.2–4.8 (HMAC-SHA-384) |
+| `sha512_tests.cee` | FIPS 180-4's SHA-512 examples, the one-million-`a` message; digests at the padding's edges from Python's `hashlib` |
 | `hkdf_tests.cee` | RFC 5869 Appendix A.1–A.3; RFC 8448 §3 (the key schedule and HKDF-Expand-Label's `info` bytes) |
 | `chacha20_poly1305_tests.cee` | RFC 8439 §2.5.2, §2.8.2 and every vector of Appendix A (A.1–A.5, Poly1305's edge cases #5–#11 among them), transcribed from the RFC's text by a script and checked against an independent Python model |
 | `x25519_tests.cee` | RFC 7748 §5.2 (its two vectors, and the iterated test to 1 000) and §6.1 (Alice and Bob) |
