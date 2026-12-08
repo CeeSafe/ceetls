@@ -134,8 +134,8 @@ jobs:
   # Slow (half an hour or more), so not on every push to a pull request, where each push would cancel it: on main,
   # and by hand (Actions, "Run workflow") before a merge.
   # The tests take some 40 hours of one core in the interpreter (Wycheproof's RSA-8192 and RSA signing cases, P-384,
-  # DTLS's fuzzer), more than one runner's 4 cores do in any limit: tools/interp_shards.py deals them to 9 shards of
-  # some 20,000 seconds, each 60 to 100 minutes on 4 jobs. One test may take an hour (DTLS's fuzzer, 50 minutes).
+  # DTLS's fuzzer), more than one runner's 4 cores do in any limit: tools/interp_shards.py deals them to 9 shards, each
+  # 40 to 100 minutes on 4 jobs. One test may take an hour (DTLS's fuzzer, 50 minutes).
   interpreted:
     name: tests, interpreted (${{ matrix.shard }}/9)
     if: github.event_name != 'pull_request'
