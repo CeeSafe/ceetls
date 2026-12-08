@@ -1,0 +1,543 @@
+// The bridge fuzzed (ADR 0004 §3, ceetls_quic's half): hostile TLS messages through ngtcp2, the C backend and the
+// exports, into the core. A datagram's bytes cannot be changed usefully, since packet protection drops nearly every
+// change; but an Initial packet's keys come from its destination ID alone (RFC 9001 §5.2). So the fuzz opens a real
+// Initial with rfc9001.cee's helpers, mutates the TLS message its CRYPTO frames carry, and protects it again:
+//   - the server's side: the client's ClientHello, most often inside its quic_transport_parameters, which ngtcp2
+//     decodes through the backend; fed to a fresh server connection;
+//   - the client's side: the server's ServerHello, re-protected for a fresh client's IDs; fed to that client.
+// The invariants: no panic; a connection that took a datagram still answers or fails cleanly (`datagram`, `nextEvent`
+// and `onTimeout` return), and writes no datagram over `quicDatagramSize()`. The first input of each side is the
+// seed unchanged, which must be answered. CEETLS_FUZZ_INPUTS (40 by default) and CEETLS_FUZZ_SEED as in the core's.
+
+import web_core;
+
+struct Rng {
+    state: u64;
+
+    fn seeded(seed: u64) -> Rng => Rng { state: seed ^ 0x9e3779b97f4a7c15 };
+
+    fn next(borrow mut this) -> u64 {
+        var x = this.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        this.state = x;
+        return x.wrappingMul(0x2545f4914f6cdd1d);
+    }
+
+    fn below(borrow mut this, n: usize) -> usize => truncate<usize>(this.next() % (n as u64));
+
+    fn chance(borrow mut this, percent: usize) -> bool => this.below(100) < percent;
+}
+
+fn fuzzSetting(name: StringView, fallback: u64) -> u64 {
+    let text = Environment.variable(name) ?? { return fallback; };
+    var v: u64 = 0;
+    for (b in text.bytes()) {
+        if (b < 48 || b > 57) {
+            return fallback;
+        }
+        v = v * 10 + ((b - 48) as u64);
+    }
+    return v;
+}
+
+/// A QUIC variable-length integer at `at` (RFC 9000 §16): its value and the position after it.
+fn varint(bytes: Slice<u8>, at: usize) -> (u64, usize)? {
+    if (at >= bytes.length) {
+        return null;
+    }
+    let length: usize = 1 << ((bytes[at] >> 6) as usize);
+    if (at + length > bytes.length) {
+        return null;
+    }
+    var v = (bytes[at] & 0x3f) as u64;
+    for (i in 1..length) {
+        v = (v << 8) | (bytes[at + i] as u64);
+    }
+    return Some((v, at + length));
+}
+
+fn putVarint(out: borrow mut Vector<u8>, v: u64) {
+    if (v < 64) {
+        out.push(truncate<u8>(v))!;
+    } else if (v < 16384) {
+        out.push(0x40 | truncate<u8>(v >> 8))!;
+        out.push(truncate<u8>(v))!;
+    } else {
+        out.push(0x80 | truncate<u8>(v >> 24))!;
+        out.push(truncate<u8>(v >> 16))!;
+        out.push(truncate<u8>(v >> 8))!;
+        out.push(truncate<u8>(v))!;
+    }
+}
+
+/// An Initial packet opened: its header up to the Length field, its packet number's length and value, the frames
+/// other than CRYPTO, the CRYPTO data in order, and what followed the packet in its datagram.
+struct OpenedInitial {
+    prefix: Vector<u8>;
+    pnLength: usize;
+    pn: u64;
+    others: Vector<u8>;
+    crypto: Vector<u8>;
+    rest: Vector<u8>;
+    dcid: Vector<u8>;
+}
+
+/// The Initial keys for destination ID `dcid`, the client's or the server's (RFC 9001 §5.2).
+/// Safety: every pointer is a local buffer's, with its length.
+fn initialKeys(dcid: Slice<u8>, client: bool) -> PacketKeys {
+    let salt = hexBytes("38762cf7f55934b34d179ae6a4c80cadccbb7f0a");
+    var initial = Vector<u8>.create();
+    initial.resize(32, 0)!;
+    let r = unsafe { quicHkdfExtract(0, initial.viewMut().ptr, dcid.ptr, dcid.length, salt.view().ptr, salt.length) };
+    if (r != 0) {
+        panic("HKDF-Extract");
+    }
+    let secret = expandLabel(initial.view(), if (client) "client in" else "server in", 32);
+    return packetKeys(secret.view(), 16);
+}
+
+/// The first packet of `datagram`, a version 1 Initial, opened with the keys of `keyDcid` (null: its own destination
+/// ID), or null if it is not one.
+/// Safety: every pointer is a local buffer's.
+fn openInitial(datagram: Slice<u8>, keyDcid: Slice<u8>?, client: bool) -> OpenedInitial? {
+    if (datagram.length < 7 || (datagram[0] & 0xf0) != 0xc0) {
+        return null;
+    }
+    var at: usize = 5;
+    let dcil = datagram[at] as usize;
+    if (at + 1 + dcil >= datagram.length) {
+        return null;
+    }
+    let dcid = datagram[at + 1..at + 1 + dcil];
+    at += 1 + dcil;
+    let scil = datagram[at] as usize;
+    at += 1 + scil;
+    let (tokenLength, afterToken) = varint(datagram, at) ?? { return null; };
+    at = afterToken + truncate<usize>(tokenLength);
+    let lengthAt = at;
+    let (length, pnOffset) = varint(datagram, at) ?? { return null; };
+    let end = pnOffset + truncate<usize>(length);
+    if (end > datagram.length || pnOffset + 20 > end) {
+        return null;
+    }
+    let keys = initialKeys(keyDcid ?? dcid, client);
+    var mask = [0u8; 5];
+    let sample = datagram[pnOffset + 4..pnOffset + 20];
+    if (unsafe { quicHeaderMask(1, keys.hp.view().ptr, sample.ptr, (borrow mut mask[..]).ptr) } != 0) {
+        return null;
+    }
+    let first = datagram[0] ^ (mask[0] & 0x0f);
+    let pnLength = ((first & 3) as usize) + 1;
+    var header = joined(datagram[..pnOffset + pnLength], []);
+    header[0] = first;
+    var pn: u64 = 0;
+    for (i in 0..pnLength) {
+        header[pnOffset + i] ^= mask[1 + i];
+        pn = (pn << 8) | (header[pnOffset + i] as u64);
+    }
+    let payload = opened(1, keys, header.view(), pn, datagram[..end]) ?? { return null; };
+    var others = Vector<u8>.create();
+    var pieces = Vector<CryptoPiece>.create();
+    var p: usize = 0;
+    let frames = payload.view();
+    while (p < frames.length) {
+        let kind = frames[p];
+        if (kind == 0x00) {
+            p += 1; // PADDING, dropped: the new packet is padded again
+        } else if (kind == 0x01) {
+            others.push(1)!;
+            p += 1;
+        } else if (kind == 0x02 || kind == 0x03) {
+            // ACK: largest, delay, range count, first range, the ranges, and ECN counts for 0x03.
+            let start = p;
+            var q = p + 1;
+            var fields: u64 = 4;
+            var k: u64 = 0;
+            var count: u64 = 0;
+            while (k < fields) {
+                let (v, next) = varint(frames, q) ?? { return null; };
+                if (k == 2) {
+                    count = v;
+                    fields += 2 * v;
+                }
+                q = next;
+                k += 1;
+            }
+            if (kind == 0x03) {
+                for (e in 0..3) {
+                    let (_, next) = varint(frames, q) ?? { return null; };
+                    q = next;
+                }
+            }
+            others.extend(frames[start..q])!;
+            p = q;
+        } else if (kind == 0x06) {
+            let (offset, a) = varint(frames, p + 1) ?? { return null; };
+            let (n, b) = varint(frames, a) ?? { return null; };
+            let stop = b + truncate<usize>(n);
+            if (stop > frames.length) {
+                return null;
+            }
+            pieces.push(CryptoPiece { offset: offset, data: joined(frames[b..stop], []) })!;
+            p = stop;
+        } else {
+            return null; // a frame the fuzz does not rebuild
+        }
+    }
+    // The CRYPTO data in order of offset, from 0, without gaps.
+    var crypto = Vector<u8>.create();
+    var progress = true;
+    while (progress) {
+        progress = false;
+        for (piece in pieces.view()) {
+            let offset = truncate<usize>(piece.offset);
+            if (offset <= crypto.length && offset + piece.data.length > crypto.length) {
+                let skip = crypto.length - offset;
+                crypto.extend(piece.data.view()[skip..])!;
+                progress = true;
+            }
+        }
+    }
+    var prefix = joined(datagram[..lengthAt], []);
+    prefix[0] = first; // unprotected: its reserved bits 0
+    return Some(OpenedInitial {
+        prefix: prefix,
+        pnLength: pnLength,
+        pn: pn,
+        others: others,
+        crypto: crypto,
+        rest: joined(datagram[end..], []),
+        dcid: joined(dcid, []),
+    });
+}
+
+/// `o` protected again, with `crypto` for its CRYPTO data, the header `prefix` and keys of `keyDcid`, padded to
+/// 1200 bytes when `pad` (a client's).
+/// Safety: as `openInitial`.
+fn reprotect(
+    o: borrow OpenedInitial,
+    prefix: Slice<u8>,
+    crypto: Slice<u8>,
+    keyDcid: Slice<u8>,
+    client: bool,
+) -> Vector<u8> {
+    var payload = joined(o.others.view(), []);
+    payload.push(0x06)!;
+    putVarint(mut payload, 0);
+    putVarint(mut payload, crypto.length as u64);
+    payload.extend(crypto)!;
+    // A client's Initial datagram is at least 1200 bytes (RFC 9000 §14.1).
+    let overhead = prefix.length + 2 + o.pnLength + 16;
+    if (client && overhead + payload.length < 1200) {
+        payload.resize(1200 - overhead, 0)!;
+    }
+    if (payload.length + o.pnLength < 4) {
+        payload.resize(4 - o.pnLength, 0)!; // the sample needs 4 bytes past the packet number
+    }
+    var header = joined(prefix, []);
+    let length = o.pnLength + payload.length + 16;
+    header.push(0x40 | truncate<u8>(length >> 8))!;
+    header.push(truncate<u8>(length))!;
+    header[0] = (header[0] & 0xfc) | truncate<u8>(o.pnLength - 1);
+    for (i in 0..o.pnLength) {
+        header.push(truncate<u8>(o.pn >> (8 * (o.pnLength - 1 - i))))!;
+    }
+    let keys = initialKeys(keyDcid, client);
+    var packet = protect(1, keys, header.view(), o.pnLength, o.pn, payload.view());
+    packet.extend(o.rest.view())!;
+    return packet;
+}
+
+/// A CRYPTO frame's data and where it starts.
+struct CryptoPiece {
+    offset: u64;
+    data: Vector<u8>;
+}
+
+const FUZZ_INTERESTING: [u8; 8] = [0, 1, 2, 0x7f, 0x80, 0xfe, 0xff, 0x40];
+
+/// Where quic_transport_parameters' body lies in the handshake message `m`, found by its extension type and a
+/// length that fits; or null.
+fn parametersIn(m: Slice<u8>) -> (usize, usize)? {
+    for (i in 0..m.length) {
+        if (i + 4 < m.length && m[i] == 0x00 && m[i + 1] == 0x39) {
+            let n = ((m[i + 2] as usize) << 8) | (m[i + 3] as usize);
+            if (n > 0 && i + 4 + n <= m.length) {
+                return Some((i + 4, i + 4 + n));
+            }
+        }
+    }
+    return null;
+}
+
+/// Sets a handshake message's 24-bit length to what follows its header.
+fn fitHandshake(m: borrow mut Vector<u8>) {
+    if (m.length >= 4) {
+        let n = m.length - 4;
+        m[1] = truncate<u8>(n >> 16);
+        m[2] = truncate<u8>(n >> 8);
+        m[3] = truncate<u8>(n);
+    }
+}
+
+/// One mutation of the handshake message `m`, inside quic_transport_parameters `focus` percent of the time.
+fn mutateMessage(r: borrow mut Rng, m: borrow mut Vector<u8>, focus: usize) {
+    let n = m.length;
+    if (n == 0) {
+        m.push(truncate<u8>(r.next()))!;
+        return;
+    }
+    // The span mutated: the transport parameters, or past the message header, or anywhere.
+    var from: usize = if (n > 4 && r.chance(80)) 4 else 0;
+    var to = n;
+    if (r.chance(focus)) {
+        match (parametersIn(m.view())) {
+            Some(span) => {
+                let (a, b) = span;
+                from = a;
+                to = b;
+            }
+            null => {}
+        }
+    }
+    let kind = r.below(8);
+    let at = from + r.below(to - from);
+    if (kind <= 3) {
+        let b = m[at];
+        m[at] = if (kind == 0) b ^ truncate<u8>(1u32 << truncate<u32>(r.below(8)))
+            else if (kind == 1) truncate<u8>(r.next())
+            else if (kind == 2) FUZZ_INTERESTING[r.below(8)]
+            else b.wrappingAdd(truncate<u8>(r.below(5))).wrappingSub(2);
+    } else if (kind == 4) {
+        m.truncate(at);
+    } else if (kind == 5) {
+        let count = 1 + r.below(if (to - at < 16) to - at else 16);
+        let cut = joined(m.view()[..at], m.view()[at + count..]);
+        m.clear();
+        m.extend(cut.view())!;
+    } else if (kind == 6) {
+        var grown = joined(m.view()[..at], []);
+        for (k in 0..1 + r.below(16)) {
+            grown.push(truncate<u8>(r.next()))!;
+        }
+        grown.extend(m.view()[at..])!;
+        m.clear();
+        m.extend(grown.view())!;
+    } else {
+        // A length byte before the span made to disagree with it.
+        if (from >= 2) {
+            m[from - 1] = m[from - 1].wrappingAdd(truncate<u8>(1 + r.below(3)));
+        }
+    }
+    if (r.chance(70)) {
+        fitHandshake(mut m);
+    }
+}
+
+/// Turns `conn` after a datagram: its datagrams and events drained, its timer run a second later (ngtcp2's clock
+/// never goes back), and drained again. How many datagrams it wrote.
+fn drained(conn: borrow mut QuicConnection, now: u64) -> Result<usize, TestFailure> {
+    var out = Vector<u8>.create();
+    var events = Vector<u8>.create();
+    out.resize(quicDatagramSize(), 0)!;
+    events.resize(quicEventBufferSize(), 0)!;
+    var count: usize = 0;
+    var at = now;
+    for (turn in 0..2) {
+        loop {
+            match (conn.datagram(out.viewMut(), at)) {
+                Ok(Some(d)) => {
+                    Check.isTrue(d.length <= quicDatagramSize(), "a datagram over the size")?;
+                    count += 1;
+                    if (count > 64) {
+                        return Err(TestFailure.create("more than 64 datagrams for one"));
+                    }
+                }
+                _ => { break; }
+            }
+        }
+        loop {
+            match (conn.nextEvent(events.viewMut())) {
+                Ok(Some(_)) => {}
+                _ => { break; }
+            }
+        }
+        if (turn == 0) {
+            at = now + 1000000000;
+            let _ = conn.onTimeout(at);
+        }
+    }
+    return Ok(count);
+}
+
+fn fuzzTls() -> Result<(QuicTls, QuicTls), TestFailure> {
+    let alpn = [Alpn.Http3];
+    let server = ok(QuicTls.serverFromPem(serverPem().bytes(), serverKey().bytes(), alpn[..]), "the server's")?;
+    let client = ok(QuicTls.clientFromPem(caPem().bytes(), alpn[..]), "the client's")?;
+    return Ok((server, client));
+}
+
+/// The client's first datagram.
+fn firstDatagram(c: borrow mut QuicConnection, now: u64) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    out.resize(quicDatagramSize(), 0)!;
+    let d = ok(c.datagram(out.viewMut(), now), "the Initial")? ?? { return Err(TestFailure.create("an Initial")); };
+    out.truncate(d.length);
+    return Ok(out);
+}
+
+/// Mutated ClientHellos to fresh servers: how many were answered.
+fn fuzzServers(
+    server: borrow QuicTls,
+    client: borrow QuicTls,
+    inputs: u64,
+    r: borrow mut Rng,
+) -> Result<u64, TestFailure> {
+    let now: u64 = 1000000000;
+    var c = ok(
+        QuicConnection.client(client, "localhost", clientAddress(), serverAddress(), ok(QuicIds.random(), "IDs")?, now),
+        "the client",
+    )?;
+    let seed = firstDatagram(mut c, now)?;
+    let opened = openInitial(seed.view(), null, true) ?? {
+        return Err(TestFailure.create("the client's Initial opens"));
+    };
+    Check.isTrue(opened.crypto.length > 0 && opened.crypto[0] == 1, "a ClientHello")?;
+    var answered: u64 = 0;
+    for (n in 0..inputs + 1) {
+        var hello = joined(opened.crypto.view(), []);
+        if (n > 0) {
+            for (k in 0..1 + r.below(3)) {
+                mutateMessage(mut r, mut hello, 60);
+            }
+        }
+        let datagram = reprotect(opened, opened.prefix.view(), hello.view(), opened.dcid.view(), true);
+        var s = match (QuicConnection.server(
+            server,
+            datagram.view(),
+            serverAddress(),
+            clientAddress(),
+            ok(QuicIds.random(), "IDs")?,
+            now,
+        )) {
+            Ok(s) => s,
+            Err(_) => { continue; }
+        };
+        let _ = s.feed(clientAddress(), 0, datagram.view(), now);
+        let wrote = drained(mut s, now)?;
+        if (wrote > 0) {
+            answered += 1;
+        }
+        if (n == 0) {
+            Check.isTrue(wrote > 0, "the unchanged ClientHello is answered")?;
+        }
+    }
+    return Ok(answered);
+}
+
+/// The long header prefix of a server's Initial to the client whose first datagram is `hello`: version 1, its
+/// source ID as the destination, `serverId` as the source, no token.
+fn serverPrefix(hello: Slice<u8>, serverId: Slice<u8>) -> Vector<u8> {
+    let dcil = hello[5] as usize;
+    let scil = hello[6 + dcil] as usize;
+    let clientScid = hello[7 + dcil..7 + dcil + scil];
+    var p = Vector<u8>.create();
+    p.extend([0xc0u8, 0, 0, 0, 1][..])!;
+    p.push(truncate<u8>(clientScid.length))!;
+    p.extend(clientScid)!;
+    p.push(truncate<u8>(serverId.length))!;
+    p.extend(serverId)!;
+    p.push(0)!; // the token's length
+    return p;
+}
+
+/// Mutated ServerHellos to fresh clients: how many the clients took without failing.
+fn fuzzClients(
+    server: borrow QuicTls,
+    client: borrow QuicTls,
+    inputs: u64,
+    r: borrow mut Rng,
+) -> Result<u64, TestFailure> {
+    let now: u64 = 1000000000;
+    // The seed: a real server's first datagram to a real client, its Initial opened.
+    var c = ok(
+        QuicConnection.client(client, "localhost", clientAddress(), serverAddress(), ok(QuicIds.random(), "IDs")?, now),
+        "the client",
+    )?;
+    let hello = firstDatagram(mut c, now)?;
+    var s = ok(
+        QuicConnection.server(
+            server,
+            hello.view(),
+            serverAddress(),
+            clientAddress(),
+            ok(QuicIds.random(), "IDs")?,
+            now,
+        ),
+        "the server",
+    )?;
+    ok(s.feed(clientAddress(), 0, hello.view(), now), "the server's read")?;
+    let reply = firstDatagram(mut s, now)?;
+    let clientDcid = hello.view()[6..6 + (hello[5] as usize)];
+    let opened = openInitial(
+        reply.view(),
+        Some(clientDcid),
+        false,
+    ) ?? { return Err(TestFailure.create("the server's Initial opens")); };
+    Check.isTrue(opened.crypto.length > 0 && opened.crypto[0] == 2, "a ServerHello")?;
+    let serverId = opened.prefix.view()[7 + (opened.prefix[5] as usize)..opened.prefix.length - 1];
+    var took: u64 = 0;
+    for (n in 0..inputs + 1) {
+        var message = joined(opened.crypto.view(), []);
+        if (n > 0) {
+            for (k in 0..1 + r.below(3)) {
+                mutateMessage(mut r, mut message, 0);
+            }
+        }
+        // A fresh client; the reply re-protected for its IDs. Its key share differs from the seed's, so its
+        // Handshake packets (`rest`) do not open: the ServerHello is what it reads.
+        var fresh = ok(
+            QuicConnection.client(
+                client,
+                "localhost",
+                clientAddress(),
+                serverAddress(),
+                ok(QuicIds.random(), "IDs")?,
+                now,
+            ),
+            "a client",
+        )?;
+        let first = firstDatagram(mut fresh, now)?;
+        let prefix = serverPrefix(first.view(), serverId);
+        let dcid = first.view()[6..6 + (first[5] as usize)];
+        let datagram = reprotect(opened, prefix.view(), message.view(), dcid, false);
+        let fed = fresh.feed(serverAddress(), 0, datagram.view(), now).isOk();
+        if (fed) {
+            took += 1;
+        }
+        if (n == 0) {
+            Check.isTrue(fed, "the unchanged ServerHello is taken")?;
+        }
+        let _ = drained(mut fresh, now)?;
+    }
+    return Ok(took);
+}
+
+@test
+fn fuzzBridge() -> Result<void, TestFailure> {
+    Check.isTrue(QuicLibrary.initialise(), "qs_init")?;
+    let inputs = fuzzSetting("CEETLS_FUZZ_INPUTS", 40);
+    var r = Rng.seeded(fuzzSetting("CEETLS_FUZZ_SEED", 1));
+    let (server, client) = fuzzTls()?;
+    let servers = fuzzServers(server, client, inputs, mut r)?;
+    let clients = fuzzClients(server, client, inputs, mut r)?;
+    Console.write("quic bridge fuzz: inputs per side ");
+    Console.writeLine(inputs);
+    Console.write("quic bridge fuzz: ClientHellos answered ");
+    Console.writeLine(servers);
+    Console.write("quic bridge fuzz: ServerHellos taken ");
+    Console.writeLine(clients);
+    return Ok();
+}

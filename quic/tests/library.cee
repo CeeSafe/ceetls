@@ -1,0 +1,9 @@
+// The vendored library links and answers (Web ADR 0014 §4, stage 1): ngtcp2's release number (1.26.0,
+// upstream/README.md), and the initialisation, which ceetls does not need.
+
+@test
+fn ngtcp2_is_the_vendored_release() -> Result<void, TestFailure> =>
+    Check.equalU64(0x011a00, QuicLibrary.ngtcp2Version() as u64);
+
+@test
+fn the_library_initialises() -> Result<void, TestFailure> => Check.isTrue(QuicLibrary.initialise(), "qs_init");

@@ -1,0 +1,437 @@
+// QUIC's TLS (RFC 9001, src/tls/quic.cee): the client against the server in QUIC's mode, with web_tls's test
+// certificates. The handshake's bytes move per level; each side gives its traffic secrets, and the two sides' secrets
+// for one direction agree; the transport parameters cross; ALPN is required; tickets resume; and what QUIC removes
+// (records, compatibility mode, KeyUpdate) is refused.
+
+/// A QUIC client and server to run against each other.
+struct QuicPair {
+    client: ClientConnection;
+    server: ServerConnection;
+}
+
+const QUIC_CLIENT_PARAMETERS: [u8; 6] = [0x04, 0x04, 0x80, 0x10, 0x00, 0x00];
+const QUIC_SERVER_PARAMETERS: [u8; 8] = [0x00, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x00];
+
+fn quicTestLevel(i: usize) -> QuicLevel {
+    if (i == 0) {
+        return QuicLevel.Initial;
+    }
+    if (i == 1) {
+        return QuicLevel.EarlyData;
+    }
+    if (i == 2) {
+        return QuicLevel.Handshake;
+    }
+    return QuicLevel.Application;
+}
+
+/// A server with web_tls's certificate, offering `alpn` (none when empty).
+fn quicServerConfig(alpn: StringView) -> Result<Arc<ServerConfig>, AllocError> {
+    var s = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(c) => c,
+        Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the server's certificate"); }
+    };
+    if (alpn.length > 0) {
+        let _ = s.setAlpn([alpn][..])?;
+    }
+    return Arc.create(s);
+}
+
+/// A client that trusts web_tls's test CA and offers h3.
+fn quicClientConfig() -> Result<Arc<ClientConfig>, AllocError> {
+    var c = webClientConfig()?;
+    let _ = c.setAlpn(["h3"][..])?;
+    return Arc.create(c);
+}
+
+fn quicPair(
+    client: Arc<ClientConfig>,
+    session: TlsSession?,
+    server: Arc<ServerConfig>,
+) -> Result<QuicPair, AllocError> {
+    let c = match (ClientConnection.createQuic(client, "localhost", session, QUIC_CLIENT_PARAMETERS[..])) {
+        Ok(c) => c,
+        Err(TlsError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("no client"); }
+    };
+    let s = ServerConnection.createQuic(server, QUIC_SERVER_PARAMETERS[..])?;
+    return Ok(QuicPair { client: c, server: s });
+}
+
+/// Moves the handshake's bytes level by level, each side's to the other, until neither has any; false if a side
+/// refused its input.
+fn quicPumped(p: borrow mut QuicPair) -> bool {
+    var moved = true;
+    while (moved) {
+        moved = false;
+        for (i in 0..4) {
+            let level = quicTestLevel(i);
+            let out = p.client.takeHandshake(level);
+            if (out.length > 0) {
+                moved = true;
+                if (p.server.feedHandshake(level, out.view()).isErr()) {
+                    return false;
+                }
+            }
+            let back = p.server.takeHandshake(level);
+            if (back.length > 0) {
+                moved = true;
+                if (p.client.feedHandshake(level, back.view()).isErr()) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/// The secrets a side gave, by slot: the level's index times two, plus one for a write secret; and how many.
+struct QuicSecrets {
+    slots: Vector<Vector<u8>>;
+    count: usize;
+    order: Vector<usize>;
+}
+
+fn quicSecretSlots() -> Result<QuicSecrets, AllocError> {
+    var s = QuicSecrets { slots: Vector<Vector<u8>>.create(), count: 0, order: Vector<usize>.create() };
+    for (i in 0..8) {
+        s.slots.push(Vector<u8>.create())?;
+    }
+    return Ok(s);
+}
+
+fn quicKeep(into: borrow mut QuicSecrets, secret: QuicSecret) -> Result<void, AllocError> {
+    let slot = quicLevelIndex(secret.level) * 2 + (if (secret.write) 1usize else 0usize);
+    into.slots[slot].clear();
+    into.slots[slot].extend(secret.secret.view())?;
+    into.count += 1;
+    return into.order.push(slot);
+}
+
+fn clientQuicSecrets(c: borrow mut ClientConnection) -> Result<QuicSecrets, AllocError> {
+    var s = quicSecretSlots()?;
+    while (true) {
+        let secret = c.takeQuicSecret() ?? { break; };
+        quicKeep(mut s, secret)?;
+    }
+    return Ok(s);
+}
+
+fn serverQuicSecrets(c: borrow mut ServerConnection) -> Result<QuicSecrets, AllocError> {
+    var s = quicSecretSlots()?;
+    while (true) {
+        let secret = c.takeQuicSecret() ?? { break; };
+        quicKeep(mut s, secret)?;
+    }
+    return Ok(s);
+}
+
+fn quicFailedWith(e: TlsError?, a: AlertDescription) -> bool => match (e) {
+    Some(TlsError.Alert(got)) => alertCode(got) == alertCode(a),
+    _ => false,
+};
+
+@test
+fn quicHandshake() -> Result<void, TestFailure> {
+    var p = quicPair(quicClientConfig()!, null, quicServerConfig("h3")!)!;
+    Check.isTrue(p.client.pendingHandshake(QuicLevel.Initial) > 0, "the ClientHello waits at the Initial level")?;
+    Check.isTrue(quicPumped(mut p), "the handshake")?;
+    Check.isTrue(p.client.isHandshakeDone(), "the client is done")?;
+    Check.isTrue(p.server.isHandshakeDone(), "the server is done")?;
+    Check.equalBytes(p.client.alpn(), "h3".bytes())?;
+    Check.equalBytes(p.server.alpn(), "h3".bytes())?;
+    Check.equalBytes(p.server.peerTransportParameters(), QUIC_CLIENT_PARAMETERS[..])?;
+    Check.equalBytes(p.client.peerTransportParameters(), QUIC_SERVER_PARAMETERS[..])?;
+    // No records either way.
+    Check.isTrue(p.client.pendingOutput() == 0 && p.server.pendingOutput() == 0, "no TLS records")?;
+
+    // Four secrets a side, in the order QUIC needs them: Handshake both ways, then 1-RTT.
+    let client = clientQuicSecrets(mut p.client)!;
+    let server = serverQuicSecrets(mut p.server)!;
+    Check.isTrue(client.count == 4 && server.count == 4, "four secrets a side")?;
+    Check.isTrue(
+        client.order[0] == 4 && client.order[1] == 5 && client.order[2] == 6 && client.order[3] == 7,
+        "the client's order: Handshake read and write, 1-RTT read and write",
+    )?;
+    Check.isTrue(
+        server.order[0] == 5 && server.order[1] == 4 && server.order[2] == 7 && server.order[3] == 6,
+        "the server's order: Handshake write and read, 1-RTT write and read",
+    )?;
+    for (level in 2usize..4) {
+        let read: usize = level * 2;
+        let write = read + 1;
+        Check.isTrue(client.slots[write].length == 32, "a SHA-256 secret")?;
+        Check.equalBytes(client.slots[write].view(), server.slots[read].view())?;
+        Check.equalBytes(client.slots[read].view(), server.slots[write].view())?;
+    }
+    Check.isTrue(client.slots[4].view() != client.slots[6].view(), "Handshake and 1-RTT secrets differ")?;
+    Check.isTrue(client.slots[0].length == 0 && client.slots[2].length == 0, "no Initial or 0-RTT secret")?;
+
+    // The ticket came at the 1-RTT level; nothing is left.
+    Check.isTrue(p.client.takeSession().isSome(), "a session from the server's ticket")?;
+    for (i in 0..4) {
+        Check.isTrue(p.client.pendingHandshake(quicTestLevel(i)) == 0, "nothing left from the client")?;
+        Check.isTrue(p.server.pendingHandshake(quicTestLevel(i)) == 0, "nothing left from the server")?;
+    }
+    // No application data through TLS in QUIC.
+    Check.isTrue(p.client.write("x".bytes()).isErr() && p.server.write("x".bytes()).isErr(), "no TLS data")?;
+    return Ok();
+}
+
+@test
+fn quicResumption() -> Result<void, TestFailure> {
+    let client = quicClientConfig()!;
+    let server = quicServerConfig("h3")!;
+    var first = quicPair(client.clone(), null, server.clone())!;
+    Check.isTrue(quicPumped(mut first), "the first handshake")?;
+    let session = first.client.takeSession() ?? { return Check.fail("no session"); };
+    var second = quicPair(client, session, server)!;
+    Check.isTrue(quicPumped(mut second), "the second handshake")?;
+    Check.isTrue(second.client.resumed() && second.server.resumed(), "resumed with the ticket")?;
+    Check.equalBytes(second.client.peerTransportParameters(), QUIC_SERVER_PARAMETERS[..])?;
+    let secrets = clientQuicSecrets(mut second.client)!;
+    return Check.isTrue(secrets.count == 4, "four secrets after a resumption");
+}
+
+@test
+fn quicRequiresAlpn() -> Result<void, TestFailure> {
+    // A server without ALPN, and one without h3: no_application_protocol, even where TCP would go on.
+    var none = quicPair(quicClientConfig()!, null, quicServerConfig("")!)!;
+    Check.isTrue(!quicPumped(mut none), "refused")?;
+    Check.isTrue(quicFailedWith(none.server.error(), AlertDescription.NoApplicationProtocol), "no ALPN")?;
+    var other = quicPair(quicClientConfig()!, null, quicServerConfig("h2")!)!;
+    Check.isTrue(!quicPumped(mut other), "refused")?;
+    Check.isTrue(quicFailedWith(other.server.error(), AlertDescription.NoApplicationProtocol), "no common ALPN")?;
+    // A client configuration without ALPN cannot start.
+    let plain = Arc.create(webClientConfig()!)!;
+    let refused = match (ClientConnection.createQuic(plain, "localhost", null, QUIC_CLIENT_PARAMETERS[..])) {
+        Ok(_) => false,
+        Err(e) => quicFailedWith(Some(e), AlertDescription.NoApplicationProtocol),
+    };
+    return Check.isTrue(refused, "a QUIC client needs ALPN");
+}
+
+/// A TCP client's ClientHello, without its record header: what a client that is not QUIC's would send.
+fn tcpHello(compatibility: bool) -> Result<Vector<u8>, AllocError> {
+    var c = webClientConfig()?;
+    let _ = c.setAlpn(["h3"][..])?;
+    c.setCompatibilityMode(compatibility);
+    let client = match (ClientConnection.create(Arc.create(c)?, "localhost", null)) {
+        Ok(client) => client,
+        Err(_) => { return Err(AllocError.OutOfMemory); }
+    };
+    var conn = client;
+    var record = Vector<u8>.withCapacity(conn.pendingOutput())?;
+    var buffer = [0u8; 4096];
+    while (conn.pendingOutput() > 0) {
+        let n = conn.takeOutput(mut buffer[..]);
+        record.extend(buffer[..n])?;
+    }
+    var hello = Vector<u8>.create();
+    hello.extend(record.view()[5..])?;
+    return Ok(hello);
+}
+
+@test
+fn quicRefusals() -> Result<void, TestFailure> {
+    let server = quicServerConfig("h3")!;
+    // A ClientHello without quic_transport_parameters: missing_extension (RFC 9001 §8.2).
+    var missing = ServerConnection.createQuic(server.clone(), QUIC_SERVER_PARAMETERS[..])!;
+    let plain = tcpHello(false)!;
+    Check.isTrue(missing.feedHandshake(QuicLevel.Initial, plain.view()).isErr(), "refused")?;
+    Check.isTrue(quicFailedWith(missing.error(), AlertDescription.MissingExtension), "missing_extension")?;
+    Check.isTrue(missing.pendingOutput() == 0, "no alert record")?;
+    // Compatibility mode's session ID: illegal_parameter (§8.4).
+    var compatible = ServerConnection.createQuic(server.clone(), QUIC_SERVER_PARAMETERS[..])!;
+    let withId = tcpHello(true)!;
+    Check.isTrue(compatible.feedHandshake(QuicLevel.Initial, withId.view()).isErr(), "refused")?;
+    Check.isTrue(quicFailedWith(compatible.error(), AlertDescription.IllegalParameter), "illegal_parameter")?;
+    // The ClientHello at the Handshake level: unexpected_message.
+    var p = quicPair(quicClientConfig()!, null, server.clone())!;
+    let hello = p.client.takeHandshake(QuicLevel.Initial);
+    Check.isTrue(p.server.feedHandshake(QuicLevel.Handshake, hello.view()).isErr(), "refused")?;
+    Check.isTrue(quicFailedWith(p.server.error(), AlertDescription.UnexpectedMessage), "the wrong level")?;
+    // A KeyUpdate after the handshake: unexpected_message (§6). And a connection in QUIC's mode takes no records.
+    var q = quicPair(quicClientConfig()!, null, server)!;
+    Check.isTrue(quicPumped(mut q), "the handshake")?;
+    Check.isTrue(q.client.feed([22u8, 3, 3, 0, 0][..]).isErr(), "no records in QUIC's mode")?;
+    let update = [24u8, 0, 0, 1, 0];
+    Check.isTrue(q.server.feedHandshake(QuicLevel.Application, update[..]).isErr(), "refused")?;
+    return Check.isTrue(quicFailedWith(q.server.error(), AlertDescription.UnexpectedMessage), "no KeyUpdate");
+}
+
+@test
+fn quicHelloRetry() -> Result<void, TestFailure> {
+    // The client shares secp256r1 only; the server takes x25519 only, which the client lists: a HelloRetryRequest,
+    // and both ClientHellos at the Initial level.
+    var c = webClientConfig()!;
+    let _ = c.setAlpn(["h3"][..])!;
+    c.shareGroups.clear();
+    c.shareGroups.push(GROUP_SECP256R1)!;
+    var s = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(s) => s,
+        Err(_) => { return Check.fail("the server's certificate"); }
+    };
+    let _ = s.setAlpn(["h3"][..])!;
+    s.groups.clear();
+    s.groups.push(GROUP_X25519)!;
+    var p = quicPair(Arc.create(c)!, null, Arc.create(s)!)!;
+    Check.isTrue(quicPumped(mut p), "the handshake after a HelloRetryRequest")?;
+    Check.isTrue(p.client.isHandshakeDone() && p.server.isHandshakeDone(), "both done")?;
+    Check.isTrue(p.client.retried, "a HelloRetryRequest came")?;
+    let client = clientQuicSecrets(mut p.client)!;
+    let server = serverQuicSecrets(mut p.server)!;
+    Check.isTrue(client.count == 4 && server.count == 4, "four secrets a side")?;
+    return Check.equalBytes(client.slots[7].view(), server.slots[6].view());
+}
+
+/// A server with 0-RTT on, offering h3, at a fixed time.
+fn earlyServerConfig() -> Result<ServerConfig, AllocError> {
+    var s = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(c) => c,
+        Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the server's certificate"); }
+    };
+    let _ = s.setAlpn(["h3"][..])?;
+    s.setQuicEarlyData(true)?;
+    s.clockMillis = 1800000000000;
+    return Ok(s);
+}
+
+fn earlyClientConfig() -> Result<Arc<ClientConfig>, AllocError> {
+    var c = webClientConfig()?;
+    let _ = c.setAlpn(["h3"][..])?;
+    c.setQuicEarlyData(true);
+    return Arc.create(c);
+}
+
+/// A first handshake with `server`, for its session.
+fn earlySession(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> Result<TlsSession, TestFailure> {
+    var first = quicPair(client, null, server)!;
+    Check.isTrue(quicPumped(mut first), "the first handshake")?;
+    Check.isTrue(!first.server.earlyDataAccepted(), "no early data without a ticket")?;
+    let session = first.client.takeSession();
+    Check.isTrue(session.isSome(), "a session")?;
+    return Ok(session ?? { panic("a session"); });
+}
+
+/// A resumption with `session` against `server`: whether the server took the early data, after checking that the
+/// handshake completed, resumed, and that both sides agree.
+fn earlyResumed(
+    client: Arc<ClientConfig>,
+    session: TlsSession,
+    server: Arc<ServerConfig>,
+    context: StringView,
+) -> Result<bool, TestFailure> {
+    var p = quicPair(client, session, server)!;
+    p.server.setEarlyDataContext(context.bytes())!;
+    Check.isTrue(p.client.earlyDataOffered(), "0-RTT offered")?;
+    Check.isTrue(quicPumped(mut p), "the resumption")?;
+    Check.isTrue(p.client.isHandshakeDone() && p.server.isHandshakeDone() && p.server.resumed(), "resumed")?;
+    Check.isTrue(p.client.earlyDataAccepted() == p.server.earlyDataAccepted(), "both sides agree")?;
+    return Ok(p.server.earlyDataAccepted());
+}
+
+@test
+fn quicEarlyData() -> Result<void, TestFailure> {
+    let client = earlyClientConfig()!;
+    let server = Arc.create(earlyServerConfig()!)!;
+    let session = earlySession(client.clone(), server.clone())?;
+    Check.isTrue(session.allowsEarlyData(), "the ticket allows 0-RTT")?;
+    Check.equalBytes(session.transportParameters(), QUIC_SERVER_PARAMETERS[..])?;
+
+    var p = quicPair(client, session, server)!;
+    // The 0-RTT secret comes with the ClientHello, before any answer.
+    Check.isTrue(p.client.earlyDataOffered(), "offered")?;
+    let early = p.client.takeQuicSecret() ?? { return Check.fail("no 0-RTT secret"); };
+    Check.isTrue(quicLevelIndex(early.level) == 1 && early.write, "the EarlyData level's write secret")?;
+    Check.isTrue(quicPumped(mut p), "the resumption")?;
+    Check.isTrue(p.server.earlyDataAccepted() && p.client.earlyDataAccepted(), "accepted")?;
+    Check.isTrue(p.client.resumed() && p.server.resumed(), "resumed")?;
+    let theirs = serverQuicSecrets(mut p.server)!;
+    Check.isTrue(theirs.count == 5 && theirs.order[0] == 2, "the server reads 0-RTT first")?;
+    Check.equalBytes(theirs.slots[2].view(), early.secret.view())?;
+    let mine = clientQuicSecrets(mut p.client)!;
+    Check.isTrue(mine.count == 4, "then the client's usual four")?;
+    Check.equalBytes(mine.slots[7].view(), theirs.slots[6].view())?;
+    // The new ticket allows 0-RTT again.
+    let next = p.client.takeSession() ?? { return Check.fail("no new session"); };
+    return Check.isTrue(next.allowsEarlyData(), "the next ticket allows 0-RTT");
+}
+
+@test
+fn quicEarlyDataRefusals() -> Result<void, TestFailure> {
+    let client = earlyClientConfig()!;
+    let config = earlyServerConfig()!;
+    let server = Arc.create(config.copy()!)!;
+    let session = earlySession(client.clone(), server.clone())?;
+
+    // A replay: the ticket's early data is taken once, by this configuration and its copies (RFC 8446 §8.2).
+    Check.isTrue(earlyResumed(client.clone(), session.copy()!, server.clone(), "")?, "the first use")?;
+    Check.isTrue(!earlyResumed(client.clone(), session.copy()!, server.clone(), "")?, "a replay")?;
+    let copied = Arc.create(config.copy()!)!;
+    Check.isTrue(!earlyResumed(client.clone(), session.copy()!, copied, "")?, "a replay to a copy")?;
+
+    // Each of these refuses 0-RTT, and resumes.
+    let fresh = earlySession(client.clone(), server.clone())?;
+    // Another early data context (RFC 9001 §4.6.2).
+    Check.isTrue(!earlyResumed(client.clone(), fresh.copy()!, server.clone(), "other")?, "another context")?;
+    // A server with 0-RTT off.
+    var off = config.copy()!;
+    off.setQuicEarlyData(false)!;
+    Check.isTrue(!earlyResumed(client.clone(), fresh.copy()!, Arc.create(off)!, "")?, "0-RTT off")?;
+    // A ClientHello 20 seconds older than the client says: not fresh (§8.3).
+    var later = config.copy()!;
+    later.clockMillis += 20000;
+    Check.isTrue(!earlyResumed(client.clone(), fresh.copy()!, Arc.create(later)!, "")?, "not fresh")?;
+    // A HelloRetryRequest: no early data in the second ClientHello (§4.1.2).
+    var retrying = config.copy()!;
+    retrying.groups.clear();
+    retrying.groups.push(GROUP_X25519)!;
+    var sharing = webClientConfig()!;
+    let _ = sharing.setAlpn(["h3"][..])!;
+    sharing.setQuicEarlyData(true);
+    sharing.shareGroups.clear();
+    sharing.shareGroups.push(GROUP_SECP256R1)!;
+    Check.isTrue(!earlyResumed(Arc.create(sharing)!, fresh.copy()!, Arc.create(retrying)!, "")?, "a retry")?;
+    // And with everything right, accepted.
+    Check.isTrue(earlyResumed(client.clone(), fresh, server, "")?, "accepted")?;
+
+    // A client with 0-RTT off does not offer it.
+    var plain = webClientConfig()!;
+    let _ = plain.setAlpn(["h3"][..])!;
+    let other = earlySession(client, Arc.create(earlyServerConfig()!)!)?;
+    let p = quicPair(Arc.create(plain)!, other, Arc.create(earlyServerConfig()!)!)!;
+    return Check.isTrue(!p.client.earlyDataOffered(), "not offered");
+}
+
+@test
+fn quicSessionBytes() -> Result<void, TestFailure> {
+    // A session kept as bytes resumes, with 0-RTT, from a copied client configuration.
+    let client = earlyClientConfig()!;
+    let server = Arc.create(earlyServerConfig()!)!;
+    let session = earlySession(client.clone(), server.clone())?;
+    let bytes = session.encode()!;
+    let back = TlsSession.decode(bytes.view())! ?? { return Check.fail("the bytes did not decode"); };
+    Check.isTrue(back.allowsEarlyData(), "0-RTT kept")?;
+    Check.equalBytes(back.transportParameters(), QUIC_SERVER_PARAMETERS[..])?;
+    Check.equalBytes(back.alpn(), "h3".bytes())?;
+    Check.equalBytes(back.encode()!.view(), bytes.view())?;
+    let copied = Arc.create(client.get().copy()!)!;
+    var p = quicPair(copied, back, server)!;
+    let early = p.client.takeQuicSecret() ?? { return Check.fail("no 0-RTT secret"); };
+    Check.isTrue(match (early.suite) { CipherSuite.Aes128GcmSha256 => true, _ => false }, "the session's suite")?;
+    Check.isTrue(quicPumped(mut p), "the resumption")?;
+    Check.isTrue(p.server.resumed() && p.server.earlyDataAccepted(), "resumed with 0-RTT")?;
+
+    // What `encode` did not write: nothing, a cut, another version, a byte more.
+    Check.isTrue(TlsSession.decode([][..])!.isNull(), "empty")?;
+    Check.isTrue(TlsSession.decode(bytes.view()[..bytes.length - 1])!.isNull(), "cut")?;
+    var other = copyBytes(bytes.view())!;
+    other[0] = 2;
+    Check.isTrue(TlsSession.decode(other.view())!.isNull(), "another version")?;
+    var longer = copyBytes(bytes.view())!;
+    longer.push(0)!;
+    return Check.isTrue(TlsSession.decode(longer.view())!.isNull(), "a byte more");
+}

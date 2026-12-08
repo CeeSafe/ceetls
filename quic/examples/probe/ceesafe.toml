@@ -1,0 +1,10 @@
+[package]
+name = "probe"
+version = "0.1.0"
+kind = "executable"
+ceesafec = ">=0.95.68"
+
+[dependencies]
+ceetls_quic = { path = "../.." }
+ceetls_web = { path = "../../../web" }
+web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "ceb684c", dir = "packages/web_core" }

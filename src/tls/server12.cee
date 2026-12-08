@@ -599,6 +599,8 @@ fn sendServerFinished12(s: borrow mut ServerConnection) -> Result<void, TlsError
             serverName: name,
             peerCertificate: if (s.clientChain.length > 0) memory(copyBytes(s.clientChain[0].view()))?
                 else Vector<u8>.create(),
+            earlyData: false,
+            context: Vector<u8>.create(),
         };
         var sealNonce = [0u8; 12];
         if (!s.entropy.fill(mut sealNonce[..])) {

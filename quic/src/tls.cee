@@ -1,0 +1,557 @@
+// ceetls as ngtcp2's crypto backend (ADR 0004 §2.4): the leaf exports `c/ceetls_crypto.c` calls, and the connections'
+// TLS entries.
+//
+// The exports are leaves: each takes byte buffers, does cryptography or one TLS step, and returns, without calling C,
+// so ngtcp2 is never re-entered. The C makes the ngtcp2 calls itself (submitting handshake bytes, installing keys).
+// Pointers are the C side's, valid for the call only; nothing here keeps one.
+//
+// A connection's TLS is an entry on the heap, which its `QuicConnection` owns. Its ID is its address
+// (`Box.intoRaw`), which the C keeps in ngtcp2's native handle and passes back. The CeeSafe side makes the entry
+// before it makes the ngtcp2 connection, and frees it after freeing that (`removeTls`). Only the thread working the
+// connection reaches it: through the C, during one of the connection's calls, or from one of its queries. There is no
+// shared table, and so no lock: a static `Mutex` allocates its lock at first use and panics if it cannot.
+import ceetls;
+
+/// One connection's TLS: its configuration until the C starts it with the transport parameters (ngtcp2 gives them
+/// only then), then the connection.
+struct QuicTlsEntry {
+    serverConfig: Arc<ServerConfig>?;
+    clientConfig: Arc<ClientConfig>?;
+    host: Vector<u8>;
+    session: TlsSession?;
+    earlyContext: Vector<u8>;
+    server: ServerConnection?;
+    client: ClientConnection?;
+    /// A client's most recent session from the server's tickets, which `ticketSession` gives copies of.
+    latest: TlsSession?;
+    /// The key log's path (`TlsConfig.writeKeyLog`), empty for none.
+    keyLog: Vector<u8>;
+}
+
+/// The entry whose ID is `id`, or null for 0, for `Ptr.toBorrowMut`: an ID is an entry's address from `added`, valid until `removeTls`, and only the thread working its
+/// connection uses it (see the top of this file), so no other reference to the entry is live.
+fn find(id: u64) -> (*mut QuicTlsEntry)? {
+    if (id == 0) {
+        return null;
+    }
+    return Some((checkedTruncate<usize>(id) ?? { return null; }) as *mut QuicTlsEntry);
+}
+
+/// The entry on the heap: its ID, its address.
+fn added(entry: QuicTlsEntry) -> Result<u64, AllocError> {
+    let raw = Box.intoRaw(Box.create(entry)?);
+    return Ok(raw as usize as u64);
+}
+
+fn entryOf(
+    server: Arc<ServerConfig>?,
+    client: Arc<ClientConfig>?,
+    host: Slice<u8>,
+    context: Slice<u8>,
+) -> Result<QuicTlsEntry, AllocError> {
+    var h = Vector<u8>.create();
+    h.extend(host)?;
+    var c = Vector<u8>.create();
+    c.extend(context)?;
+    return Ok(QuicTlsEntry {
+        serverConfig: server,
+        clientConfig: client,
+        host: h,
+        session: null,
+        earlyContext: c,
+        server: null,
+        client: null,
+        latest: null,
+        keyLog: Vector<u8>.create(),
+    });
+}
+
+/// A server connection's TLS with `config`, whose 0-RTT tickets are bound to `earlyContext`, writing its secrets to
+/// the key log at `keyLog` (none when empty): its ID.
+fn addServerTls(config: Arc<ServerConfig>, earlyContext: Slice<u8>, keyLog: Slice<u8>) -> Result<u64, AllocError> {
+    var e = entryOf(Some(config), null, [], earlyContext)?;
+    e.keyLog.extend(keyLog)?;
+    return added(e);
+}
+
+/// A client connection's TLS to `host` with `config`, as `addServerTls`: its ID.
+fn addClientTls(config: Arc<ClientConfig>, host: Slice<u8>, keyLog: Slice<u8>) -> Result<u64, AllocError> {
+    var e = entryOf(null, Some(config), host, [])?;
+    e.keyLog.extend(keyLog)?;
+    return added(e);
+}
+
+/// Appends the secrets a TLS step made to the entry's key log, if it has one, as ceetls_web's connections do. This
+/// blocks on the file inside the step, as OpenSSL's key log callback did for web_quic: it is for debugging only.
+/// Lines that cannot be written are lost.
+fn logKeys(e: borrow mut QuicTlsEntry) {
+    if (e.keyLog.length == 0) {
+        return;
+    }
+    var lines = Vector<u8>.create();
+    let taken = match (borrow mut e.server) {
+        Some(s) => s.takeKeyLog(mut lines),
+        null => match (borrow mut e.client) {
+            Some(c) => c.takeKeyLog(mut lines),
+            null => Ok(),
+        },
+    };
+    if (taken.isErr() || lines.length == 0) {
+        return;
+    }
+    let path = OsStringView.fromBytes(e.keyLog.view());
+    match (File.openWith(path, OpenOptions.of().write().append().create(0o600))) {
+        Ok(f) => {
+            var file = f;
+            let _ = file.write(lines.view());
+        }
+        Err(_) => {}
+    }
+}
+
+/// Gives a client's TLS the session to resume, before it starts: false if it has started.
+/// Safety: the entry is borrowed as `find` says.
+fn resumeTls(id: u64, session: TlsSession) -> bool {
+    let p = find(id) ?? { return false; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    if (e.client.isSome()) {
+        return false;
+    }
+    e.session = Some(session);
+    return true;
+}
+
+/// Frees a connection's TLS, after the C freed what held its ID.
+/// Safety: as `find`; the caller uses the ID no more.
+fn removeTls(id: u64) {
+    if (id == 0) {
+        return;
+    }
+    let p = (checkedTruncate<usize>(id) ?? { return; }) as *mut QuicTlsEntry;
+    let entry: Box<QuicTlsEntry> = unsafe { Box.fromRaw(p) };
+}
+
+/// What the CeeSafe side asks of a connection's TLS after a step.
+struct TlsFacts {
+    alpn: Vector<u8>;
+    resumed: bool;
+    earlyAccepted: bool;
+    done: bool;
+}
+
+/// Safety: the entry is borrowed as `find` says.
+fn factsOf(id: u64) -> Result<TlsFacts, AllocError> {
+    var facts = TlsFacts { alpn: Vector<u8>.create(), resumed: false, earlyAccepted: false, done: false };
+    let p = find(id) ?? { return Ok(facts); };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    match (borrow e.server) {
+        Some(s) => {
+            facts.alpn.extend(s.alpn())?;
+            facts.resumed = s.resumed();
+            facts.earlyAccepted = s.earlyDataAccepted();
+            facts.done = s.isHandshakeDone();
+        }
+        null => {}
+    }
+    match (borrow e.client) {
+        Some(c) => {
+            facts.alpn.extend(c.alpn())?;
+            facts.resumed = c.resumed();
+            facts.earlyAccepted = c.earlyDataAccepted();
+            facts.done = c.isHandshakeDone();
+        }
+        null => {}
+    }
+    return Ok(facts);
+}
+
+/// A copy of a client's most recent session from the server's tickets, or null while there is none.
+/// Safety: the entry is borrowed as `find` says.
+fn ticketSession(id: u64) -> Result<TlsSession?, AllocError> {
+    let p = find(id) ?? { return Ok(null); };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    match (borrow mut e.client) {
+        Some(c) => {
+            while (true) {
+                let next = c.takeSession() ?? { break; };
+                e.latest = Some(next);
+            }
+        }
+        null => {}
+    }
+    return match (borrow e.latest) {
+        Some(s) => Ok(Some(s.copy()?)),
+        null => Ok(null),
+    };
+}
+
+// ---- The exports: cryptography ----
+
+/// The AEADs and header protection ciphers, by the C's numbers: 1 AES-128-GCM (and AES-128), 2 AES-256-GCM (and
+/// AES-256), 3 ChaCha20-Poly1305 (and ChaCha20).
+const QUIC_AES128: u32 = 1;
+const QUIC_AES256: u32 = 2;
+const QUIC_CHACHA: u32 = 3;
+
+fn keyLength(aead: u32) -> usize => if (aead == QUIC_AES128) 16 else 32;
+
+fn suiteNumber(suite: CipherSuite) -> u32 => match (suite) {
+    CipherSuite.Aes128GcmSha256 => QUIC_AES128,
+    CipherSuite.Aes256GcmSha384 => QUIC_AES256,
+    CipherSuite.ChaCha20Poly1305Sha256 => QUIC_CHACHA,
+};
+
+/// Seals `length` bytes at `data` in place, its 16-byte tag after them: 0, or -1 for an unknown AEAD.
+/// Safety: the C passes the key's bytes for `aead`, a 12-byte nonce, `adLength` bytes at `ad`, and `length` + 16
+/// writable bytes at `data`, valid for the call.
+@export("ceetls_quic_seal")
+public unsafe fn quicSeal(
+    aead: u32,
+    key: *u8,
+    nonce: *u8,
+    ad: *u8,
+    adLength: usize,
+    data: *mut u8,
+    length: usize,
+) -> i32 {
+    if (aead < QUIC_AES128 || aead > QUIC_CHACHA) {
+        return -1;
+    }
+    let k = Slice.fromRaw(key, keyLength(aead));
+    var n = [0u8; 12];
+    n[..].copyFrom(Slice.fromRaw(nonce, 12));
+    let associated = Slice.fromRaw(ad, adLength);
+    let body = SliceMut.fromRaw(data, length);
+    let tag = if (aead == QUIC_AES128) {
+        (Aes128Gcm.create(k) ?? { return -1; }).seal(n, associated, body)
+    } else if (aead == QUIC_AES256) {
+        (Aes256Gcm.create(k) ?? { return -1; }).seal(n, associated, body)
+    } else {
+        (ChaCha20Poly1305.create(k) ?? { return -1; }).seal(n, associated, body)
+    };
+    SliceMut.fromRaw(data.add(length), 16).copyFrom(tag[..]);
+    return 0;
+}
+
+/// Opens `length` bytes at `data` in place, the last 16 the tag: 0, with the plaintext in the first `length` - 16,
+/// or -1 when they do not open.
+/// Safety: as `quicSeal`, with `length` readable and writable bytes at `data`.
+@export("ceetls_quic_open")
+public unsafe fn quicOpen(
+    aead: u32,
+    key: *u8,
+    nonce: *u8,
+    ad: *u8,
+    adLength: usize,
+    data: *mut u8,
+    length: usize,
+) -> i32 {
+    if (aead < QUIC_AES128 || aead > QUIC_CHACHA || length < 16) {
+        return -1;
+    }
+    let k = Slice.fromRaw(key, keyLength(aead));
+    var n = [0u8; 12];
+    n[..].copyFrom(Slice.fromRaw(nonce, 12));
+    var tag = [0u8; 16];
+    tag[..].copyFrom(Slice.fromRaw(data.add(length - 16), 16));
+    let associated = Slice.fromRaw(ad, adLength);
+    let body = SliceMut.fromRaw(data, length - 16);
+    let opened = if (aead == QUIC_AES128) {
+        (Aes128Gcm.create(k) ?? { return -1; }).open(n, associated, body, tag)
+    } else if (aead == QUIC_AES256) {
+        (Aes256Gcm.create(k) ?? { return -1; }).open(n, associated, body, tag)
+    } else {
+        (ChaCha20Poly1305.create(k) ?? { return -1; }).open(n, associated, body, tag)
+    };
+    return if (opened) 0 else -1;
+}
+
+/// The 5-byte header protection mask of a 16-byte `sample` (RFC 9001 §5.4.3, §5.4.4) into `out`: 0, or -1.
+/// Safety: the C passes the key's bytes for `cipher`, 16 bytes at `sample`, and 5 writable bytes at `out`.
+@export("ceetls_quic_hp_mask")
+public unsafe fn quicHeaderMask(cipher: u32, key: *u8, sample: *u8, out: *mut u8) -> i32 {
+    let s = Slice.fromRaw(sample, 16);
+    let mask = SliceMut.fromRaw(out, 5);
+    if (cipher == QUIC_CHACHA) {
+        let c = ChaCha20.create(Slice.fromRaw(key, 32)) ?? { return -1; };
+        var nonce = [0u8; 12];
+        nonce[..].copyFrom(s[4..]);
+        let block = c.block(nonce, s.readLE<u32>(0));
+        mask.copyFrom(block[..5]);
+        return 0;
+    }
+    var block = [0u8; 16];
+    block[..].copyFrom(s);
+    if (cipher == QUIC_AES128) {
+        let aes = Aes128.create(Slice.fromRaw(key, 16)) ?? { return -1; };
+        aes.encryptBlock(mut block);
+    } else if (cipher == QUIC_AES256) {
+        let aes = Aes256.create(Slice.fromRaw(key, 32)) ?? { return -1; };
+        aes.encryptBlock(mut block);
+    } else {
+        return -1;
+    }
+    mask.copyFrom(block[..5]);
+    return 0;
+}
+
+/// HKDF-Extract (RFC 5869) with SHA-384 if `sha384` is 1, else SHA-256, into `out` (the hash's length).
+/// Safety: the C passes `secretLength` bytes at `secret`, `saltLength` at `salt`, and the hash's length writable at
+/// `out`.
+@export("ceetls_quic_hkdf_extract")
+public unsafe fn quicHkdfExtract(
+    sha384: u32,
+    out: *mut u8,
+    secret: *u8,
+    secretLength: usize,
+    salt: *u8,
+    saltLength: usize,
+) -> i32 {
+    let ikm = Slice.fromRaw(secret, secretLength);
+    let s = Slice.fromRaw(salt, saltLength);
+    if (sha384 == 1) {
+        let prk = HkdfSha384.extract(s, ikm);
+        SliceMut.fromRaw(out, 48).copyFrom(prk[..]);
+    } else {
+        let prk = HkdfSha256.extract(s, ikm);
+        SliceMut.fromRaw(out, 32).copyFrom(prk[..]);
+    }
+    return 0;
+}
+
+/// HKDF-Expand (RFC 5869) of `info` into `outLength` bytes at `out`: 0, or -1 for a length HKDF cannot give.
+/// Safety: the C passes `prkLength` bytes at `prk`, `infoLength` at `info`, and `outLength` writable at `out`.
+@export("ceetls_quic_hkdf_expand")
+public unsafe fn quicHkdfExpand(
+    sha384: u32,
+    out: *mut u8,
+    outLength: usize,
+    prk: *u8,
+    prkLength: usize,
+    info: *u8,
+    infoLength: usize,
+) -> i32 {
+    let key = Slice.fromRaw(prk, prkLength);
+    let i = Slice.fromRaw(info, infoLength);
+    let o = SliceMut.fromRaw(out, outLength);
+    let expanded = if (sha384 == 1) HkdfSha384.expand(key, i, o) else HkdfSha256.expand(key, i, o);
+    return if (expanded.isOk()) 0 else -1;
+}
+
+/// `length` random bytes at `out`, from the system: 0, or -1.
+/// Safety: the C passes `length` writable bytes at `out`.
+@export("ceetls_quic_random")
+public unsafe fn quicRandom(out: *mut u8, length: usize) -> i32 =>
+    if (Random.fill(SliceMut.fromRaw(out, length)).isOk()) 0 else -1;
+
+// ---- The exports: TLS ----
+
+/// What `ceetls_quic_tls_feed` and `ceetls_quic_tls_start` give: 0, 256 plus the TLS alert to close with
+/// (CRYPTO_ERROR, RFC 9001 §4.8), or one of these.
+const TLS_FAILED: i32 = -1;
+const TLS_NO_MEMORY: i32 = -2;
+
+fn tlsResult(r: Result<void, TlsError>) -> i32 => match (r) {
+    Ok(_) => 0,
+    Err(TlsError.Alert(a)) => 256 + (alertCode(a) as i32),
+    Err(TlsError.OutOfMemory) => TLS_NO_MEMORY,
+    Err(_) => TLS_FAILED,
+};
+
+/// Starts a connection's TLS with this side's transport parameters (`length` bytes at `parameters`), as ngtcp2
+/// gives them: the client makes its ClientHello. 0 if it started now or before, else as `ceetls_quic_tls_feed`.
+/// Safety: the C passes `length` bytes at `parameters`. The entry is borrowed as `find` says.
+@export("ceetls_quic_tls_start")
+public unsafe fn quicTlsStart(id: u64, parameters: *u8, length: usize) -> i32 {
+    let params = Slice.fromRaw(parameters, length);
+    let p = find(id) ?? { return TLS_FAILED; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    if (e.server.isSome() || e.client.isSome()) {
+        return 0;
+    }
+    match (borrow e.serverConfig) {
+        Some(config) => {
+            var conn = match (ServerConnection.createQuic(config.clone(), params)) {
+                Ok(c) => c,
+                Err(_) => { return TLS_NO_MEMORY; }
+            };
+            if (conn.setEarlyDataContext(e.earlyContext.view()).isErr()) {
+                return TLS_NO_MEMORY;
+            }
+            e.server = Some(conn);
+            return 0;
+        }
+        null => {}
+    }
+    let config = match (borrow e.clientConfig) {
+        Some(c) => c.clone(),
+        null => { return TLS_FAILED; }
+    };
+    let host = match (StringView.fromUtf8(e.host.view())) {
+        Some(h) => h,
+        null => { return TLS_FAILED; }
+    };
+    let session = replace(mut e.session, null);
+    return match (ClientConnection.createQuic(config, host, session, params)) {
+        Ok(c) => {
+            e.client = Some(c);
+            logKeys(e);
+            0
+        }
+        Err(error) => tlsResult(Err(error)),
+    };
+}
+
+fn levelOf(level: u32) -> QuicLevel? {
+    if (level == 0) {
+        return Some(QuicLevel.Initial);
+    }
+    if (level == 1) {
+        return Some(QuicLevel.EarlyData);
+    }
+    if (level == 2) {
+        return Some(QuicLevel.Handshake);
+    }
+    if (level == 3) {
+        return Some(QuicLevel.Application);
+    }
+    return null;
+}
+
+/// Gives the TLS the peer's CRYPTO bytes at `level` (0 Initial, 2 Handshake, 3 1-RTT): 0, 256 plus the alert to
+/// close with, or a negative number.
+/// Safety: the C passes `length` bytes at `data`. The entry is borrowed as `find` says.
+@export("ceetls_quic_tls_feed")
+public unsafe fn quicTlsFeed(id: u64, level: u32, data: *u8, length: usize) -> i32 {
+    let bytes = Slice.fromRaw(data, length);
+    let l = levelOf(level) ?? { return TLS_FAILED; };
+    let p = find(id) ?? { return TLS_FAILED; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    let result = match (borrow mut e.server) {
+        Some(s) => tlsResult(s.feedHandshake(l, bytes)),
+        null => match (borrow mut e.client) {
+            Some(c) => tlsResult(c.feedHandshake(l, bytes)),
+            null => TLS_FAILED,
+        },
+    };
+    logKeys(e);
+    return result;
+}
+
+/// How many handshake bytes the TLS has for the peer at `level`.
+/// Safety: the entry is borrowed as `find` says.
+@export("ceetls_quic_tls_pending")
+public fn quicTlsPending(id: u64, level: u32) -> usize {
+    let l = levelOf(level) ?? { return 0; };
+    let p = find(id) ?? { return 0; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    match (borrow e.server) {
+        Some(s) => { return s.pendingHandshake(l); }
+        null => {}
+    }
+    return match (borrow e.client) {
+        Some(c) => c.pendingHandshake(l),
+        null => 0,
+    };
+}
+
+/// Moves the handshake bytes for the peer at `level` into `out`: how many, or 0 when `capacity` is less than
+/// `ceetls_quic_tls_pending` says (and nothing moves).
+/// Safety: the C passes `capacity` writable bytes at `out`. The entry is borrowed as `find` says.
+@export("ceetls_quic_tls_take")
+public unsafe fn quicTlsTake(id: u64, level: u32, out: *mut u8, capacity: usize) -> usize {
+    let l = levelOf(level) ?? { return 0; };
+    let p = find(id) ?? { return 0; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    let bytes = match (borrow mut e.server) {
+        Some(s) => {
+            if (s.pendingHandshake(l) > capacity) {
+                return 0;
+            }
+            s.takeHandshake(l)
+        }
+        null => match (borrow mut e.client) {
+            Some(c) => {
+                if (c.pendingHandshake(l) > capacity) {
+                    return 0;
+                }
+                c.takeHandshake(l)
+            }
+            null => { return 0; }
+        },
+    };
+    SliceMut.fromRaw(out, bytes.length).copyFrom(bytes.view());
+    return bytes.length;
+}
+
+/// The next traffic secret, in the order the TLS made them, into `out`: its length, with its level (as
+/// `ceetls_quic_tls_feed`'s), its direction (1 for this side's writing) and its suite's number (`ceetls_quic_seal`'s)
+/// written; or 0 when there is none, or it does not fit (and it is lost: the C then fails the connection).
+/// Safety: the C passes `capacity` writable bytes at `out`, and three writable `u32`. The entry is borrowed as `find` says.
+@export("ceetls_quic_tls_secret")
+public unsafe fn quicTlsSecret(
+    id: u64,
+    level: *mut u32,
+    write: *mut u32,
+    suite: *mut u32,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    let p = find(id) ?? { return 0; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    let next = match (borrow mut e.server) {
+        Some(s) => s.takeQuicSecret(),
+        null => match (borrow mut e.client) {
+            Some(c) => c.takeQuicSecret(),
+            null => null,
+        },
+    };
+    let secret = next ?? { return 0; };
+    if (secret.secret.length > capacity) {
+        return 0;
+    }
+    level.write(truncate<u32>(quicLevelIndex(secret.level)));
+    write.write(if (secret.write) 1 else 0);
+    suite.write(suiteNumber(secret.suite));
+    SliceMut.fromRaw(out, secret.secret.length).copyFrom(secret.secret.view());
+    return secret.secret.length;
+}
+
+/// The peer's transport parameters into `out`: their length, or -1 while there are none or they do not fit.
+/// Safety: the C passes `capacity` writable bytes at `out`. The entry is borrowed as `find` says.
+@export("ceetls_quic_tls_peer_parameters")
+public unsafe fn quicTlsPeerParameters(id: u64, out: *mut u8, capacity: usize) -> i64 {
+    let p = find(id) ?? { return -1; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    let params = match (borrow e.server) {
+        Some(s) => s.peerTransportParameters(),
+        null => match (borrow e.client) {
+            Some(c) => c.peerTransportParameters(),
+            null => { return -1; }
+        },
+    };
+    if (params.length == 0 || params.length > capacity) {
+        return -1;
+    }
+    SliceMut.fromRaw(out, params.length).copyFrom(params);
+    return truncate<i64>(params.length);
+}
+
+/// The TLS's state, in bits: 1 started, 2 the handshake is done, 4 a client offered 0-RTT, 8 the 0-RTT was accepted.
+/// Safety: the entry is borrowed as `find` says.
+@export("ceetls_quic_tls_state")
+public fn quicTlsState(id: u64) -> u32 {
+    let p = find(id) ?? { return 0; };
+    let e = unsafe { Ptr.toBorrowMut(p) };
+    match (borrow e.server) {
+        Some(s) => {
+            return 1 | (if (s.isHandshakeDone()) 2u32 else 0) | (if (s.earlyDataAccepted()) 8u32 else 0);
+        }
+        null => {}
+    }
+    return match (borrow e.client) {
+        Some(c) => 1 | (if (c.isHandshakeDone()) 2u32 else 0) | (if (c.earlyDataOffered()) 4u32 else 0) |
+            (if (c.earlyDataAccepted()) 8u32 else 0),
+        null => 0,
+    };
+}

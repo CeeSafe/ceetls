@@ -1,0 +1,22 @@
+// The QUIC library's version and its one-time initialisation (Web ADR 0014 §3.3), over ceetls_quic's shim
+// (c/quic_shim.c). The shim does no I/O and keeps no pointer, so each call is declared without effects.
+import web_core;
+
+extern "C" {
+    @effects()
+    fn qs_ngtcp2_version() -> u32;
+    @effects()
+    fn qs_init() -> i32;
+}
+
+/// The library `ceetls_quic` runs on. Its TLS is ceetls's: there is no OpenSSL, and so no `opensslVersion`.
+public struct QuicLibrary {
+    /// ngtcp2's version, as `0xMMmmpp` (1.26.0 is `0x011a00`).
+    /// Safety: the call takes no arguments and returns a number; ngtcp2's static version record is read in C only.
+    public fn ngtcp2Version() -> u32 => unsafe { qs_ngtcp2_version() };
+
+    /// Initialises the library, once per process; `false` if it could not. ceetls needs nothing, so it is always
+    /// `true`, and kept for web_quic's callers.
+    /// Safety: the call takes no arguments.
+    public fn initialise() -> bool => unsafe { qs_init() } == 0;
+}

@@ -3,11 +3,12 @@
 //
 // A ticket is a 12-byte nonce, the sealed state and its 16-byte tag. The state is a version byte (1), the suite,
 // the issue time in Unix milliseconds, the lifetime in seconds, age_add, then the PSK, the ALPN protocol, the SNI
-// name and the client's certificate (DER, empty for none), each with its length.
+// name and the client's certificate (DER, empty for none), each with its length; then whether it allows 0-RTT,
+// and the SHA-256 of the early data context it was issued with (RFC 9001 §4.6.1), empty for none.
 
-const TICKET_VERSION: u8 = 2;
+const TICKET_VERSION: u8 = 4;
 /// A TLS 1.2 session's ticket: the suite is its TLS 1.2 code, the PSK its 48-byte master secret.
-const TICKET_VERSION_12: u8 = 3;
+const TICKET_VERSION_12: u8 = 5;
 const TICKET_OVERHEAD: usize = 12 + 16;
 /// Ties a sealed ticket to this use of the key.
 const TICKET_CONTEXT: StringView = "ceetls ticket";
@@ -30,6 +31,9 @@ struct TicketState {
     serverName: Vector<u8>;
     /// The client's certificate on the connection that issued it, which a resumption takes over.
     peerCertificate: Vector<u8>;
+    /// Whether it allows 0-RTT (QUIC's only), and the hash of the early data context it was issued with.
+    earlyData: bool;
+    context: Vector<u8>;
 
     fn copy(borrow this) -> Result<TicketState, AllocError> {
         var alpn = Vector<u8>.create();
@@ -46,6 +50,8 @@ struct TicketState {
             alpn: alpn,
             serverName: name,
             peerCertificate: copyBytes(this.peerCertificate.view())?,
+            earlyData: this.earlyData,
+            context: copyBytes(this.context.view())?,
         });
     }
 
@@ -74,6 +80,10 @@ struct TicketState {
         let peer = w.open(2)?;
         w.put(this.peerCertificate.view())?;
         w.close(peer, 2);
+        w.u8(if (this.earlyData) 1 else 0)?;
+        let context = w.open(1)?;
+        w.put(this.context.view())?;
+        w.close(context, 1);
         return Ok(w.bytes);
     }
 
@@ -101,8 +111,10 @@ struct TicketState {
         let alpn = c.vector(data, 1, 0, 255) ?? { return Ok(null); };
         let name = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
         let peer = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
+        let early = c.u8(data) ?? { return Ok(null); };
+        let context = c.vector(data, 1, 0, 32) ?? { return Ok(null); };
         let pskLength: usize = if (tls12Suite != 0 || suiteUsesSha384(suite)) 48 else 32;
-        if (!c.finished() || psk.remaining() != pskLength) {
+        if (!c.finished() || psk.remaining() != pskLength || early > 1) {
             return Ok(null);
         }
         var alpnBytes = Vector<u8>.create();
@@ -119,6 +131,8 @@ struct TicketState {
             alpn: alpnBytes,
             serverName: nameBytes,
             peerCertificate: copyBytes(data[peer.at..peer.end])?,
+            earlyData: early == 1,
+            context: copyBytes(data[context.at..context.end])?,
         });
     }
 }
@@ -196,4 +210,55 @@ fn binderMatches(psk: Slice<u8>, prefix: Slice<u8>, partialHello: Slice<u8>, bin
     transcript.update(partialHello);
     let expected = finishedData(sha384, binderKey.view(), transcript.current().view());
     return binder.length == expected.length && ConstantTime.equal(binder, expected.view());
+}
+
+/// How far a 0-RTT ClientHello's ticket age may be from the one the server expects, in milliseconds (RFC 8446 §8.3).
+const EARLY_DATA_WINDOW: u64 = 10000;
+/// How many tickets the 0-RTT record holds; with it full, early data is refused.
+const EARLY_DATA_RECORD_MAX: usize = 16384;
+
+/// A ticket whose early data was taken, by its sealing nonce, kept until a replay could no longer be fresh.
+struct SeenTicket {
+    nonce: [u8; 12];
+    untilMillis: u64;
+}
+
+/// RFC 8446 §8.2's ClientHello recording for 0-RTT, shared by the connections of a server's configuration: each
+/// ticket's early data is taken once. With the freshness check (§8.3), a ticket is kept for two windows, after which a
+/// replay of its ClientHello is no longer fresh.
+struct EarlyDataRecord {
+    seen: Vector<SeenTicket>;
+
+    fn create() -> EarlyDataRecord => EarlyDataRecord { seen: Vector<SeenTicket>.create() };
+
+    /// Whether the ticket sealed with `nonce` may bring early data at `now`, recording it if so: false when it came
+    /// before, or when the record is full.
+    fn admit(borrow mut this, nonce: Slice<u8>, now: u64) -> Result<bool, AllocError> {
+        var i: usize = 0;
+        while (i < this.seen.length) {
+            if (this.seen[i].untilMillis < now) {
+                let _ = this.seen.swapRemove(i);
+            } else if (this.seen[i].nonce[..] == nonce) {
+                return Ok(false);
+            } else {
+                i += 1;
+            }
+        }
+        if (this.seen.length == EARLY_DATA_RECORD_MAX || nonce.length != 12) {
+            return Ok(false);
+        }
+        var key = [0u8; 12];
+        key[..].copyFrom(nonce);
+        this.seen.push(SeenTicket { nonce: key, untilMillis: now + 2 * EARLY_DATA_WINDOW })?;
+        return Ok(true);
+    }
+}
+
+/// Whether a 0-RTT ClientHello's ticket age is fresh (RFC 8446 §8.3): the client's age, unobfuscated, within the
+/// window of the time since the ticket was issued.
+fn earlyDataFresh(t: borrow TicketState, obfuscatedAge: u32, now: u64) -> bool {
+    let clientAge = obfuscatedAge.wrappingSub(t.ageAdd) as u64;
+    let serverAge = if (now > t.issuedMillis) now - t.issuedMillis else 0;
+    let gap = if (clientAge > serverAge) clientAge - serverAge else serverAge - clientAge;
+    return gap <= EARLY_DATA_WINDOW;
 }

@@ -1,0 +1,355 @@
+// QUIC's mode fuzzed (ADR 0004 §3, the core's half): the handshake messages of two conversations between a client and
+// a server that both replay recorded randomness, a full handshake and a resumption that offers 0-RTT, so that a fresh
+// replaying side fed the other's messages goes through every state. Then those messages are mutated (bytes changed,
+// cut, grown, removed, repeated, reordered, moved to another level) and fed to a fresh side in random pieces, as
+// ngtcp2 hands over CRYPTO data. The invariants, checked after every piece:
+//   - no panic, and none from running out of memory (the allocation sweep runs this test too);
+//   - an error closes the side, and every later call is refused;
+//   - never more than 1 MiB of handshake output, and every secret 32 or 48 bytes;
+//   - a side that says it is done chose h3 and has the peer's transport parameters, and a server agrees with itself
+//     about 0-RTT (accepted only on a resumption).
+// Settings as in tls_fuzz_tests.cee: CEETLS_FUZZ_INPUTS (40 by default) and CEETLS_FUZZ_SEED.
+
+/// A handshake message of the conversation: its level's index (quicTestLevel) and its bytes.
+struct QuicMessage {
+    level: usize;
+    bytes: Vector<u8>;
+}
+
+/// Recorded randomness for one side: 4096 bytes of `i * 29 ^ tag`.
+fn quicReplayEntropy(tag: u8) -> Vector<u8> {
+    var bytes = Vector<u8>.withCapacity(4096)!;
+    for (i in 0..4096) {
+        bytes.push(truncate<u8>(i * 29) ^ tag)!;
+    }
+    return bytes;
+}
+
+/// `r`'s value, or out of memory for any failure: under the allocation sweep a failed allocation is what breaks a
+/// seed's handshake, and the test's own `!` then stops it as the sweep expects; in a normal run, `!` still fails it.
+fn seeded<T>(r: Result<T, TlsError>) -> Result<T, AllocError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(AllocError.OutOfMemory),
+};
+
+/// As `seeded`, for a value the seed must give.
+fn seedSome<T>(o: T?) -> Result<T, AllocError> => match (o) {
+    Some(v) => Ok(v),
+    null => Err(AllocError.OutOfMemory),
+};
+
+/// As `seeded`, for a condition the seed must meet.
+fn seedHolds(condition: bool) -> Result<void, AllocError> => if (condition) Ok() else Err(AllocError.OutOfMemory);
+
+/// The fuzz's server: 0-RTT on, h3, at a fixed time, replaying its randomness.
+fn quicFuzzServerConfig() -> ServerConfig {
+    var s = earlyServerConfig()!;
+    s.replayEntropy = quicReplayEntropy(0xa5);
+    return s;
+}
+
+/// A server configuration as `base`, with its own record of tickets taken for 0-RTT, so each input may take one.
+fn quicFreshServer(base: borrow Arc<ServerConfig>) -> Arc<ServerConfig> {
+    var s = base.get().copy()!;
+    s.setQuicEarlyData(false)!;
+    s.setQuicEarlyData(true)!;
+    return Arc.create(s)!;
+}
+
+fn quicFuzzClientConfig() -> Arc<ClientConfig> {
+    var c = webClientConfig()!;
+    let _ = c.setAlpn(["h3"][..])!;
+    c.setQuicEarlyData(true);
+    c.clockMillis = 1800000000000;
+    c.replayEntropy = quicReplayEntropy(0x5a);
+    return Arc.create(c)!;
+}
+
+/// A conversation: the client's messages and the server's, each in the order sent, and the session the client
+/// resumed with (null for a full handshake).
+struct QuicConversation {
+    fromClient: Vector<QuicMessage>;
+    fromServer: Vector<QuicMessage>;
+    session: TlsSession?;
+}
+
+/// Moves `p`'s messages until neither side has any, as quicPumped does, keeping each.
+fn quicRecorded(p: borrow mut QuicPair, into: borrow mut QuicConversation) {
+    var moved = true;
+    while (moved) {
+        moved = false;
+        for (i in 0..4) {
+            let level = quicTestLevel(i);
+            let out = p.client.takeHandshake(level);
+            if (out.length > 0) {
+                moved = true;
+                let _ = p.server.feedHandshake(level, out.view());
+                into.fromClient.push(QuicMessage { level: i, bytes: out })!;
+            }
+            let back = p.server.takeHandshake(level);
+            if (back.length > 0) {
+                moved = true;
+                let _ = p.client.feedHandshake(level, back.view());
+                into.fromServer.push(QuicMessage { level: i, bytes: back })!;
+            }
+        }
+    }
+}
+
+/// The two conversations, with the server configuration the fuzz's servers copy (its ticket key opens the ticket the
+/// resumption sends).
+fn quicConversations(server: borrow Arc<ServerConfig>) -> (QuicConversation, QuicConversation) {
+    let client = quicFuzzClientConfig();
+    var full = QuicConversation {
+        fromClient: Vector<QuicMessage>.create(),
+        fromServer: Vector<QuicMessage>.create(),
+        session: null,
+    };
+    var first = quicPair(client.clone(), null, quicFreshServer(server))!;
+    quicRecorded(mut first, mut full);
+    seedHolds(first.client.isHandshakeDone())!; // the full handshake's
+    let session = seedSome(first.client.takeSession())!;
+    var resumed = QuicConversation {
+        fromClient: Vector<QuicMessage>.create(),
+        fromServer: Vector<QuicMessage>.create(),
+        session: Some(session.copy()!),
+    };
+    var second = quicPair(client, Some(session), quicFreshServer(server))!;
+    quicRecorded(mut second, mut resumed);
+    seedHolds(second.server.earlyDataAccepted() && second.client.earlyDataAccepted())!; // the resumption's 0-RTT
+    return (full, resumed);
+}
+
+fn quicCopied(messages: borrow Vector<QuicMessage>) -> Vector<QuicMessage> {
+    var out = Vector<QuicMessage>.create();
+    for (m in messages.view()) {
+        out.push(QuicMessage { level: m.level, bytes: joined(m.bytes.view(), []) })!;
+    }
+    return out;
+}
+
+/// Sets a handshake message's 24-bit length to what follows its header, so that a changed message still frames.
+fn fitQuicMessage(bytes: borrow mut Vector<u8>) {
+    if (bytes.length >= 4) {
+        let n = bytes.length - 4;
+        bytes[1] = truncate<u8>(n >> 16);
+        bytes[2] = truncate<u8>(n >> 8);
+        bytes[3] = truncate<u8>(n);
+    }
+}
+
+/// One mutation of a list of messages.
+fn mutateQuic(r: borrow mut FuzzRandom, messages: borrow mut Vector<QuicMessage>) {
+    if (messages.length == 0) {
+        return;
+    }
+    let i = r.below(messages.length);
+    let n = messages[i].bytes.length;
+    let kind = r.below(12);
+    if (kind <= 3 && n > 0) {
+        // A byte, most often past the message header.
+        let at = if (n > 4 && r.chance(80)) 4 + r.below(n - 4) else r.below(n);
+        let b = messages[i].bytes[at];
+        messages[i].bytes[at] = if (kind == 0) b ^ truncate<u8>(1u32 << truncate<u32>(r.below(8)))
+            else if (kind == 1) truncate<u8>(r.next())
+            else if (kind == 2) INTERESTING[r.below(8)]
+            else b.wrappingAdd(truncate<u8>(r.below(5))).wrappingSub(2);
+    } else if (kind == 4 && n > 0) {
+        messages[i].bytes.truncate(r.below(n));
+        if (r.chance(50)) {
+            fitQuicMessage(mut messages[i].bytes);
+        }
+    } else if (kind == 5 && n > 1) {
+        let at = r.below(n);
+        let count = 1 + r.below(if (n - at < 32) n - at else 32);
+        var cut = joined(messages[i].bytes.view()[..at], messages[i].bytes.view()[at + count..]);
+        if (r.chance(50)) {
+            fitQuicMessage(mut cut);
+        }
+        messages[i].bytes = cut;
+    } else if (kind == 6) {
+        let at = if (n == 0) 0 else r.below(n + 1);
+        var grown = joined(messages[i].bytes.view()[..at], []);
+        for (k in 0..1 + r.below(16)) {
+            grown.push(truncate<u8>(r.next()))!;
+        }
+        grown.extend(messages[i].bytes.view()[at..])!;
+        if (r.chance(50)) {
+            fitQuicMessage(mut grown);
+        }
+        messages[i].bytes = grown;
+    } else if (kind == 7) {
+        let copy = QuicMessage { level: messages[i].level, bytes: joined(messages[i].bytes.view(), []) };
+        messages.insert(r.below(messages.length + 1), copy)!;
+    } else if (kind == 8) {
+        let _ = messages.remove(i);
+    } else if (kind == 9 && messages.length > 1) {
+        let j = r.below(messages.length);
+        messages.viewMut().swap(i, j);
+    } else if (kind == 10) {
+        messages[i].level = r.below(4);
+    } else {
+        messages.truncate(i);
+    }
+}
+
+/// The side being fed.
+enum QuicSide {
+    Server(ServerConnection),
+    Client(ClientConnection),
+}
+
+fn quicSideFeed(side: borrow mut QuicSide, level: usize, bytes: Slice<u8>) -> Result<void, TlsError> =>
+    match (side) {
+        QuicSide.Server(s) => s.feedHandshake(quicTestLevel(level), bytes),
+        QuicSide.Client(c) => c.feedHandshake(quicTestLevel(level), bytes),
+    };
+
+/// Takes everything the side has written and its secrets: the bytes written, after checking the secrets' lengths.
+fn quicSideDrained(side: borrow mut QuicSide) -> Result<usize, TestFailure> {
+    var written: usize = 0;
+    for (i in 0..4) {
+        let out = match (side) {
+            QuicSide.Server(s) => s.takeHandshake(quicTestLevel(i)),
+            QuicSide.Client(c) => c.takeHandshake(quicTestLevel(i)),
+        };
+        written += out.length;
+    }
+    loop {
+        let secret = match (side) {
+            QuicSide.Server(s) => s.takeQuicSecret(),
+            QuicSide.Client(c) => c.takeQuicSecret(),
+        } ?? { break; };
+        Check.isTrue(secret.secret.length == 32 || secret.secret.length == 48, "a secret of 32 or 48 bytes")?;
+    }
+    return Ok(written);
+}
+
+fn quicSideClosed(side: borrow QuicSide) -> bool => match (side) {
+    QuicSide.Server(s) => s.isClosed(),
+    QuicSide.Client(c) => c.isClosed(),
+};
+
+/// What a side that says it is done must show.
+fn quicSideDone(side: borrow QuicSide, resuming: bool) -> Result<bool, TestFailure> {
+    match (side) {
+        QuicSide.Server(s) => {
+            if (!s.isHandshakeDone()) {
+                return Ok(false);
+            }
+            Check.equalBytes(s.alpn(), "h3".bytes())?;
+            Check.isTrue(s.peerTransportParameters().length > 0, "the client's transport parameters")?;
+            Check.isTrue(!s.earlyDataAccepted() || s.resumed(), "0-RTT only on a resumption")?;
+        }
+        QuicSide.Client(c) => {
+            if (!c.isHandshakeDone()) {
+                return Ok(false);
+            }
+            Check.equalBytes(c.alpn(), "h3".bytes())?;
+            Check.isTrue(c.peerTransportParameters().length > 0, "the server's transport parameters")?;
+            Check.isTrue(!c.earlyDataAccepted() || resuming, "0-RTT only on a resumption")?;
+        }
+    }
+    return Ok(true);
+}
+
+/// Feeds mutated messages of `seed` to fresh replaying sides (the client's messages to servers, `toServer`, else the
+/// server's to clients); counts the handshakes completed.
+fn fuzzQuicSide(
+    toServer: bool,
+    seed: borrow QuicConversation,
+    server: borrow Arc<ServerConfig>,
+    inputs: u64,
+    r: borrow mut FuzzRandom,
+) -> Result<u64, TestFailure> {
+    let client = quicFuzzClientConfig();
+    var handshakes: u64 = 0;
+    for (n in 0..inputs + 1) {
+        // The first input is the seed as it is.
+        var messages = quicCopied(if (toServer) borrow seed.fromClient else borrow seed.fromServer);
+        if (n > 0 && !r.chance(20)) {
+            for (k in 0..1 + r.below(4)) {
+                mutateQuic(mut r, mut messages);
+            }
+        }
+        let session: TlsSession? = match (borrow seed.session) {
+            Some(s) => Some(s.copy()!),
+            null => null,
+        };
+        let resuming = session.isSome();
+        var side = if (toServer) QuicSide.Server(
+            ServerConnection.createQuic(quicFreshServer(server), QUIC_SERVER_PARAMETERS[..])!,
+        )
+            else QuicSide.Client(
+                seeded(ClientConnection.createQuic(client.clone(), "localhost", session, QUIC_CLIENT_PARAMETERS[..]))!,
+            );
+        var written = quicSideDrained(mut side)?;
+        var failed = false;
+        for (m in messages.view()) {
+            // In one to three pieces.
+            var at: usize = 0;
+            let pieces = 1 + r.below(3);
+            for (k in 0..pieces) {
+                let end = if (k + 1 == pieces || m.bytes.length == at) m.bytes.length
+                    else at + r.below(m.bytes.length - at + 1);
+                let fed = quicSideFeed(mut side, m.level, m.bytes.view()[at..end]);
+                at = end;
+                written += quicSideDrained(mut side)?;
+                Check.isTrue(written <= 1048576, "more than 1 MiB of handshake output")?;
+                if (fed.isErr()) {
+                    Check.isTrue(quicSideClosed(side), "a failed side is closed")?;
+                    Check.isTrue(quicSideFeed(mut side, m.level, m.bytes.view()).isErr(), "a closed side took input")?;
+                    failed = true;
+                    break;
+                }
+            }
+            if (failed) {
+                break;
+            }
+        }
+        if (!failed && quicSideDone(side, resuming)?) {
+            handshakes += 1;
+        }
+    }
+    return Ok(handshakes);
+}
+
+@test
+fn quicConversationsReplay() -> Result<void, TestFailure> {
+    // The seeds reach the end: the first input of each side is its seed unchanged.
+    let server = Arc.create(quicFuzzServerConfig())!;
+    let (full, resumed) = quicConversations(server);
+    Check.isTrue(resumed.fromClient.length >= 2, "a ClientHello and a Finished")?;
+    var r = FuzzRandom.seeded(1);
+    Check.equalU64(fuzzQuicSide(true, full, server, 0, mut r)?, 1)?;
+    Check.equalU64(fuzzQuicSide(false, full, server, 0, mut r)?, 1)?;
+    Check.equalU64(fuzzQuicSide(true, resumed, server, 0, mut r)?, 1)?;
+    return Check.equalU64(fuzzQuicSide(false, resumed, server, 0, mut r)?, 1);
+}
+
+@test
+fn fuzzQuicInput() -> Result<void, TestFailure> {
+    let inputs = settingOf("CEETLS_FUZZ_INPUTS", 40);
+    let seed = settingOf("CEETLS_FUZZ_SEED", 1);
+    var r = FuzzRandom.seeded(seed);
+    let server = Arc.create(quicFuzzServerConfig())!;
+    let (full, resumed) = quicConversations(server);
+    let servers = fuzzQuicSide(
+        true,
+        full,
+        server,
+        inputs,
+        mut r,
+    )? + fuzzQuicSide(true, resumed, server, inputs, mut r)?;
+    let clients = fuzzQuicSide(
+        false,
+        full,
+        server,
+        inputs,
+        mut r,
+    )? + fuzzQuicSide(false, resumed, server, inputs, mut r)?;
+    printCount("quic fuzz: inputs per side and conversation ", inputs);
+    printCount("quic fuzz: servers done ", servers);
+    printCount("quic fuzz: clients done ", clients);
+    return Ok();
+}

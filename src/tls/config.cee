@@ -192,6 +192,8 @@ public struct ServerConfig {
     replayRequestSchemes: Vector<u16>;
     /// Whether a client without TLS 1.3 may connect with TLS 1.2 (ADR 0003 §2.8).
     tls12: bool;
+    /// QUIC's 0-RTT: the tickets whose early data was taken, shared with the configuration's copies; null when off.
+    earlyData: Arc<Mutex<EarlyDataRecord>>?;
 
     /// A server with a P-256 key and its certificate chain (DER, the leaf first).
     public fn withP256(chain: Slice<Vector<u8>>, key: P256PrivateKey) -> Result<ServerConfig, AllocError> {
@@ -321,6 +323,7 @@ public struct ServerConfig {
             replayClientKey: Vector<Vector<u8>>.create(),
             replayRequestSchemes: Vector<u16>.create(),
             tls12: true,
+            earlyData: null,
         });
     }
 
@@ -401,6 +404,10 @@ public struct ServerConfig {
             replayClientKey: copyAll(this.replayClientKey.view())?,
             replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
             tls12: this.tls12,
+            earlyData: match (borrow this.earlyData) {
+                Some(record) => Some(record.clone()),
+                null => null,
+            },
         });
     }
 
@@ -430,6 +437,23 @@ public struct ServerConfig {
     /// protocol_version.
     public fn setTls12(borrow mut this, on: bool) {
         this.tls12 = on;
+    }
+
+    /// Whether QUIC connections (`ServerConnection.createQuic`) take 0-RTT (RFC 9001 §4.6): their tickets allow
+    /// early data, and a ClientHello that brings it with such a ticket has it accepted once. The ticket must be the
+    /// client's first PSK, fresh (RFC 8446 §8.3), not taken before by this configuration or a copy (§8.2), with the
+    /// same suite, ALPN protocol and early data context (`ServerConnection.setEarlyDataContext`), and no
+    /// HelloRetryRequest. Off at first. A copy shares the record, and the ticket key is the configuration's own, so
+    /// no other server takes the ticket; but a replay that arrives before the client's own ClientHello still runs
+    /// once, and the client then sends its data again after the handshake (RFC 9001 §9.2): only what can safely run
+    /// twice belongs in early data.
+    public fn setQuicEarlyData(borrow mut this, on: bool) -> Result<void, AllocError> {
+        if (!on) {
+            this.earlyData = null;
+        } else if (this.earlyData.isNull()) {
+            this.earlyData = Some(Arc.create(Mutex.create(EarlyDataRecord.create())?)?);
+        }
+        return Ok();
     }
 
     /// Whether connections keep their TLS secrets as key log lines (NSS's format), for `takeKeyLog`: for tests and

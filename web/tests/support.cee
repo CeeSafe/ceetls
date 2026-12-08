@@ -142,7 +142,13 @@ async fn run(s: borrow Setup) -> Result<Outcome, TestFailure> {
     var firstBack: u8 = 0;
     let r: Result<void, NetError> = await Async.scope(NetError.OutOfMemory, (sc) => {
         sc.spawn(async () => {
-            match (await serve(listener, serverConfig, Deadline.after(s.serverDeadlineMs), mut serverAlpn, mut sawEnd)) {
+            match (await serve(
+                listener,
+                serverConfig,
+                Deadline.after(s.serverDeadlineMs),
+                mut serverAlpn,
+                mut sawEnd,
+            )) {
                 Ok() => {}
                 Err(e) => { serverError = Some(e); }
             }

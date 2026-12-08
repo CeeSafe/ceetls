@@ -162,7 +162,8 @@ fn copyInto(to: borrow mut Vector<u8>, bytes: Slice<u8>) -> Result<void, NetErro
     return Ok();
 }
 
-fn serverConfig() -> Result<TlsConfig, TestFailure> => setupOk(TlsConfig.server(serverPem().bytes(), serverKey().bytes()));
+fn serverConfig() -> Result<TlsConfig, TestFailure> =>
+    setupOk(TlsConfig.server(serverPem().bytes(), serverKey().bytes()));
 
 fn clientConfig() -> Result<TlsConfig, TestFailure> {
     var c = setupOk(TlsConfig.client())?;
@@ -310,7 +311,11 @@ async fn client_certificates() -> Result<void, TestFailure> {
 struct WhoAmI {}
 
 impl ConnectionHandler for WhoAmI {
-    async fn serve(borrow this, conn: borrow mut dyn Transport, ctx: borrow ConnectionContext) -> Result<void, NetError> {
+    async fn serve(
+        borrow this,
+        conn: borrow mut dyn Transport,
+        ctx: borrow ConnectionContext,
+    ) -> Result<void, NetError> {
         let id = ctx.peerIdentity();
         if (id.isEmpty()) {
             return await conn.write("anonymous".bytes());

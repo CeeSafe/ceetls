@@ -254,3 +254,128 @@ On TLS 1.2's handshake, which PR #4 adds:
     `cee-peer` heard Chrome's 440 Hz tone, and each browser received `cee-peer`'s. Firefox's own tone stayed silent
     without a click, but its packets came and opened.
   - Left: `cee-peer` on ceetls still links OpenSSL's libcrypto, for CeeSafeLibs' `srtp`, which is not stage 4's.
+- 2026-12-07: 4a merged (PR #5, 457767a), after PR #4 (stage 3b). lib/std's AES block cipher (§2.5, §4 question 2)
+  is CeeSafe's ADR 0329, accepted as written and released in ceesafec 0.95.68: `Aes128` and `Aes256`, `create` and
+  `encryptBlock`. 4b waits on nothing more.
+- 2026-12-08: 4b's first step (branch stage-4b), QUIC's mode in the TLS 1.3 core (§2.3, `src/tls/quic.cee`):
+  - `ServerConnection.createQuic(config, transportParameters)` and `ClientConnection.createQuic(config, host,
+    session, transportParameters)`. Handshake bytes go through `feedHandshake(level, bytes)` and
+    `takeHandshake(level)` per `QuicLevel`. Bytes at a level other than the reading one get unexpected_message.
+  - Each traffic secret goes out once through `takeQuicSecret()`, with its level and direction. The client gives
+    both Handshake secrets at the ServerHello, since QUIC acknowledges the server's Handshake packets.
+  - quic_transport_parameters (0x39) goes out opaque in the ClientHello and EncryptedExtensions. One missing from
+    the peer gets missing_extension (§8.2). ALPN is required both ways (§8.1): `createQuic` refuses a client
+    configuration without it, and a server without a common protocol sends no_application_protocol even with
+    `setAlpnFallback`.
+  - The rest of QUIC's rules:
+    - no records, no ChangeCipherSpec, and no compatibility mode: a non-empty legacy_session_id gets
+      illegal_parameter (§8.4);
+    - no KeyUpdate (unexpected_message, §6);
+    - no alert bytes: the error is the alert;
+    - no application data through TLS;
+    - TLS 1.3 only.
+  - `tests/quic_tests.cee`: a handshake (four secrets a side, in QUIC's order, each direction's equal on both
+    sides; the parameters cross; the ticket comes at the 1-RTT level), a resumption, a HelloRetryRequest, ALPN's
+    refusals, and the refusals above. They pass compiled, interpreted and under `--sweep alloc` (843 runs).
+  - Next: 0-RTT (§2.3), then the ngtcp2 backend and `ceetls_quic` (§2.4).
+- 2026-12-08: 4b's second step, 0-RTT (§2.3, RFC 9001 §4.6):
+  - **Switches:** `ServerConfig.setQuicEarlyData` and `ClientConfig.setQuicEarlyData`, both off at first.
+  - **Tickets:** a QUIC server's tickets carry early_data with max_early_data_size 0xffffffff, and the SHA-256 of the
+    connection's early data context (`ServerConnection.setEarlyDataContext`: the transport parameters RFC 9000
+    §7.4.1 names, and the application's settings). Ticket versions are now 4 and 5, so older tickets no longer open
+    and their clients do a full handshake.
+  - **Acceptance:** the server takes early data only when all of these hold:
+    - the ticket is the client's first PSK and allows early data;
+    - its context and ALPN protocol match;
+    - there was no HelloRetryRequest;
+    - its age is within 10 s of the server's (RFC 8446 §8.3);
+    - the configuration has not taken that ticket before (§8.2).
+  - **The record of taken tickets:** an `Arc<Mutex<EarlyDataRecord>>` that a configuration's copies share. It
+    holds at most 16 384 tickets, each for two windows; when full it refuses early data. A handshake takes it with
+    `tryLock`, since the handshake runs in async code (ceetls_web's), where `lock` may not wait. If another
+    connection holds it, the early data is refused, and the client sends it again at 1-RTT. This replaces web_quic's
+    OpenSSL single-use cache. The remaining replay is RFC 9001 §9.2's: a copy that arrives before the client's own.
+  - **Client:** it offers 0-RTT on a resumption whose ticket allows it and whose ALPN protocol it still speaks. The
+    EarlyData write secret comes with the ClientHello, and the server's EarlyData read secret comes first among
+    its own. The client refuses an acceptance with another ticket, suite or protocol (illegal_parameter), and a
+    QUIC ticket whose max_early_data_size is not 0xffffffff.
+  - **Session:** `TlsSession` keeps the server's transport parameters, `transportParameters()`, as RFC 9000 §7.4.1
+    remembers them.
+  - **Fixed:** the client's obfuscated ticket age is a wrapping sum. It had been `+`, which panics on overflow.
+  - **Tests:** `quicEarlyData` and `quicEarlyDataRefusals` cover:
+    - acceptance with equal secrets;
+    - a replay, both to the same configuration and to a copy;
+    - another context, 0-RTT off, a stale ticket, and a HelloRetryRequest;
+    - a client that does not offer it.
+- 2026-12-08: 4b's third step, the ngtcp2 backend and `ceetls_quic` (§2.4), in `quic/`:
+  - **Vendored:** `tools/vendor_ngtcp2.py --from <CeeSafeLibs>` copies ngtcp2 1.26.0 (its lib and the crypto
+    library's shared.c), checking the tarball's SHA-256 in CeeSafeLibs' README, and writes `quic/upstream/README.md`
+    with each file's SHA-256, the wrappers in `quic/c/vendor`, and the manifest's `c` list. There is no OpenSSL.
+  - **Backend** (`quic/c/ceetls_crypto.c`): ngtcp2's crypto interface, over CeeSafe exports in `quic/src/tls.cee`.
+    The AEADs, header protection, HKDF and random bytes come from lib/std. The handshake goes to the core's
+    `feedHandshake`. Each connection's TLS is an entry on the heap, which its `QuicConnection` owns. The C knows the
+    entry by its address, so there is no shared table and no lock. A static `Mutex` would panic under the allocation
+    sweep, since it allocates its lock at first use.
+  - **Transport parameters:** TLS needs them at the ClientHello, but ngtcp2 completes a server's only at the
+    Handshake key. The backend encodes a server's early, adding the two fields ngtcp2 adds later: its first
+    connection ID and the client's chosen version. When ngtcp2 hands them over, the two encodings must match.
+  - **ceetls_quic:** web_quic's CeeSafe code and shim (CeeSafe.Web `packages/web_quic`), with the TLS half
+    replaced. `QuicTls` holds `ceetls_web`'s configurations (`TlsConfig.serverConfiguration`,
+    `clientConfiguration`, `keyLogFile`). A ticket is `TlsSession.encode` plus ngtcp2's 0-RTT transport
+    parameters. The key log is written from the TLS step.
+  - **Core additions:** `TlsSession.encode`, `decode` and `disallowEarlyData`; `ClientConfig.copy`; each
+    `QuicSecret` carries its suite.
+  - **Tests:** web_quic's 25 tests, unchanged except where OpenSSL showed:
+    - the version test;
+    - the tests of a ClientHello in two datagrams. These use a client whose ALPN list is long, standing in for
+      OpenSSL's X25519MLKEM768 key share.
+- 2026-12-08: 4b's interop (§3), with `tools/quic_interop.py`:
+  - **`h3`:** curl 8.19's HTTP/3 against CeeSafe.Web's examples/h3 on ceetls_quic, with Homebrew's curl over
+    ngtcp2 1.25 and OpenSSL 3.6. The script copies ceetls_web and ceetls_quic as web_tls and web_quic, builds the
+    example with a `[patch]` naming them (CeeSafe ADR 0174), and runs CeeSafe.Web's `tests/interop/curl_h3.py`.
+    It passed **10 of 10**: GET, 8 MiB, three requests on one connection, four in parallel, a 3 MB echo, 405,
+    HEAD, and 50 connections in turn, with the certificate verified against the test CA. CeeSafe.Web is only
+    read.
+  - **`probe`:** ceetls_quic's client (`quic/examples/probe`) against public HTTP/3 servers, verified with the
+    system's roots: a full handshake and a ticket, then a resumption offering 0-RTT where the ticket allows it.
+    **5 of 5** passed:
+    - Cloudflare (quiche), Google and Meta (mvfst) resumed and accepted 0-RTT;
+    - nginx and LiteSpeed resumed. Their tickets allow no early data, so it was not offered.
+  - **Retries:** Cloudflare, and Google once in six, sometimes answer a resumption with a full handshake. Their
+    anycast can send the second connection to a machine that cannot open the ticket. A wrong binder would fail the
+    handshake instead, so each server gets three tries.
+  - **Not done:** ngtcp2's own example client and server, and the quic-interop-runner. Both need sources or
+    images that are not on this machine or hanan, and so a download.
+  - **Test count:** web_quic now has 26 tests, not 27. ceetls_quic runs 25, without the OpenSSL version test.
+- 2026-12-08: 4b's fuzzing (§5's last row) and RFC 9001's vectors (§3):
+  - **Vectors:** `quic/tests/rfc9001.cee` checks RFC 9001 Appendix A byte for byte through the backend's exports,
+    the functions ngtcp2 calls for every packet:
+    - A.1's Initial secrets, keys, IVs and header protection keys, with the labels;
+    - A.2's 1200-byte client Initial and A.3's server Initial, protected from their plaintext and opened again;
+    - A.4's Retry integrity tag, with §5.8's key and nonce derived from its fixed secret;
+    - A.5's ChaCha20-Poly1305 short-header packet.
+  - **The core's half:** `tests/quic_fuzz_tests.cee` records two conversations whose sides replay recorded
+    randomness: a full handshake, and a resumption with 0-RTT accepted. It feeds fresh replaying servers and
+    clients mutated messages in random pieces. The mutations change, cut, grow, drop, repeat and reorder
+    messages, and move them to another level. The invariants:
+    - no panic;
+    - an error closes the side, and the side takes no more input;
+    - at most 1 MiB of output, and secrets of 32 or 48 bytes;
+    - a side that is done chose h3, has the peer's parameters, and accepted 0-RTT only on a resumption.
+    8000 inputs with seed 7 broke none; 1716 of them still completed a handshake.
+  - **The bridge's half:** `quic/tests/fuzz.cee`. An Initial's keys come from its destination ID alone, so the
+    fuzz opens a real Initial and mutates the TLS message in its CRYPTO frames. A ClientHello's mutations land
+    inside quic_transport_parameters 60% of the time; ngtcp2 decodes those through the backend. The fuzz then
+    protects the packet again and feeds it to a fresh server; the ServerHello side does the same to a fresh client.
+    Every connection must still answer or fail cleanly, with datagrams within size. Two runs of 2000 inputs a
+    side (seeds 3 and 11) broke nothing; about a quarter of the ClientHellos and 40% of the ServerHellos were
+    still taken.
+  - **Found and fixed:** the allocation sweep of the bridge's fuzz found that a connection ngtcp2 had failed could
+    still be asked for a datagram. The case was a failed allocation while reading a client's Initial: no Initial
+    write key was installed, so ngtcp2's `conn_write_handshake_pkt` failed an assertion and aborted the process
+    from a safe call. The shim (`c/quic_shim.c`) now keeps the error that ended a connection: in `read_pkt`, in
+    `handle_expiry`, or a fatal one from a write. After it, `qs_read`, `qs_write`, `qs_handle_expiry` and
+    `qs_migrate` return that error; only `qs_close`'s CONNECTION_CLOSE is still written. web_quic's shim has the
+    same gap, which is CeeSafe.Web's to fix.
+  - **A lesson:** ngtcp2 asserts that its clock never goes back (`conn_update_timestamp`), an abort rather than an
+    error. A caller of `QuicConnection` must keep `now` monotonic. QuicServer does, from `Clock.monotonicNanos`.
