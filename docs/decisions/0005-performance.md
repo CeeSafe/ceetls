@@ -209,3 +209,40 @@ compilers, and in step 7, if the C compiler does not vectorize.
 
 - 2026-12-08: proposed, on branch adr-0005-performance (from bench-tls13, PR #12, which adds the benchmark it cites),
   and accepted with §4's recommendations. Step 1 begins.
+- 2026-12-09: step 1, the receive path (§2.2):
+  - **The copies.** `processRecords` reads the input from an offset and moves the input down once per `feed`, not
+    once per record. A record that is all of the input is taken whole with `replace`, and is not copied. A copied
+    record is now the only copy left.
+  - **The plaintext.** Opened application data becomes `read`'s buffer when nothing is left unread
+    (`takeApplicationData`). The copies made before `processPlaintext` are gone.
+  - **The output.** `takeOutput` reads from an offset, and moves the output down only once half of it has been
+    taken.
+  - **What did most of it.** The copies were not the main cost. `open` found the content type with a constant-time
+    search a byte at a time, about six operations per byte. That capped receiving near 800 MB/s.
+    `lastNonZero` (`src/tls/record.cee`) does the same search a word at a time:
+    - each 8-byte word is kept by a mask if it is not zero;
+    - then that word's bytes, and the bytes after the last whole word, are searched one at a time.
+    It still reads every byte, so the time depends only on the length (§5.4).
+  - **Measured.** The machine was shared and loaded (a load average of 12 to 35 on 8 cores), so the numbers are A/B
+    ratios: the harness built before the step and after it, alternated, 9 rounds each, medians.
+
+    | Scenario | Sending | Receiving |
+    |---|---|---|
+    | AES-128-GCM | ×1.00 | ×1.73 |
+    | AES-256-GCM | ×1.00 | ×1.69 |
+    | ChaCha20-Poly1305 | ×1.05 | ×1.20 |
+
+    Resumption is unchanged (×0.99). Receiving AES-GCM now comes within about 20% of sending. ChaCha20 is held back
+    by its cipher (step 7).
+  - **Tests.**
+    - `recordsSplitEveryWay` feeds a connection's records a byte at a time, 7 bytes, 5,000 bytes, a record and a
+      bit, and all at once. It reads them back 1, 13, 1,000, 4,096, 16,384 and 40,000 bytes at a time, while
+      earlier data is still unread.
+    - `outputTakenInPieces` takes the output 333 bytes at a time.
+    - `paddingSearchMatchesBytewise` checks `lastNonZero` against the old byte-at-a-time search: every length up
+      to 80 with every last position, and 2,000 random records of up to 16 KiB.
+  - **The assembly scan.**
+    - `nonZeroMask` joins BRANCH_FREE.
+    - `lastNonZero` is in the reviewed list, beside `open`. Its 7 branches are its loops' bounds over the record's
+      length and the cold bounds-check exits. The bytes are only ever selected (`csel`).
+

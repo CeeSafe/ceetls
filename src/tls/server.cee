@@ -75,8 +75,9 @@ public struct ServerConnection {
     input: Vector<u8>;
     handshake: Vector<u8>; // handshake bytes received, not yet a whole message
     handshakeTotal: usize;
-    output: Vector<u8>;
-    plaintext: Vector<u8>; // application data received, not yet read
+    output: Vector<u8>; // bytes for the peer, from outputAt on
+    outputAt: usize;
+    plaintext: Vector<u8>; // application data received, not yet read, from plaintextAt on
     plaintextAt: usize;
     events: Vector<TlsEvent>;
     suite: CipherSuite;
@@ -141,6 +142,7 @@ public struct ServerConnection {
             handshake: Vector<u8>.create(),
             handshakeTotal: 0,
             output: Vector<u8>.create(),
+            outputAt: 0,
             plaintext: Vector<u8>.create(),
             plaintextAt: 0,
             events: Vector<TlsEvent>.create(),
@@ -267,13 +269,22 @@ public struct ServerConnection {
     }
 
     /// How many bytes wait to be sent to the peer.
-    public fn pendingOutput(borrow this) -> usize => this.output.length;
+    public fn pendingOutput(borrow this) -> usize => this.output.length - this.outputAt;
 
     /// Moves up to `into.length` of the bytes for the peer into `into`: how many.
     public fn takeOutput(borrow mut this, into: SliceMut<u8>) -> usize {
-        let n = if (into.length < this.output.length) into.length else this.output.length;
-        into[..n].copyFrom(this.output.view()[..n]);
-        removePrefix(mut this.output, n);
+        let available = this.output.length - this.outputAt;
+        let n = if (into.length < available) into.length else available;
+        into[..n].copyFrom(this.output.view()[this.outputAt..this.outputAt + n]);
+        this.outputAt += n;
+        // Taken from an offset, and moved down only once half the buffer is taken (ADR 0005 §2.2, step 1).
+        if (this.outputAt == this.output.length) {
+            this.output.clear();
+            this.outputAt = 0;
+        } else if (this.outputAt > this.output.length / 2) {
+            removePrefix(mut this.output, this.outputAt);
+            this.outputAt = 0;
+        }
         return n;
     }
 
@@ -469,12 +480,15 @@ public struct ServerConnection {
         return Ok();
     }
 
-    /// Takes every whole record from the input.
+    /// Takes every whole record from the input, read from an offset and moved down once at the end. A record that is
+    /// all of the input is taken whole, with no copy (ADR 0005 §2.2, step 1).
     fn processRecords(borrow mut this) -> Result<void, TlsError> {
-        while (this.input.length >= RECORD_HEADER && !this.isClosed() && !this.peerClosed) {
-            let contentType = this.input[0];
-            let length = (this.input.view().readBE<u16>(3)) as usize;
-            if (this.input[1] != 3) {
+        var at: usize = 0;
+        // A record may empty the input (close_notify), so `at` is compared, never subtracted.
+        while (this.input.length >= at + RECORD_HEADER && !this.isClosed() && !this.peerClosed) {
+            let contentType = this.input[at];
+            let length = (this.input.view()[at..].readBE<u16>(3)) as usize;
+            if (this.input[at + 1] != 3) {
                 return Err(TlsError.Alert(AlertDescription.DecodeError));
             }
             let protected = this.reading.isSome() && (contentType == CONTENT_APPLICATION_DATA || this.tls12);
@@ -482,20 +496,27 @@ public struct ServerConnection {
             if (length > limit) {
                 return Err(TlsError.Alert(AlertDescription.RecordOverflow));
             }
-            if (this.input.length < RECORD_HEADER + length) {
-                return Ok();
+            let size = RECORD_HEADER + length;
+            if (this.input.length < at + size) {
+                break;
             }
-            var record = memory(Vector<u8>.withCapacity(RECORD_HEADER + length))?;
-            memory(record.extend(this.input.view()[..RECORD_HEADER + length]))?;
-            removePrefix(mut this.input, RECORD_HEADER + length);
-            this.processRecord(mut record)?;
+            if (at == 0 && this.input.length == size) {
+                this.processRecord(replace(mut this.input, Vector<u8>.create()))?;
+            } else {
+                var record = memory(Vector<u8>.withCapacity(size))?;
+                memory(record.extend(this.input.view()[at..at + size]))?;
+                at += size;
+                this.processRecord(record)?;
+            }
         }
+        removePrefix(mut this.input, at);
         return Ok();
     }
 
-    fn processRecord(borrow mut this, record: borrow mut Vector<u8>) -> Result<void, TlsError> {
+    fn processRecord(borrow mut this, taken: Vector<u8>) -> Result<void, TlsError> {
+        var record = taken;
         if (this.tls12) {
-            return processRecord12(mut this, record);
+            return processRecord12(mut this, mut record);
         }
         let contentType = record[0];
         if (contentType == CONTENT_CHANGE_CIPHER_SPEC) {
@@ -522,10 +543,7 @@ public struct ServerConnection {
             if (record.length == RECORD_HEADER) {
                 return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
             }
-            let body = memory(Vector<u8>.withCapacity(record.length))?;
-            var copy = body;
-            memory(copy.extend(record.view()[RECORD_HEADER..]))?;
-            return this.processPlaintext(contentType, copy.view());
+            return this.processPlaintext(contentType, record.view()[RECORD_HEADER..]);
         }
         if (contentType == CONTENT_ALERT && !this.isHandshakeDone()) {
             // A client that failed on the server's flight may report it in the clear.
@@ -556,9 +574,31 @@ public struct ServerConnection {
         if (length > RECORD_PLAINTEXT_MAX) {
             return Err(TlsError.Alert(AlertDescription.RecordOverflow));
         }
-        var copy = memory(Vector<u8>.withCapacity(length))?;
-        memory(copy.extend(record.view()[RECORD_HEADER..RECORD_HEADER + length]))?;
-        return this.processPlaintext(inner, copy.view());
+        if (inner == CONTENT_APPLICATION_DATA) {
+            return this.takeApplicationData(record, length);
+        }
+        return this.processPlaintext(inner, record.view()[RECORD_HEADER..RECORD_HEADER + length]);
+    }
+
+    /// An opened record's application data (`length` bytes after its header), kept for `read`. When nothing is left
+    /// unread, the record becomes the buffer itself, with no copy (ADR 0005 §2.2, step 1).
+    fn takeApplicationData(borrow mut this, taken: Vector<u8>, length: usize) -> Result<void, TlsError> {
+        match (this.state) {
+            ServerState.Connected => {}
+            _ => { return Err(TlsError.Alert(AlertDescription.UnexpectedMessage)); }
+        }
+        if (this.handshake.length > 0) {
+            // A handshake message may not be interleaved with other records (§5.1).
+            return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+        }
+        if (this.plaintextAt == this.plaintext.length) {
+            var record = taken;
+            record.truncate(RECORD_HEADER + length);
+            this.plaintext = record;
+            this.plaintextAt = RECORD_HEADER;
+            return Ok();
+        }
+        return memory(this.plaintext.extend(taken.view()[RECORD_HEADER..RECORD_HEADER + length]));
     }
 
     /// Skips a record of the early data the server turns down, up to `EARLY_DATA_SKIP_MAX` bytes (§4.2.10).

@@ -298,3 +298,94 @@ fn sniNamesAreHostNames() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// The server's records for `data`, written in writes of 1, 700, 16384 and the rest (so records of every length,
+/// one write making two), as the bytes the client would receive.
+fn serverWrites(p: borrow mut Pair, data: Slice<u8>) -> Result<Vector<u8>, TestFailure> {
+    var at: usize = 0;
+    for (size in [1usize, 700, 16384, data.length]) {
+        let end = if (at + size > data.length) data.length else at + size;
+        if (p.server.write(data[at..end]).isErr()) {
+            Check.fail("the server could not write")?;
+        }
+        at = end;
+    }
+    var wire = Vector<u8>.create();
+    var buffer = [0u8; 1000];
+    while (p.server.pendingOutput() > 0) {
+        let n = p.server.takeOutput(mut buffer[..]);
+        wire.extend(buffer[..n])!;
+    }
+    return Ok(wire);
+}
+
+/// Records fed to the client `step` bytes at a time, and read back `piece` bytes at a time after each feed (ADR 0005
+/// §2.2, step 1): a record taken whole, one copied out of a longer input, one split across feeds, and application
+/// data kept while earlier data is still unread.
+fn receivedInPieces(step: usize, piece: usize) -> Result<void, TestFailure> {
+    let client = Arc.create(webClientConfig()!)!;
+    var p = pairOf(client, "localhost", null, webServer(webServerPem(), webServerKey())!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    let data = pattern(37085);
+    let wire = serverWrites(mut p, data.view())?;
+    var got = Vector<u8>.create();
+    var buffer = Vector<u8>.create();
+    buffer.resize(piece, 0)!;
+    var at: usize = 0;
+    while (at < wire.length) {
+        let end = if (at + step > wire.length) wire.length else at + step;
+        Check.isTrue(p.client.feed(wire.view()[at..end]).isOk(), "the client took the records")?;
+        at = end;
+        // Reads only some of what is there each time, so that new records arrive while data is unread.
+        let n = p.client.read(mut buffer[..]);
+        got.extend(buffer[..n])!;
+    }
+    while (true) {
+        let n = p.client.read(mut buffer[..]);
+        if (n == 0) {
+            break;
+        }
+        got.extend(buffer[..n])!;
+    }
+    return Check.equalBytes(got.view(), data.view());
+}
+
+@test
+fn recordsSplitEveryWay() -> Result<void, TestFailure> {
+    receivedInPieces(1, 13)?; // a byte at a time: every record split across feeds
+    receivedInPieces(7, 1)?;
+    receivedInPieces(5000, 16384)?;
+    receivedInPieces(16389, 4096)?; // whole records, and records across two feeds
+    receivedInPieces(100000, 1000)?; // every record in one feed, copied out of it
+    return receivedInPieces(100000, 40000);
+}
+
+@test
+fn outputTakenInPieces() -> Result<void, TestFailure> {
+    // The server's records taken a few bytes at a time, and fed to the client as they come: the output read from an
+    // offset and moved down as it is taken (ADR 0005 §2.2, step 1).
+    let client = Arc.create(webClientConfig()!)!;
+    var p = pairOf(client, "localhost", null, webServer(webServerPem(), webServerKey())!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    let data = pattern(20000);
+    if (p.server.write(data.view()).isErr()) {
+        return Check.fail("the server could not write");
+    }
+    var got = Vector<u8>.create();
+    var small = [0u8; 333];
+    var read = [0u8; 4096];
+    while (p.server.pendingOutput() > 0) {
+        let n = p.server.takeOutput(mut small[..]);
+        Check.isTrue(p.client.feed(small[..n]).isOk(), "the client took the bytes")?;
+        let m = p.client.read(mut read[..]);
+        got.extend(read[..m])!;
+    }
+    while (true) {
+        let m = p.client.read(mut read[..]);
+        if (m == 0) {
+            break;
+        }
+        got.extend(read[..m])!;
+    }
+    return Check.equalBytes(got.view(), data.view());
+}

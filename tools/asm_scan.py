@@ -68,8 +68,10 @@ DEFAULT = [
     "ceeM_9CtModulus_power",
     "ceeM_13RsaPrivateKey_half",
     "ceeM_13RsaPrivateKey_privateOperation",
-    # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes.
+    # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes; the
+    # search is lastNonZero (ADR 0005 §2.2, step 1), whose branches are its loops' bounds over the record's length.
     "ceeM_16RecordProtection_open",
+    "ceeF_lastNonZero",
 ]
 
 # Conditional branches (arm64, x86-64): what ADR 0001 §4 rules out on secrets.
@@ -97,6 +99,8 @@ BRANCH_FREE = [
     "ceeF_reduceOnce",
     "ceeF_modAdd",
     "ceeF_modSub",
+    # The record's content type, found behind its padding in constant time (ADR 0005 §2.2, step 1).
+    "ceeF_nonZeroMask",
 ]
 
 
