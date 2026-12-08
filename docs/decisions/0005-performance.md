@@ -1,6 +1,7 @@
 # ADR 0005 — Performance: closing the gap that the benchmark found
 
-**Status:** proposed 2026-12-08. **Builds on:**
+**Status:** accepted 2026-12-08 (the owner: "I accept the ADR as written with your recommendations"): §4's six
+answers as recommended. Proposed the same day. **Builds on:**
 - ADR 0001, the plan, and its constant-time rule (§4);
 - ADRs 0002 to 0004, which built what is measured here;
 - docs/benchmark.md, the measurements (PR #12).
@@ -206,4 +207,5 @@ compilers, and in step 7, if the C compiler does not vectorize.
 
 ## 6. Progress
 
-- 2026-12-08: proposed, on branch adr-0005-performance (from bench-tls13, PR #12, which adds the benchmark it cites).
+- 2026-12-08: proposed, on branch adr-0005-performance (from bench-tls13, PR #12, which adds the benchmark it cites),
+  and accepted with §4's recommendations. Step 1 begins.
