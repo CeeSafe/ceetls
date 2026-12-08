@@ -27,14 +27,17 @@ fn logKeysTo(config: borrow mut TlsConfig, path: StringView) -> Result<void, Tes
     return setupDone(config.writeKeyLog(path));
 }
 
+/// writeKeyLog does no I/O, so an async fn may call it, as web_tls's (CeeSafe.Web's quic-interop-runner endpoint
+/// does). An empty path is refused; a path that cannot be opened is not: its writes are skipped.
 @test
-fn a_key_log_path_that_cannot_be_opened_is_refused() -> Result<void, TestFailure> {
+async fn a_key_log_is_set_in_async_code() -> Result<void, TestFailure> {
     var c = setupOk(TlsConfig.client())?;
-    let refused = match (c.writeKeyLog("/nonexistent-directory/keys.txt")) {
+    let refused = match (c.writeKeyLog("")) {
         Err(TlsSetupError.BadSetting) => true,
         _ => false,
     };
-    return Check.isTrue(refused, "BadSetting");
+    Check.isTrue(refused, "an empty path is BadSetting")?;
+    return setupDone(c.writeKeyLog("/nonexistent-directory/keys.txt"));
 }
 
 @test

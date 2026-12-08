@@ -156,10 +156,9 @@ public struct TlsTransport {
         }
         let path = this.keyLogPath.view();
         let text = lines.view();
-        match (await Async.blocking(() => appendToFile(path, text))) {
-            Ok() => { return Ok(); }
-            Err(e) => { return Err(NetErrors.fromAsync(AsyncError.Io(e))); }
-        }
+        // A debugging aid's failure is not the connection's, as with web_tls's OpenSSL callback: skipped.
+        let _ = await Async.blocking(() => appendToFile(path, text));
+        return Ok();
     }
 
     /// This client connection's session, to resume a later connection with; null if it cannot be resumed (TLS 1.3

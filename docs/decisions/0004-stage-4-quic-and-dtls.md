@@ -379,3 +379,36 @@ On TLS 1.2's handshake, which PR #4 adds:
     same gap, which is CeeSafe.Web's to fix.
   - **A lesson:** ngtcp2 asserts that its clock never goes back (`conn_update_timestamp`), an abort rather than an
     error. A caller of `QuicConnection` must keep `now` monotonic. QuicServer does, from `Clock.monotonicNanos`.
+- 2026-12-08: 4b's interop with ngtcp2's own client and server (§3), with `tools/quic_interop.py`:
+  - **The programs:** ngtcp2 1.26.0's examples, from the release tarballs (SHA-256 `7804aa0f…` for ngtcp2 and
+    `228e17f5…` for nghttp3, as CeeSafe.Web recorded them), built on macOS with Homebrew's OpenSSL 3.6.4 and libev
+    4.33. `osslclient` and `osslserver` are upstream's (h3). `osslhqclient` and `osslhqserver` use the hq-interop codec
+    and are built by hand: upstream wires that codec only for wolfSSL. CeeSafe.Web's docs/milestones/M10.md has the
+    client's commands; the server's add `-I../third-party`, `http.cc`, `siphash.cc` and `libhttp-parser.la`.
+  - **`hq`:** `osslhqclient` against CeeSafe.Web's examples/hq on ceetls_quic, with its tests/interop/quic.py:
+    **13 of 13**. The checks: transfers of 1000 B and 5 MB and edge sizes, 32 MiB at 108 MiB/s, 250 streams on one
+    connection, loss of 10% each way and 25% both ways, refused paths, 200 connections in turn and 20 at once.
+  - **`ngtcp2-h3`:** `osslclient` against examples/h3 with tests/interop/h3.py: **11 of 11**. The checks: GET of
+    8 MiB, a 3 MB POST echoed, 405, 150 requests on one connection, loss each way and both, and 200 and 20
+    connections.
+  - **`ngtcp2-servers`:** ceetls_quic's client (`quic/examples/probe`, which now takes the roots to trust and
+    the ALPN) against `osslserver` and `osslhqserver`, each with and without Retry (`-V`). **4 of 4**: in each, a
+    full handshake, a ticket, a resumption, and 0-RTT accepted; with `-V`, the client followed a Retry first.
+- 2026-12-08: 4b's quic-interop-runner run (§3), on hanan (docs/quic-interop-runner.md has the commands and the
+  matrix):
+  - **The server:** CeeSafe.Web's runner endpoint built on ceetls_quic (`tools/quic_interop.py endpoint --image`). Its
+    image links nothing but libc: no OpenSSL.
+  - **Found on the way:** CeeSafe.Web's endpoint calls `TlsConfig.writeKeyLog` in an async fn. web_tls allows that
+    (its C opens the file); ceetls_web refused it (N0295: the open may block). ceetls_web's `writeKeyLog` now only
+    records the path. The file is opened when secrets are written, on a worker thread, and a failed write is
+    skipped rather than failing the connection.
+  - **The matrix:** 22 cases against ngtcp2, quic-go, quiche, picoquic and aioquic. §3's five (handshake,
+    resumption, zerortt, retry, keyupdate) passed with every client, keyupdate with every client that does it
+    (quiche does not). ngtcp2 and aioquic passed all 19 cases the endpoint supports.
+  - **picoquic's keyupdate** failed in the matrix and in one of three reruns, on the runner's reading of the
+    capture ("Failed to read key phase bits"). That capture decrypts with either side's key log, 2756 packets in
+    key phase 1, so the update was right. The other two reruns passed.
+  - **The other failures** are those CeeSafe.Web's endpoint had on OpenSSL: rebind-port and rebind-addr with
+    quic-go and picoquic (path validation, which ngtcp2's own server fails with them too) and quiche's
+    multiplexing (its client ran out of file descriptors).
+  - With this, §3's QUIC interop is done: ngtcp2's client and server, curl, the public servers, and the runner.

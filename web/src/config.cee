@@ -68,11 +68,13 @@ public struct TlsConfig {
     /// Appends this configuration's TLS secrets to the key log at `path` (NSS's key log format, the one
     /// `SSLKEYLOGFILE` names for curl and browsers), so captures of its connections can be decrypted. For tests and
     /// debugging only: whoever reads the file can decrypt those connections.
+    ///
+    /// It does no I/O, so async code may call it, as it may web_tls's: the file is opened, created with mode 0600 if
+    /// need be, when a handshake's secrets are written, on a worker thread. A write that fails is skipped and does not
+    /// fail the connection. An empty path, or one of 1024 bytes or more (web_tls's limit), is `BadSetting`.
     public fn writeKeyLog(borrow mut this, path: StringView) -> Result<void, TlsSetupError> {
-        let options = OpenOptions.of().write().append().create(0o600);
-        match (File.openWith(path, options)) {
-            Ok(_) => {}
-            Err(_) => { return Err(TlsSetupError.BadSetting); }
+        if (path.length == 0 || path.length >= 1024) {
+            return Err(TlsSetupError.BadSetting);
         }
         if (this.connecting.isSome()) {
             let c = this.clientToChange()?;
