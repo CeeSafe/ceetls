@@ -1,7 +1,8 @@
-// A QUIC client probe for ceetls_quic's interop (ADR 0004 §3, tools/quic_interop.py): it connects to a public
-// HTTP/3 server, an independent QUIC stack, and reports what the handshake did. Arguments: the server's name (its
-// SNI, and the name its certificate is verified against, with the system's roots), its IPv4 address, and its UDP
-// port (default 443). It offers ALPN h3.
+// A QUIC client probe for ceetls_quic's interop (ADR 0004 §3, tools/quic_interop.py): it connects to a server of an
+// independent QUIC stack, a public HTTP/3 server or ngtcp2's own example server, and reports what the handshake did.
+// Arguments: the server's name (its SNI, and the name its certificate is verified against), its IPv4 address, its UDP
+// port (default 443), a PEM file of the roots to trust (`-` or none: the system's), and the ALPN to offer (`h3`, the
+// default, or `hq` for hq-interop).
 //
 // Two connections, one after the other: a full handshake that waits for the server's ticket, then one that resumes
 // with it and offers 0-RTT (it sends no early data: the server's acceptance is what is reported). It prints
@@ -291,8 +292,32 @@ async fn probe(tls: QuicTls, host: StringView, server: SocketAddress) -> Result<
     return Ok(report);
 }
 
-/// The client's context: the system's roots, ALPN h3. Reading the roots blocks, so it is done before `Async.run`.
-fn context() -> Result<QuicTls, Failure> {
+/// The file at `path`, read whole.
+fn readWhole(path: StringView) -> Result<Vector<u8>, Failure> {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return Err(Failure.Setting); }
+    };
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    while (true) {
+        let n = match (file.read(mut buffer[..])) {
+            Ok(n) => n,
+            Err(_) => { return Err(Failure.Setting); }
+        };
+        if (n == 0) {
+            break;
+        }
+        if (out.extend(buffer[..n]).isErr()) {
+            return Err(Failure.Memory);
+        }
+    }
+    return Ok(out);
+}
+
+/// The client's context: the roots in `roots` (a PEM file) or the system's, and the one protocol `alpn`. Reading
+/// them blocks, so it is done before `Async.run`.
+fn context(roots: StringView?, alpn: Alpn) -> Result<QuicTls, Failure> {
     if (!QuicLibrary.initialise()) {
         return Err(Failure.Setting);
     }
@@ -300,8 +325,21 @@ fn context() -> Result<QuicTls, Failure> {
         Ok(c) => c,
         Err(_) => { return Err(Failure.Memory); }
     };
-    let protocols = [Alpn.Http3];
-    if (config.trustSystem().isErr() || config.setAlpn(protocols[..]).isErr()) {
+    match (roots) {
+        Some(path) => {
+            let pem = readWhole(path)?;
+            if (config.trustPem(pem.view()).isErr()) {
+                return Err(Failure.Setting);
+            }
+        }
+        null => {
+            if (config.trustSystem().isErr()) {
+                return Err(Failure.Setting);
+            }
+        }
+    }
+    let protocols = [alpn];
+    if (config.setAlpn(protocols[..]).isErr()) {
         return Err(Failure.Setting);
     }
     return quic(QuicTls.of(config));
@@ -314,7 +352,15 @@ fn run() -> Result<Report, Failure> {
         Some(p) => portOf(p) ?? { return Err(Failure.Usage); },
         null => 443u16,
     };
-    let tls = context()?;
+    let roots: StringView? = match (Process.argument(4)) {
+        Some(r) => if (r == "-") null else Some(r),
+        null => null,
+    };
+    let alpn = match (Process.argument(5)) {
+        Some(a) => if (a == "hq") Alpn.HqInterop else if (a == "h3") Alpn.Http3 else { return Err(Failure.Usage); },
+        null => Alpn.Http3,
+    };
+    let tls = context(roots, alpn)?;
     return Async.run(probe(tls, host, SocketAddress.V4(address, port)));
 }
 
@@ -330,7 +376,9 @@ fn main() {
             say("0-rtt accepted", yes(r.accepted));
             Console.writeLine("probe: ok");
         }
-        Err(Failure.Usage) => { Console.writeLine("probe: failed: usage: probe <name> <IPv4 address> [port]"); }
+        Err(Failure.Usage) => {
+            Console.writeLine("probe: failed: usage: probe <name> <IPv4 address> [port] [roots.pem|-] [h3|hq]");
+        }
         Err(Failure.Setting) => { Console.writeLine("probe: failed: the TLS setup"); }
         Err(Failure.Socket) => { Console.writeLine("probe: failed: the UDP socket"); }
         Err(Failure.Memory) => { Console.writeLine("probe: failed: out of memory"); }

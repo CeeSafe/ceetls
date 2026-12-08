@@ -9,20 +9,32 @@ and web_quic (their sources' imports renamed to match, their tests left out), co
 CeeSafe.Web itself is only read.
 
     python3 tools/quic_interop.py --web ~/dev/CeeSafe.Web h3 [--curl "$(brew --prefix curl)/bin/curl"]
+    python3 tools/quic_interop.py --web ~/dev/CeeSafe.Web hq --client .../examples/.libs/osslhqclient
+    python3 tools/quic_interop.py --web ~/dev/CeeSafe.Web ngtcp2-h3 --client .../examples/.libs/osslclient
+    python3 tools/quic_interop.py ngtcp2-servers --examples .../ngtcp2-1.26.0/examples/.libs
     python3 tools/quic_interop.py probe [name ...]
 
 `h3` is examples/h3 with tests/interop/curl_h3.py: curl's HTTP/3 (nghttp3 over ngtcp2 with OpenSSL, an
 independent stack) against web_http3's server on ceetls_quic. The checkout should be at the revision ceetls_web and
 ceetls_quic pin (ceb684c); another is reported and tried.
 
-`probe` is the other direction: ceetls_quic's client (quic/examples/probe) against public HTTP/3 servers, each
+`hq` and `ngtcp2-h3` are ngtcp2's own example client, an independent QUIC and TLS stack (ngtcp2 1.26.0 with its
+OpenSSL backend, OpenSSL 3.5 or later), against CeeSafe.Web's examples/hq and examples/h3 on ceetls_quic, through
+CeeSafe.Web's tests/interop/quic.py and h3.py. The hq-interop client is built by hand (upstream wires that codec only
+for wolfSSL): CeeSafe.Web's docs/milestones/M10.md has the commands.
+
+`ngtcp2-servers` is the other direction against ngtcp2: ceetls_quic's client (quic/examples/probe) against ngtcp2's
+example servers `osslserver` (h3) and `osslhqserver` (hq-interop, built as the client is), each with and without
+Retry (`-V`), trusting the test CA: a full handshake and a ticket, then a resumption with 0-RTT accepted.
+
+`probe` is the other direction against the public: ceetls_quic's client (quic/examples/probe) against public HTTP/3 servers, each
 another QUIC stack, verified with the system's roots: a full handshake and a ticket, then a resumption that offers
 0-RTT when the ticket allows it. A server passes when both handshakes complete, the second resumes, and 0-RTT is
 accepted wherever it was offered. A server behind anycast may send the second connection to a machine that cannot
 open the ticket, which then makes a full handshake, as RFC 8446 §4.6.1 allows (a wrong binder would fail it instead):
 so a server has three tries, and the tries it took are shown. It needs the network; the default servers are PUBLIC.
 """
-import argparse, pathlib, re, shlex, shutil, socket, subprocess, sys, tempfile
+import argparse, pathlib, re, shlex, shutil, socket, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PIN = "ceb684c"
@@ -117,32 +129,80 @@ def probe(names):
     return 0 if passed == len(names) else 1
 
 
+def ngtcp2_servers(examples):
+    """quic/examples/probe against ngtcp2's servers in `examples`: 0 if every case passes."""
+    root = ROOT / "quic" / "examples" / "probe"
+    if run(["ceesafec", "build"], cwd=root) != 0:
+        return 1
+    certs = ROOT / "web" / "tests" / "certs"
+    cases = [("osslserver", "h3", []), ("osslserver", "h3", ["-V"]),
+             ("osslhqserver", "hq", []), ("osslhqserver", "hq", ["-V"])]
+    passed = 0
+    for i, (binary, alpn, extra) in enumerate(cases):
+        port = 14500 + i
+        server = subprocess.Popen([examples / binary, "-q", *extra, "127.0.0.1", str(port), certs / "server.key",
+                                   certs / "server.pem"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(0.5)
+            try:
+                out = subprocess.run([root / "out" / "probe", "localhost", "127.0.0.1", str(port), certs / "ca.pem",
+                                      alpn], capture_output=True, text=True, timeout=60).stdout
+            except subprocess.TimeoutExpired:
+                out = "probe: failed: no answer in 60 s"
+        finally:
+            server.kill()
+            server.wait()
+        facts = dict(line[len("probe: "):].rsplit(" ", 1) for line in out.splitlines()
+                     if line.startswith("probe: ") and line.count(" ") >= 2 and "failed" not in line)
+        want = {"handshake": "yes", "alpn": "h3" if alpn == "h3" else "hq-interop",
+                "retried": "yes" if extra else "no", "ticket": "yes", "0-rtt offered": "yes", "resumed": "yes",
+                "0-rtt accepted": "yes"}
+        ok = "probe: ok" in out and all(facts.get(k) == v for k, v in want.items())
+        passed += ok
+        summary = ", ".join(f"{k} {v}" for k, v in facts.items()) or out.strip()
+        print(("ok  " if ok else "FAIL") + f" {binary} {' '.join(extra) or '(no Retry)'}: {summary}")
+    print(f"{passed} of {len(cases)} cases passed")
+    return 0 if passed == len(cases) else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--web", help="for h3: a CeeSafe.Web checkout (read only)")
     ap.add_argument("--curl", default="curl", help="for h3: the command that runs a curl with HTTP/3")
+    ap.add_argument("--client", help="for hq and ngtcp2-h3: ngtcp2's osslhqclient or osslclient")
+    ap.add_argument("--examples", help="for ngtcp2-servers: the directory of osslserver and osslhqserver")
     ap.add_argument("--work", help="where to build (default: a new temporary directory, kept)")
-    ap.add_argument("check", choices=["h3", "probe"])
+    ap.add_argument("check", choices=["h3", "hq", "ngtcp2-h3", "ngtcp2-servers", "probe"])
     ap.add_argument("names", nargs="*", help="for probe: the servers (default: a list of public ones)")
     args = ap.parse_args()
     if args.check == "probe":
         return probe(args.names or PUBLIC)
+    if args.check == "ngtcp2-servers":
+        if not args.examples:
+            ap.error("ngtcp2-servers needs --examples")
+        return ngtcp2_servers(pathlib.Path(args.examples).expanduser().resolve())
     if not args.web:
-        ap.error("h3 needs --web")
+        ap.error(f"{args.check} needs --web")
+    if args.check in ("hq", "ngtcp2-h3") and not args.client:
+        ap.error(f"{args.check} needs --client")
     web = pathlib.Path(args.web).expanduser().resolve()
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=web, capture_output=True, text=True).stdout.strip()
     if not head.startswith(PIN):
         print(f"quic_interop: CeeSafe.Web is at {head[:9]}, not {PIN}: trying it anyway", flush=True)
     work = pathlib.Path(args.work or tempfile.mkdtemp(prefix="ceetls-quic-interop-")).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    for d in ("web_tls", "web_quic", args.check):
+    name = "hq" if args.check == "hq" else "h3"
+    for d in ("web_tls", "web_quic", name):
         shutil.rmtree(work / d, ignore_errors=True)
     tls, quic = renamed(work)
-    root = example(web, work, args.check, tls, quic)
+    root = example(web, work, name, tls, quic)
     if run(["ceesafec", "fetch"], cwd=root) != 0 or run(["ceesafec", "build"], cwd=root) != 0:
         return 1
-    script = web / "tests" / "interop" / "curl_h3.py"
-    return run([sys.executable, script, "--curl", args.curl, root / "out" / args.check])
+    if args.check == "h3":
+        script = web / "tests" / "interop" / "curl_h3.py"
+        return run([sys.executable, script, "--curl", args.curl, root / "out" / name])
+    script = web / "tests" / "interop" / ("quic.py" if name == "hq" else "h3.py")
+    return run([sys.executable, script, "--client", pathlib.Path(args.client).expanduser().resolve(), root / "out" / name])
 
 
 if __name__ == "__main__":
