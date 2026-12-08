@@ -1,0 +1,209 @@
+# ADR 0005 — Performance: closing the gap that the benchmark found
+
+**Status:** proposed 2026-12-08. **Builds on:**
+- ADR 0001, the plan, and its constant-time rule (§4);
+- ADRs 0002 to 0004, which built what is measured here;
+- docs/benchmark.md, the measurements (PR #12).
+
+**Scope:** this repository only. Nothing changes in ceetls's public API, in CeeSafe.Web or in CeeSafeLibs. Anything
+that needs the compiler or lib/std goes to a CeeSafe ADR of its own (§4 question 6).
+
+## 1. Context
+
+### 1.1 What the benchmark found
+
+`tools/bench.py` compares ceetls with seven other implementations: OpenSSL 3.6 and 4.1, BoringSSL, rustls (with
+aws-lc-rs and with ring), GnuTLS and Go. It measures TLS 1.3 on one core of an Apple M1. ceetls is the slowest in
+every scenario, by 2 to 10 times against the fastest:
+
+| One core | ceetls | OpenSSL 3.6.4 | The fastest |
+|---|---|---|---|
+| Full handshakes/s, P-256 (client / server) | 685 / 1,868 | 3,817 / 6,814 | 7,057 / 14,374 |
+| Full handshakes/s, RSA-2048, server | 200 | 1,408 | 1,756 |
+| Resumed handshakes/s (client / server) | 5,494 / 5,393 | 7,986 / 7,689 | 20,275 / 18,819 |
+| AES-128-GCM MB/s (send / receive) | 2,947 / 1,375 | 4,797 / 5,107 | 5,909 / 5,432 |
+| ChaCha20-Poly1305 MB/s (send / receive) | 362 / 317 | 1,492 / 1,515 | 1,492 / 1,515 |
+
+The primitives on their own, against `openssl speed` on the same machine:
+
+| Operation | ceetls (ops/s) | OpenSSL 3.6.4 (ops/s) | Factor |
+|---|---|---|---|
+| X25519 | 15,411 | 32,553 | 2.1× |
+| P-256 ECDSA sign | 2,882 | 55,093 | 19× |
+| P-256 ECDSA verify | 1,497 | 18,172 | 12× |
+| RSA-2048 sign | 207 | 1,787 | 8.6× |
+| RSA-2048 verify | 14,769 | 68,767 | 4.7× |
+
+The handshakes are almost entirely these primitives:
+- A P-256 client spends 1.34 ms of its 1.46 ms on two signature checks.
+- A P-256 server spends 412 µs of its 535 µs on one signature and one X25519.
+- An RSA server spends 4.8 ms on its signature.
+
+The protocol code shows in only two places:
+- **Receiving:** it runs at half of ceetls's own sending speed.
+- **A resumption:** it costs 120 µs per side beyond its X25519, against rustls's 50 µs for everything.
+
+### 1.2 Why ceetls is slow: what the code does today
+
+1. **ECDSA verification uses the constant-time scalar multiplication twice.**
+   - `ecdsaVerify` (`src/crypto/ecdsa.cee`) computes u1·G + u2·Q as two calls of `scalarMul` and then a point
+     addition.
+   - Each call builds a table of 16 multiples of its point (15 additions), doubles 256 times, adds 64 times, and
+     reads all 16 entries for each of its 64 windows.
+   - Every input to a verification is public: the key, the signature and the digest. The constant-time code there
+     buys nothing, and ADR 0003 §2.4 already lets RSA verification branch for the same reason.
+2. **ECDSA signing builds a table of G's multiples on every signature.** k·G goes through the same generic
+   `scalarMul`. Its 256 doublings are spent on a point that is the same every time.
+3. **One generic Montgomery routine (`montMul`, CIOS) serves both of P-256's moduli.** p = 2^256 − 2^224 + 2^192 +
+   2^96 − 1 allows a reduction by additions and subtractions of shifted words. Squaring has no routine of its own.
+   P-384 is built the same way, on six limbs.
+4. **RSA signing pays for a second exponentiation to unblind.** `src/crypto/rsa_sign.cee`:
+   - blinds the base with r^e for a fresh random r;
+   - unblinds modulo each prime with r^(p − 2) (Fermat, chosen so that no inverse needs a gcd that branches).
+   That is a full 1024-bit exponentiation per prime on top of the signature's own, which roughly doubles the cost.
+   The window is 4 bits, and squaring has no routine of its own.
+5. **The receive path copies each record about five times** (`src/tls/server.cee`, `client.cee`):
+   1. `feed` appends the bytes to `input`;
+   2. `processRecords` copies each record into a new `record` vector, allocating it;
+   3. `removePrefix` (`src/tls/wire.cee`) moves the rest of `input` down;
+   4. the opened text is appended to `plaintext`;
+   5. `read` copies it out.
+
+   The send path copies less, but `takeOutput` also moves its buffer down.
+6. **ChaCha20 makes one 64-byte block at a time**, as sixteen scalar words. The others run four or more blocks at
+   once in NEON or SSE registers. Session tickets are sealed with ChaCha20-Poly1305 too, so a resumption pays for it.
+7. **X25519** uses five 51-bit limbs, the usual 64-bit design, and is 2.1× slower than OpenSSL. The cause has not
+   been looked at; it may be the C that `ceesafec` writes for its 128-bit products.
+
+## 2. Decision
+
+This is a stage of its own, stage 5, in seven steps. They are ordered by the gap each one closes for its cost. Each
+step is one commit or more, and each records its benchmark rows in §6, re-measured with `tools/bench.py`.
+
+### 2.1 The rule this stage keeps
+
+ADR 0001 §4 still holds: arithmetic on a secret uses masks and the wrapping operations, never a branch or an index.
+`tools/asm_scan.py --branch-free` checks the generated assembly of the functions in its list, and the timing test
+measures. Every new function that touches a secret is added to both before its step is done.
+
+The one change to the rule is question 1. A function whose every input is public may be variable-time. That covers
+signature verification. Such a function's name ends in `Public`, and it never takes a secret.
+
+### 2.2 The steps
+
+| Step | What | Where | Expected |
+|---|---|---|---|
+| 1 | **The receive path without copies.** Open each record in place in `input`. Read through an offset rather than moving the buffer down on each record, and compact only when the offset passes half the buffer. `read` copies out of the opened record directly, and `takeOutput` gets the same offset. No allocation per record. | `src/tls/server.cee`, `client.cee`, `record.cee`, `wire.cee`; the TLS 1.2 and DTLS paths share the helpers | AES-GCM receiving close to sending (about 2× for the receiver); some of the resumption's 120 µs |
+| 2 | **RSA blinding without a second exponentiation.** Keep a blinding pair (r^e, r⁻¹) with the key. Square both for each signature (Kocher's update), and make a fresh pair, as today, every 32 signatures or when the pair is in use (question 3). Add a 5-bit window and a Montgomery squaring. | `src/crypto/rsa_sign.cee` | RSA-2048 signing about 2.5–3×: from 207/s to 550–650/s |
+| 3 | **Variable-time verification.** `ecdsaVerifyPublic` computes u1·G + u2·Q in one pass (Shamir's trick): width-5 NAF digits for both scalars, the doublings shared. G's odd multiples come from the table of step 4. | `src/crypto/ecdsa.cee`, `p256.cee`, `p384.cee` | P-256 verification 3–5×; the P-256 client about 3× |
+| 4 | **A precomputed table for G.** k·G by a fixed comb over a table of G's multiples in affine form. The table is constant data, written by a tool (question 2), as the Mozilla roots are. Signing still reads every entry of a window's row and keeps one by a mask. Mixed addition (affine + projective) saves a third of an addition's multiplications. | `src/crypto/p256.cee`, `p384.cee`, a new `tools/p256_table.py` | P-256 signing 3–4×; ECDH key generation the same |
+| 5 | **P-256's and P-384's own field arithmetic.** A reduction modulo p by words (Solinas), for both curves. A squaring routine for each. The generic Montgomery routine stays for the group order n. | `src/crypto/p256.cee`, `p384.cee` | 1.3–1.5× on every P-256 and P-384 operation, on top of steps 3 and 4 |
+| 6 | **The resumption, profiled.** Profile it first. Then reduce what the profile shows. Suspects: the key schedule's HMAC calls (each hashes its key's pads afresh), the ticket's ChaCha20, and the vectors made per connection. | `src/tls/keyschedule.cee`, `ticket.cee`, `server.cee`, `client.cee` | 120 µs to 50–60 µs beyond X25519: about 1.5–2× on resumption |
+| 7 | **ChaCha20 four blocks at a time**, in four parallel word arrays written so that the C compiler can vectorize them (question 5). Then look at X25519's generated C. | `src/crypto/chacha20.cee`, `x25519.cee` | ChaCha20-Poly1305 2–3× (about 800–1,000 MB/s); X25519 up to 1.5× |
+
+### 2.3 What is not in this stage
+
+- **Assembly**, in ceetls or in the C it is compiled to. ceetls stays CeeSafe end to end; whatever the compiler
+  cannot be made to do goes to a CeeSafe ADR.
+- **AES-GCM's own speed.** The cipher is lib/std's (`Aes128Gcm`, `Aes256Gcm`); sending is within 2× of the
+  fastest, and only the copies around it are this stage's.
+- **Multi-core behaviour, and the network.** The benchmark measures one core in memory, and so does this stage.
+- **P-384's and RSA's other sizes** get the same code, not their own tuning.
+
+### 2.4 Done when
+
+Every row of the benchmark's two handshake tables and its bulk table is **within 2× of OpenSSL 3.6.4** on the same
+machine. Each step is also checked against the gain expected for it in §2.2. With the expected gains, the rows end
+near:
+
+| Row | Today | Target (OpenSSL 3.6.4 ÷ 2) | Expected after stage 5 |
+|---|---|---|---|
+| P-256 client | 685 | 1,909 | about 2,500 |
+| P-256 server | 1,868 | 3,407 | about 5,000 |
+| RSA-2048 server | 200 | 704 | about 600–700 (question 3 decides) |
+| Resumption, each side | about 5,400 | about 3,900 | about 8,000 |
+| AES-128-GCM receive | 1,375 MB/s | 2,554 MB/s | about 2,800 MB/s |
+| ChaCha20-Poly1305 send | 362 MB/s | 746 MB/s | about 800–1,000 MB/s |
+
+RSA is the tightest row. If step 2 lands below 704/s, the CRT exponentiations' own speed (Montgomery squaring, a
+wider window) are the next to look at, within this stage.
+
+## 3. Testing
+
+- **Unchanged and passing:** every existing test, compiled, interpreted and under the allocation sweep. That
+  includes RFC 8448's byte-for-byte traces, Wycheproof's ECDSA, ECDH, RSA and AEAD vectors, x509-limbo and the
+  fuzzers. The traces are the check that steps 1 and 6 change no byte on the wire.
+- **Old against new:** each rewritten primitive keeps its old version in the tests and is compared with it on random
+  inputs (10,000 cases a run). The comparisons:
+  - `ecdsaVerifyPublic` against the constant-time verification, both on valid signatures and on corrupted ones;
+  - the comb against `scalarMul` for k·G;
+  - the Solinas reduction against `montMul`;
+  - the four-block ChaCha20 against the one-block version.
+- **The differential test against OpenSSL** (`tools/differential.py`) covers ECDSA, ECDH, RSA and ChaCha20, as now.
+- **Constant time:**
+  - `tools/asm_scan.py`'s BRANCH_FREE list gains the new secret functions: the comb's lookup, the Solinas reductions,
+    the squarings, the blinding update, and the four-block ChaCha20.
+  - The timing test's p256-sign, p384-sign, rsa-sign and aead targets run before and after.
+  - `ecdsaVerifyPublic` goes in the scan's report as variable-time on purpose.
+- **The receive path:** new tests feed records in every split: a byte at a time, several records in one `feed`, and
+  a record across two. They read the records back in pieces of every size. The allocation sweep checks that a failed
+  allocation leaves the connection consistent.
+- **The benchmark:** `tools/bench.py run` after each step, its rows recorded in §6 against the same OpenSSL build.
+  The interpreted CI shards (`tools/interp_shards.py`) are re-balanced if the cryptography's tests get much faster.
+
+## 4. Questions for the owner
+
+1. **Variable-time code for public inputs.**
+   - The question is whether signature verification may branch and index on its inputs, which are all public.
+   - Such functions would be named `…Public`, kept out of BRANCH_FREE, and never called with a secret.
+   - ***Recommended: yes.*** ADR 0003 §2.4 already allows this for RSA verification. Every other implementation does
+     it, and the P-256 client's gap is mostly this.
+2. **G's table: precomputed constant data, or built at run time.**
+   - A table generated into a `.cee` file is fixed data in the binary: some 25–35 KB for P-256 and 50–70 KB for
+     P-384.
+   - A table built at run time costs some milliseconds once per process, and needs a one-time initialisation, which
+     CeeSafe has no simple form for: a static `Mutex` panics under the allocation sweep.
+   - ***Recommended: generated constant data.*** `tools/p256_table.py` would write it from the curve's constants, and
+     a test would check that it matches multiples computed at run time.
+3. **Where RSA's blinding pair lives.**
+   - A `ServerConfig` is shared between connections and threads, so a pair kept with the key is shared state.
+   - Three ways:
+     - **(a)** keep it in the key, behind a `Mutex`, taken with `tryLock`. A connection that finds it in use makes a
+       fresh pair as today, so the lock never waits.
+     - **(b)** compute r⁻¹ with a constant-time modular inverse (Bernstein–Yang), and keep no state. That is about
+       a fifth of an exponentiation, and a larger piece of code to verify.
+     - **(c)** one pair per connection, which helps only a connection that signs twice, and none do.
+   - ***Recommended: (a).*** It is the smallest change, and a busy server falls back only to today's cost. **(b)**
+     stays the way out if a lock in the signing path is not wanted.
+4. **The step order.** ***Recommended as §2.2.*** Step 1 is protocol code with no constant-time question, and steps
+   2 and 3 are small. That gives the largest measured gain first.
+5. **ChaCha20's four blocks: portable code, or an ask for SIMD in CeeSafe.**
+   - ***Recommended: portable code first.*** Write it so that clang and GCC vectorize it, and check with the assembly
+     scan that they do.
+   - If they do not, step 7 ends with a CeeSafe ADR proposing lib/std vector types, rather than with ceetls waiting
+     on one.
+6. **Compiler and lib/std work found on the way.**
+   - Examples: 128-bit products that `ceesafec` compiles poorly, bounds checks the compiler cannot remove, or a
+     faster lib/std SHA-256.
+   - ***Recommended: write each down in §6 and propose it as a CeeSafe ADR.*** It does not block this stage; ceetls
+     works around it where it can.
+
+## 5. Estimate
+
+| Step | Time |
+|---|---|
+| 1. The receive path without copies, its tests | 3 days |
+| 2. RSA blinding, window and squaring | 2 days |
+| 3. Variable-time verification (P-256 and P-384) | 3 days |
+| 4. G's table and the comb (P-256 and P-384), `tools/p256_table.py` | 4 days |
+| 5. Solinas reduction and squaring (P-256 and P-384) | 3 days |
+| 6. The resumption: profiling and fixes | 3 days |
+| 7. ChaCha20 four blocks; X25519's C | 3 days |
+| Tests, assembly scan and timing test throughout; benchmark runs | 3 days |
+
+About 4½ weeks in all. The risk is in step 5, where the reduction's carries must stay branch-free under both
+compilers, and in step 7, if the C compiler does not vectorize.
+
+## 6. Progress
+
+- 2026-12-08: proposed, on branch adr-0005-performance (from bench-tls13, PR #12, which adds the benchmark it cites).
