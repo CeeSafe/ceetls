@@ -246,3 +246,22 @@ compilers, and in step 7, if the C compiler does not vectorize.
     - `lastNonZero` is in the reviewed list, beside `open`. Its 7 branches are its loops' bounds over the record's
       length and the cold bounds-check exits. The bytes are only ever selected (`csel`).
 
+- 2026-12-09: step 2, first part, the blinding pair (§2.2):
+  - **The pair.** The key keeps (r^e, r⁻¹) behind a `Mutex`, taken with `tryLock`. Each signature uses the pair,
+    then squares both modulo n for the next one (three multiplications). A fresh r is drawn every 32 signatures,
+    and whenever another thread holds the pair. Before, every signature paid for two exponentiations modulo the
+    primes (Fermat inverses), as long as the signature itself. Now one signature in 32 does.
+  - **The rest.** The CRT recombination is now `combine` (Garner), which a fresh pair's r⁻¹ shares. The pair is
+    boxed, so that a key stays small on the stack.
+  - **Measured.** A/B against the step's start: RSA-2048 signing ×1.95 (about 205 to 400 a second), RSA handshakes
+    on the server ×1.85.
+  - **Tests.** `rsaBlindingPairsSquareAndRefresh` signs 67 times, through two refreshes, plus a copy of the key with
+    its own pair. PKCS#1 v1.5 does not depend on the blinding, so every signature must equal OpenSSL's.
+  - **A finding for later: the carries.** `carryOut` and `borrowOut` compute a carry with a bit formula, about ten
+    instructions per multiply-accumulate where the hardware needs four.
+    - Writing the carry as a comparison, `(sum < a) as u64`, made RSA signing ×1.7, RSA verification ×1.8 and P-256
+      ×1.85 faster on arm64. The scan's branch-free list stayed clean on clang, gcc-16 and x86-64 gcc 12.
+    - But x86-64 clang 14 then branched (`jae`) on the final borrow of P-384's `modSub6`, a secret.
+    - So the change waits for a way to stop the compiler from reasoning about the value: CeeSafe ADR 0324's value
+      barrier (accepted, not implemented), or a carrying add built in (ADR 0092 lists `carryingAdd` and
+      `borrowingSub` as future work). Either would be the largest single gain left for RSA and P-256.

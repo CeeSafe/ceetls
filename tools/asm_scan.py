@@ -68,6 +68,9 @@ DEFAULT = [
     "ceeM_9CtModulus_power",
     "ceeM_13RsaPrivateKey_half",
     "ceeM_13RsaPrivateKey_privateOperation",
+    # The CRT recombination (ADR 0005 §2.2, step 2). The blinding pair's freshBlinding and takeBlinding are inlined
+    # into privateOperation; their own branches test the pair's use count, the lock and the randomness's result.
+    "ceeM_13RsaPrivateKey_combine",
     # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes; the
     # search is lastNonZero (ADR 0005 §2.2, step 1), whose branches are its loops' bounds over the record's length.
     "ceeM_16RecordProtection_open",

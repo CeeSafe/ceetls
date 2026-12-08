@@ -76,3 +76,24 @@ fn rsaRefusesBadPrivateKeys() -> Result<void, TestFailure> {
     // Cut short.
     return Check.isTrue(rsaKeyFromDer(good.view()[..good.length - 1]).isNull(), "cut short");
 }
+
+@test
+fn rsaBlindingPairsSquareAndRefresh() -> Result<void, TestFailure> {
+    // The key keeps a blinding pair and squares it after each signature, drawing a fresh one every BLINDING_USES
+    // (ADR 0005 §2.2, step 2). A PKCS#1 v1.5 signature does not depend on the blinding, so every one, through two
+    // refreshes and on a copy of the key with its own pair, must be OpenSSL's.
+    let key = rsa2049Private();
+    let copy = key.duplicate();
+    let digest = ceetlsDigest();
+    let expected = unhex(RSA_2049_PKCS1_SIGNATURE);
+    var out = [0u8; 257];
+    for (i in 0..2 * BLINDING_USES + 3) {
+        Check.isTrue(key.signPkcs1(RsaHash.Sha256, digest[..], mut out[..]), "signed")?;
+        Check.equalBytes(out[..], expected.view())?;
+        if (i % 16 == 0) {
+            Check.isTrue(copy.signPkcs1(RsaHash.Sha256, digest[..], mut out[..]), "signed by the copy")?;
+            Check.equalBytes(out[..], expected.view())?;
+        }
+    }
+    return Ok();
+}
