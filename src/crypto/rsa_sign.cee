@@ -130,6 +130,59 @@ struct CtModulus {
         return r;
     }
 
+    /// a² · R^-1 mod m, for a below m: as `mul(a, a)`, with each cross product a[i]·a[j] computed once and doubled
+    /// (separated operand scanning: the square, then Montgomery reduction), about three quarters of the work.
+    fn square(borrow this, a: borrow [u64; 128]) -> [u64; 128] {
+        let size = this.size;
+        var t = [0u64; 256];
+        // The products a[i]·a[j] for i < j.
+        for (i in 0..size) {
+            var c: u64 = 0;
+            for (j in i + 1..size) {
+                let (lo, hi) = mac(t[i + j], a[i], a[j], c);
+                t[i + j] = lo;
+                c = hi;
+            }
+            t[i + size] = c;
+        }
+        // Doubled, then the squares a[i]² added on the diagonal. a² < R², so nothing carries out of the top limb.
+        var top: u64 = 0;
+        for (k in 0..2 * size) {
+            let v = t[k];
+            t[k] = (v << 1) | top;
+            top = v >> 63;
+        }
+        var carry: u64 = 0;
+        for (i in 0..size) {
+            let (lo, c1) = adc(t[2 * i], a[i].wrappingMul(a[i]), carry);
+            let (hi, c2) = adc(t[2 * i + 1], a[i].mulHigh(a[i]), c1);
+            t[2 * i] = lo;
+            t[2 * i + 1] = hi;
+            carry = c2;
+        }
+        // Montgomery reduction: the carry out of limb i + size goes into limb i + 1 + size, with the next row.
+        var over: u64 = 0;
+        for (i in 0..size) {
+            let q = t[i].wrappingMul(this.m0);
+            var c: u64 = 0;
+            for (j in 0..size) {
+                let (lo, hi) = mac(t[i + j], q, this.m[j], c);
+                t[i + j] = lo;
+                c = hi;
+            }
+            let (v, o) = adc(t[i + size], c, over);
+            t[i + size] = v;
+            over = o;
+        }
+        var r = [0u64; 128];
+        for (i in 0..size) {
+            r[i] = t[size + i];
+        }
+        ctReduceOnce(mut r, this.m, size, over);
+        Secret.wipe(mut t);
+        return r;
+    }
+
     /// x·R mod m, for x below R.
     fn toMontgomery(borrow this, x: borrow [u64; 128]) -> [u64; 128] => this.mul(x, this.r2);
 
@@ -175,27 +228,35 @@ struct CtModulus {
     }
 
     /// base^exponent in Montgomery form, for `base` in Montgomery form and an exponent of `limbs` limbs: a fixed
-    /// 4-bit window over every bit of those limbs.
+    /// 5-bit window over every bit of those limbs (the top window takes the bits past the last limb as 0).
     fn power(borrow this, base: borrow [u64; 128], exponent: borrow [u64; 128], limbs: usize) -> [u64; 128] {
         let size = this.size;
         var one = [0u64; 128];
         one[0] = 1;
-        var table = [[0u64; 128]; 16];
+        var table = [[0u64; 128]; 32];
         table[0] = this.toMontgomery(one);
         table[1] = base;
-        for (i in 2..16usize) {
-            table[i] = this.mul(table[i - 1], base);
+        for (i in 2..32usize) {
+            table[i] = if (i % 2 == 0) this.square(table[i / 2]) else this.mul(table[i - 1], base);
         }
         var acc = table[0];
-        var window = 16 * limbs;
+        let bits = 64 * limbs;
+        var window = (bits + 4) / 5;
         while (window > 0) {
             window -= 1;
-            for (k in 0..4) {
-                acc = this.mul(acc, acc);
+            for (k in 0..5) {
+                acc = this.square(acc);
             }
-            let digit = (exponent[window / 16] >> ((window % 16) * 4) as u64) & 15;
+            // The window's five bits, from bit 5·window up; the positions are public, the bits are not.
+            var digit: u64 = 0;
+            for (k in 0..5usize) {
+                let at = 5 * window + k;
+                if (at < bits) {
+                    digit = digit | (((exponent[at / 64] >> (at % 64) as u64) & 1) << k as u64);
+                }
+            }
             var chosen = [0u64; 128];
-            for (i in 0..16usize) {
+            for (i in 0..32usize) {
                 let mask = zeroMask(digit ^ (i as u64));
                 for (j in 0..size) {
                     chosen[j] = chosen[j] | (table[i][j] & mask);

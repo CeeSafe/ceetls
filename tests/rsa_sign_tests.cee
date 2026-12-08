@@ -97,3 +97,83 @@ fn rsaBlindingPairsSquareAndRefresh() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// A random odd modulus of `size` limbs whose top limb is not 0.
+fn randomModulus(r: borrow mut FuzzRandom, size: usize) -> [u64; 128] {
+    var m = [0u64; 128];
+    for (i in 0..size) {
+        m[i] = r.next();
+    }
+    m[0] = m[0] | 1;
+    m[size - 1] = m[size - 1] | (1u64 << 63);
+    return m;
+}
+
+/// A random value below `m`, of `size` limbs: its top limb is below m's.
+fn randomBelow(r: borrow mut FuzzRandom, m: borrow [u64; 128], size: usize) -> [u64; 128] {
+    var a = [0u64; 128];
+    for (i in 0..size) {
+        a[i] = r.next();
+    }
+    a[size - 1] = a[size - 1] % m[size - 1];
+    return a;
+}
+
+@test
+fn montgomerySquareMatchesMultiply() -> Result<void, TestFailure> {
+    // ADR 0005 §3: the new routine against the old on 10,000 random inputs, over moduli of 1 to 16 limbs (the same
+    // carries as longer ones, at a cost the interpreted tests can pay), then 100 each over moduli of 32 and 64 limbs
+    // (2048- and 4096-bit keys' n, 4096- and 8192-bit keys' primes); with the edge values 0, 1 and m - 1 for each
+    // modulus.
+    var r = FuzzRandom.seeded(2);
+    var n = 0;
+    while (n < 10200) {
+        let size = if (n < 10000) 1 + r.below(16) else if (n < 10100) 32 else 64;
+        let m = randomModulus(mut r, size);
+        let c = CtModulus.of(m, size);
+        var top = m;
+        top[0] = top[0] - 1;
+        var one = [0u64; 128];
+        one[0] = 1;
+        let edges = [[0u64; 128], one, top];
+        for (e in 0..3usize) {
+            Check.isTrue(c.square(edges[e]) == c.mul(edges[e], edges[e]), "an edge value")?;
+        }
+        for (k in 0..20) {
+            let a = randomBelow(mut r, m, size);
+            Check.isTrue(c.square(a) == c.mul(a, a), "a random value")?;
+            n += 1;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn windowedPowerMatchesSquareAndMultiply() -> Result<void, TestFailure> {
+    // The 5-bit window against plain square and multiply over every bit, for exponents of 1 to 32 limbs.
+    var r = FuzzRandom.seeded(3);
+    for (n in 0..60) {
+        let size = 1 + r.below(32);
+        let m = randomModulus(mut r, size);
+        let c = CtModulus.of(m, size);
+        let base = c.toMontgomery(randomBelow(mut r, m, size));
+        let limbs = 1 + r.below(size);
+        var exponent = [0u64; 128];
+        for (i in 0..limbs) {
+            exponent[i] = r.next();
+        }
+        var one = [0u64; 128];
+        one[0] = 1;
+        var expected = c.toMontgomery(one);
+        var bit = 64 * limbs;
+        while (bit > 0) {
+            bit -= 1;
+            expected = c.mul(expected, expected);
+            if ((exponent[bit / 64] >> (bit % 64) as u64) & 1 == 1) {
+                expected = c.mul(expected, base);
+            }
+        }
+        Check.isTrue(c.power(base, exponent, limbs) == expected, "the same power")?;
+    }
+    return Ok();
+}

@@ -265,3 +265,20 @@ compilers, and in step 7, if the C compiler does not vectorize.
     - So the change waits for a way to stop the compiler from reasoning about the value: CeeSafe ADR 0324's value
       barrier (accepted, not implemented), or a carrying add built in (ADR 0092 lists `carryingAdd` and
       `borrowingSub` as future work). Either would be the largest single gain left for RSA and P-256.
+- 2026-12-09: step 2, second part, the squaring and the window (§2.2):
+  - **The changes.** `CtModulus.square` computes each cross product once and doubles it, then reduces (separated
+    operand scanning). `power` now uses a 5-bit window, so a 2048-bit key's half exponent takes 205 multiplications
+    instead of 256, and its 32-entry table is built with squarings.
+  - **Measured.** Signing is ×1.08 over the first part (about 410 to 445 a second). A square counts about three
+    quarters of a multiplication's multiply-accumulates, but it measures 0.91 of one. Each multiply-accumulate's
+    time is mostly its two bit-formula carries, and squaring does not reduce those. The rest of RSA's gap is
+    therefore behind the carry finding above. OpenSSL signs about 1,750 a second here.
+  - **Tests.** Both against the routines they replace, as §3 asks:
+    - `montgomerySquareMatchesMultiply`: `square(a)` equals `mul(a, a)` on 10,000 random values below random odd
+      moduli of 1 to 16 limbs, then 100 each below moduli of 32 and 64 limbs, plus 0, 1 and m - 1 for each
+      modulus. Longer moduli throughout took the interpreter over ten minutes; this takes about three.
+    - `windowedPowerMatchesSquareAndMultiply`: the windowed `power` equals plain square-and-multiply for random
+      exponents of 1 to 32 limbs.
+  - **The assembly scan.** `square` joins the reviewed list. On clang and gcc-16 its branches and `power`'s test
+    loop bounds, index checks, the window's bit positions against the exponent's length, and the table index's
+    parity; never a bit of the exponent or a limb.
