@@ -64,9 +64,9 @@ jobs:
           ceesafec test --deny-warnings --timeout 300
 
   # The allocation sweeps, in a job of their own so that a slow sweep cannot keep the packages' tests from running.
-  # A sweep's run that panics out of memory ends in abort(), thousands of times. The core sweep took 8 minutes on
-  # macOS's runners and more than 2 hours on Ubuntu's, 7 minutes on a Debian box: a runner's core handler is the
-  # suspect, so the sweep keeps no cores.
+  # A sweep's run that panics out of memory ends in abort(), some 40,000 times in the core sweep. Ubuntu's runners
+  # pipe each abort to systemd-coredump (a pipe ignores `ulimit -c 0`), which made the core sweep run past 2 hours;
+  # with the plain core pattern below it takes 5 minutes, as on macOS. Cores are not kept.
   sweep:
     name: sweep (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -81,7 +81,7 @@ jobs:
         run: |
           curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
           echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
-      - name: No core dumps
+      - name: No core handler
         if: runner.os == 'Linux'
         run: |
           echo "core_pattern was: $(cat /proc/sys/kernel/core_pattern); ulimit -c was: $(ulimit -c)"
