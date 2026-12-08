@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""The interpreted tests in shards, for CI: one `ceesafec test --interp` would take some 40 hours of one core.
+
+`ceesafec test --filter` takes one piece of a name, so a shard is a list of filters, run one after another, each with
+--jobs. The slow families have shards of their own (SHARDS, balanced on the times of one interpreted run: some 20,000
+seconds of tests in each); every other test is in the rest, whose filters are made from the names that `ceesafec
+test --list` gives, so a new test is never left out, and dealt to the last two shards. A filter takes no test that
+another filter takes: the shards run each test once.
+
+    python3 -I tools/interp_shards.py count              the number of shards
+    python3 -I tools/interp_shards.py show               each shard's filters
+    python3 -I tools/interp_shards.py run K [--jobs N] [--timeout S]   shard K (1 to count)
+
+Exit status 0 when every filter of the shard passes.
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+
+# The slow families, with the seconds that one interpreted run on one core of an x86-64 server gave them.
+SHARDS = [
+    ["wycheproofRsaSignCases3"],                                   # 20,800 s; one test takes 40 minutes
+    ["wycheproofRsaPkcs1Rsa8192"],                                 # 23,900 s
+    ["wycheproofRsaSignCases2", "wycheproofRsaSignCases1"],        # 16,100 s
+    ["wycheproofP384Ecdh", "wycheproofRsaPss"],                    # 21,500 s
+    ["wycheproofP384Ecdsa", "dtls"],                               # 19,500 s; the lossy network takes 24 minutes
+    ["wycheproofP256", "wycheproofRsaPkcs1Rsa4096", "wycheproofRsaPkcs1Rsa3072"],  # 22,300 s
+    ["fuzzDtls", "fuzzQuic", "fuzzClient", "fuzzServer", "fuzzX509"],  # 4,900 s, but DTLS's fuzzer takes 50 minutes
+    ["wycheproofRsaPkcs1Rsa2048"],                                 # 2,500 s, and half of the rest
+    [],                                                            # the other half of the rest
+]
+REST_SHARDS = 2  # the rest is some 11,500 s
+
+
+def names():
+    listed = subprocess.run(["ceesafec", "test", "--list"], check=True, capture_output=True, text=True).stdout
+    return [line.strip() for line in listed.splitlines() if line.strip()]
+
+
+def plan(all_names):
+    """The shards' filters, the rest's dealt to the last REST_SHARDS; fails if two filters take one test."""
+    taken = {}
+    for shard in SHARDS:
+        for f in shard:
+            for n in all_names:
+                if f in n:
+                    if n in taken:
+                        sys.exit(f"{n} is taken by both {taken[n]!r} and {f!r}")
+                    taken[n] = f
+    rest = [n for n in all_names if n not in taken]
+    rest_set = set(rest)
+    rest_filters, done = [], set()
+    for n in rest:
+        if n in done:
+            continue
+        # The shortest leading piece of the name, at a word's boundary, that takes only tests of the rest that no
+        # other filter of the rest has taken.
+        words = re.findall(r"[a-z0-9]+|[A-Z][a-z0-9]*|[^a-zA-Z0-9]+", n)
+        for i in range(1, len(words) + 1):
+            f = "".join(words[:i])
+            matched = {m for m in all_names if f in m}
+            if matched <= rest_set and not matched & done:
+                break
+        else:
+            sys.exit(f"no filter takes {n} alone")
+        rest_filters.append(f)
+        done |= matched
+    shards = [list(s) for s in SHARDS]
+    per = -(-len(rest_filters) // REST_SHARDS)
+    for k in range(REST_SHARDS):
+        shards[len(shards) - REST_SHARDS + k] += rest_filters[k * per:(k + 1) * per]
+    return shards
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=["count", "show", "run"])
+    parser.add_argument("shard", nargs="?", type=int)
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--timeout", type=int, default=5400)
+    args = parser.parse_args()
+    if args.command == "count":
+        print(len(SHARDS))
+        return 0
+    shards = plan(names())
+    if args.command == "show":
+        for k, shard in enumerate(shards, 1):
+            print(k, " ".join(shard))
+        return 0
+    if args.shard is None or not 1 <= args.shard <= len(shards):
+        parser.error(f"run takes a shard from 1 to {len(shards)}")
+    failed = []
+    for f in shards[args.shard - 1]:
+        print(f"== --filter {f}", flush=True)
+        run = subprocess.run(["ceesafec", "test", "--interp", "--filter", f,
+                              "--timeout", str(args.timeout), "--jobs", str(args.jobs)])
+        if run.returncode != 0:
+            failed.append(f)
+    if failed:
+        print("failed: " + " ".join(failed), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

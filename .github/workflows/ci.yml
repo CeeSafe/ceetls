@@ -133,13 +133,18 @@ jobs:
 
   # Slow (half an hour or more), so not on every push to a pull request, where each push would cancel it: on main,
   # and by hand (Actions, "Run workflow") before a merge.
+  # The tests take some 40 hours of one core in the interpreter (Wycheproof's RSA-8192 and RSA signing cases, P-384,
+  # DTLS's fuzzer), more than one runner's 4 cores do in any limit: tools/interp_shards.py deals them to 9 shards of
+  # some 20,000 seconds, each 60 to 100 minutes on 4 jobs. One test may take an hour (DTLS's fuzzer, 50 minutes).
   interpreted:
-    name: tests, interpreted
+    name: tests, interpreted (${{ matrix.shard }}/9)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    # X25519's and P-256's tests are slow in the interpreter: some 27 minutes on 8 jobs on an M-series Mac. DTLS's lossy
-    # network and its fuzzer take some 30 minutes each on their own, so a test may take an hour.
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v4
       - name: Install ceesafec
@@ -147,7 +152,9 @@ jobs:
           curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
           echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
       - name: Tests, interpreted
-        run: ceesafec test --interp --timeout 3600 --jobs "$(nproc)"
+        run: |
+          test "$(python3 -I tools/interp_shards.py count)" = 9
+          python3 -I tools/interp_shards.py run ${{ matrix.shard }} --jobs "$(nproc)"
 
   constant-time:
     name: assembly scan (x86-64, GCC and clang)
