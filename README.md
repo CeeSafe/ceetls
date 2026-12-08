@@ -4,22 +4,29 @@ TLS written in CeeSafe, with no C library: the protocol, the certificates and th
 library does not already have. It is meant to stand beside OpenSSL, which CeeSafe.Web's `web_tls`, `web_quic` and
 CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
 
-**Status: stage 3 (parity with `web_tls`) under way.**
+**Status: the four stages of ADR 0001 are done; it has had no outside review.**
 
 - Stage 1, the cryptography: SHA-384, HMAC, HKDF, ChaCha20-Poly1305, X25519, P-256 ECDH and ECDSA, checked against
   OpenSSL and for timing and branches.
 - Stage 2, a TLS 1.3 server: it reproduces RFC 8448's traces byte for byte. It supports HelloRetryRequest,
   resumption with stateless tickets, SNI, ALPN and certificates from PEM. Through `ceetls_web` (in `web/`) it serves
   HTTPS for httpserver, and curl, OpenSSL's s_client and h2load talk to it.
-- Stage 3 so far: SHA-512, P-384, RSA verification, an X.509 reader with path building (checked against
-  x509-limbo), a TLS 1.3 client, which talks to OpenSSL's s_server, client certificates on both sides, and the
+- Stage 3, parity with `web_tls`: SHA-512, P-384, RSA verification and signing, an X.509 reader with path building
+  (checked against x509-limbo), a TLS 1.3 client, TLS 1.2 on both sides, client certificates on both sides, and the
   system's roots with Mozilla's list built in. `ceetls_web` has `web_tls`'s API (`TlsConfig`, `TlsAcceptor`,
   `TlsConnector`, `TlsTransport`, `TlsSplit`, `TlsSession`), and `web_tls`'s 21 tests pass on it.
+- Stage 4, QUIC and DTLS:
+  - DTLS 1.2 for WebRTC, through `ceetls_dtls` (in `dtls/`, `dtls`'s API). `dtls`'s tests and `webrtc`'s pass on
+    it. It talks to OpenSSL with lost datagrams, and calls with Chrome and Firefox carried audio both ways.
+  - QUIC's TLS (RFC 9001, with 0-RTT), through `ceetls_quic` (in `quic/`): `web_quic` over ngtcp2, with ceetls as
+    ngtcp2's crypto backend in place of OpenSSL. `web_quic`'s tests pass on it.
+  - Interop: ngtcp2's own client and server, curl's HTTP/3, public servers, and the quic-interop-runner against
+    five clients ([docs/quic-interop-runner.md](docs/quic-interop-runner.md)).
 
-The plans are in [docs/decisions/0001-plan-and-stage-1.md](docs/decisions/0001-plan-and-stage-1.md),
-[docs/decisions/0002-stage-2-tls13-server.md](docs/decisions/0002-stage-2-tls13-server.md) and
-[docs/decisions/0003-stage-3-parity-with-web-tls.md](docs/decisions/0003-stage-3-parity-with-web-tls.md). Until it
-has had outside review, do not use it to protect anything.
+The plans are in [docs/decisions](docs/decisions): [0001](docs/decisions/0001-plan-and-stage-1.md) (the plan and
+stage 1), [0002](docs/decisions/0002-stage-2-tls13-server.md), [0003](docs/decisions/0003-stage-3-parity-with-web-tls.md)
+and [0004](docs/decisions/0004-stage-4-quic-and-dtls.md), each with its progress. Until it has had outside review, do
+not use it to protect anything.
 
 ## Why
 
@@ -34,7 +41,7 @@ has had outside review, do not use it to protect anything.
 ```sh
 ceesafec check
 ceesafec test              # compiled
-ceesafec test --interp --timeout 900   # interpreted: X25519's tests are slow there
+python3 -I tools/interp_shards.py run 1   # interpreted, one of 9 shards: some 40 hours of one core in all
 ceesafec test --sweep alloc
 ```
 
@@ -65,7 +72,8 @@ instead and importing it in place of `web_tls`. `quicContext` and `opensslVersio
 (ADR 0003 §2.1). In a server of your own, pass `TlsAcceptor.create(TlsConfig.server(chainPem, keyPem)?)` to
 `app.run` in place of `PlainAcceptor {}`. The interop run of ADR 0002 §3 is `tools/interop.sh` (OpenSSL 3, curl and h2load).
 
-`ceesafec` 0.95.59 or later.
+`ceesafec` 0.95.59 or later; `ceetls_quic` needs 0.95.68, for lib/std's AES block cipher. `ceetls_dtls` and
+`ceetls_quic` are checked and tested in their own directories, as `ceetls_web` is.
 
 ## Licence
 
