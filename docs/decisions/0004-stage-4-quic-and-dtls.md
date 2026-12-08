@@ -394,3 +394,21 @@ On TLS 1.2's handshake, which PR #4 adds:
   - **`ngtcp2-servers`:** ceetls_quic's client (`quic/examples/probe`, which now takes the roots to trust and
     the ALPN) against `osslserver` and `osslhqserver`, each with and without Retry (`-V`). **4 of 4**: in each, a
     full handshake, a ticket, a resumption, and 0-RTT accepted; with `-V`, the client followed a Retry first.
+- 2026-12-08: 4b's quic-interop-runner run (§3), on hanan (docs/quic-interop-runner.md has the commands and the
+  matrix):
+  - **The server:** CeeSafe.Web's runner endpoint built on ceetls_quic (`tools/quic_interop.py endpoint --image`). Its
+    image links nothing but libc: no OpenSSL.
+  - **Found on the way:** CeeSafe.Web's endpoint calls `TlsConfig.writeKeyLog` in an async fn. web_tls allows that
+    (its C opens the file); ceetls_web refused it (N0295: the open may block). ceetls_web's `writeKeyLog` now only
+    records the path. The file is opened when secrets are written, on a worker thread, and a failed write is
+    skipped rather than failing the connection.
+  - **The matrix:** 22 cases against ngtcp2, quic-go, quiche, picoquic and aioquic. §3's five (handshake,
+    resumption, zerortt, retry, keyupdate) passed with every client, keyupdate with every client that does it
+    (quiche does not). ngtcp2 and aioquic passed all 19 cases the endpoint supports.
+  - **picoquic's keyupdate** failed in the matrix and in one of three reruns, on the runner's reading of the
+    capture ("Failed to read key phase bits"). That capture decrypts with either side's key log, 2756 packets in
+    key phase 1, so the update was right. The other two reruns passed.
+  - **The other failures** are those CeeSafe.Web's endpoint had on OpenSSL: rebind-port and rebind-addr with
+    quic-go and picoquic (path validation, which ngtcp2's own server fails with them too) and quiche's
+    multiplexing (its client ran out of file descriptors).
+  - With this, §3's QUIC interop is done: ngtcp2's client and server, curl, the public servers, and the runner.
