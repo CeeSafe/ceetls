@@ -26,9 +26,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Stage 3's tests made the allocation sweep longer than 30 minutes on Ubuntu's runners, and one test at a time
-    # it passed 90 minutes: it runs a test per processor.
-    timeout-minutes: 120
+    # The QUIC tests take some 30 minutes on macOS's runners.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -54,8 +53,6 @@ jobs:
           done
       - name: Tests, compiled
         run: ceesafec test --deny-warnings
-      - name: Allocation sweep
-        run: ceesafec test --sweep alloc --jobs "$(getconf _NPROCESSORS_ONLN)"
       - name: ceetls_web, web_tls's tests (ADR 0003 §2.1)
         run: cd web && ceesafec test --deny-warnings
       - name: ceetls_dtls, dtls's tests (ADR 0004 §2.1)
@@ -65,7 +62,38 @@ jobs:
           cd quic
           ceesafec fmt --check tests
           ceesafec test --deny-warnings --timeout 300
-          ceesafec test --sweep alloc --jobs "$(getconf _NPROCESSORS_ONLN)" --timeout 600
+
+  # The allocation sweeps, in a job of their own so that a slow sweep cannot keep the packages' tests from running.
+  # A sweep's run that panics out of memory ends in abort(), thousands of times. The core sweep took 8 minutes on
+  # macOS's runners and more than 2 hours on Ubuntu's, 7 minutes on a Debian box: a runner's core handler is the
+  # suspect, so the sweep keeps no cores.
+  sweep:
+    name: sweep (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+      - name: No core dumps
+        if: runner.os == 'Linux'
+        run: |
+          echo "core_pattern was: $(cat /proc/sys/kernel/core_pattern); ulimit -c was: $(ulimit -c)"
+          sudo sysctl -w kernel.core_pattern=core
+      - name: Allocation sweep
+        run: |
+          ulimit -c 0
+          ceesafec test --sweep alloc --jobs "$(getconf _NPROCESSORS_ONLN)"
+      - name: ceetls_quic's allocation sweep
+        run: |
+          ulimit -c 0
+          cd quic && ceesafec test --sweep alloc --jobs "$(getconf _NPROCESSORS_ONLN)" --timeout 600
 
   # ADR 0002 §3.3: a million mutated client flights fed to the server, from a new seed each run (the run number), so
   # that the runs together cover more. A failure prints its seed and input; CEETLS_FUZZ_SEED repeats it.
