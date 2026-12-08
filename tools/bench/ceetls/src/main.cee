@@ -1,0 +1,303 @@
+// ceetls's half of the TLS 1.3 benchmark (tools/bench.py): a client and a server in one thread, their records
+// passed in memory, each side's calls timed on their own.
+//
+//     bench_ceetls <certificates directory> <scenario> <seconds>
+//
+// Scenarios: handshake-ecdsa, handshake-rsa (a full handshake: X25519, TLS_AES_128_GCM_SHA256, the server's P-256
+// or RSA-2048 leaf checked against its CA), resume (a ticket from the last connection, psk_dhe_ke), and
+// bulk-aes128, bulk-aes256, bulk-chacha (16 KiB writes from the client to the server). Writes one JSON line:
+// {"impl", "scenario", "count", "bytes", "client_ns", "server_ns"}.
+
+import ceetls;
+
+const CHUNK: usize = 16384;
+const X25519: u16 = 0x001d;
+
+fn die(what: StringView) -> never {
+    Console.writeErrorLine(what);
+    Process.exit(2);
+}
+
+fn readWhole(path: StringView) -> Vector<u8> {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { die("cannot open a certificate file"); }
+    };
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    while (true) {
+        let n = match (file.read(mut buffer[..])) {
+            Ok(n) => n,
+            Err(_) => { die("cannot read a certificate file"); }
+        };
+        if (n == 0) {
+            break;
+        }
+        out.extend(buffer[..n])!;
+    }
+    return out;
+}
+
+fn joined(dir: StringView, name: StringView) -> String {
+    var s = String.from(dir)!;
+    s.append("/")!;
+    s.append(name)!;
+    return s;
+}
+
+/// The time each side spent in its own calls.
+struct Clocks {
+    client: u64;
+    server: u64;
+}
+
+/// Moves each side's records to the other until neither has any, timing each side's calls.
+fn pump(
+    client: borrow mut ClientConnection, server: borrow mut ServerConnection, clocks: borrow mut Clocks,
+    buffer: SliceMut<u8>,
+) {
+    var moved = true;
+    while (moved) {
+        moved = false;
+        while (true) {
+            var t = Clock.monotonicNanos();
+            let n = client.takeOutput(mut buffer);
+            clocks.client += Clock.monotonicNanos() - t;
+            if (n == 0) {
+                break;
+            }
+            moved = true;
+            t = Clock.monotonicNanos();
+            let fed = server.feed(buffer[..n]);
+            clocks.server += Clock.monotonicNanos() - t;
+            if (fed.isErr()) {
+                die("the server refused the client's records");
+            }
+        }
+        while (true) {
+            var t = Clock.monotonicNanos();
+            let n = server.takeOutput(mut buffer);
+            clocks.server += Clock.monotonicNanos() - t;
+            if (n == 0) {
+                break;
+            }
+            moved = true;
+            t = Clock.monotonicNanos();
+            let fed = client.feed(buffer[..n]);
+            clocks.client += Clock.monotonicNanos() - t;
+            if (fed.isErr()) {
+                die("the client refused the server's records");
+            }
+        }
+    }
+}
+
+fn clientConfig(caPem: Slice<u8>, suite: StringView) -> Arc<ClientConfig> {
+    var c = ClientConfig.create()!;
+    match (c.trustPem(caPem)) {
+        Ok(_) => {}
+        Err(_) => { die("the CA"); }
+    }
+    if (!c.setCipherSuites13(suite)!) {
+        die("the suite");
+    }
+    if (!c.setKeyShares([X25519][..])) {
+        die("the key share");
+    }
+    return Arc.create(c)!;
+}
+
+fn serverConfig(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Arc<ServerConfig> {
+    let s = match (ServerConfig.create(chainPem, keyPem)) {
+        Ok(s) => s,
+        Err(_) => { die("the server's certificate or key"); }
+    };
+    return Arc.create(s)!;
+}
+
+/// One connection's handshake; the client's session for the next, if `keep`.
+fn handshake(
+    client: borrow Arc<ClientConfig>, server: borrow Arc<ServerConfig>, session: TlsSession?,
+    resumed: bool, clocks: borrow mut Clocks, buffer: SliceMut<u8>,
+) -> TlsSession? {
+    var t = Clock.monotonicNanos();
+    var c = match (ClientConnection.create(client.clone(), "localhost", session)) {
+        Ok(c) => c,
+        Err(_) => { die("no client"); }
+    };
+    clocks.client += Clock.monotonicNanos() - t;
+    t = Clock.monotonicNanos();
+    var s = ServerConnection.create(server.clone());
+    clocks.server += Clock.monotonicNanos() - t;
+    pump(mut c, mut s, mut clocks, mut buffer);
+    if (!c.isHandshakeDone() || !s.isHandshakeDone()) {
+        die("the handshake did not finish");
+    }
+    if (c.resumed() != resumed) {
+        die(if (resumed) "the session was not resumed" else "a full handshake resumed");
+    }
+    t = Clock.monotonicNanos();
+    let next = c.takeSession();
+    clocks.client += Clock.monotonicNanos() - t;
+    return next;
+}
+
+fn report(scenario: StringView, count: u64, bytes: u64, clocks: borrow Clocks) {
+    Console.write("{\"impl\": \"ceetls\", \"scenario\": \"");
+    Console.write(scenario);
+    Console.write("\", \"count\": ");
+    Console.write(count);
+    Console.write(", \"bytes\": ");
+    Console.write(bytes);
+    Console.write(", \"client_ns\": ");
+    Console.write(clocks.client);
+    Console.write(", \"server_ns\": ");
+    Console.write(clocks.server);
+    Console.write("}\n");
+}
+
+/// Microseconds an operation, each run for a fifth of the budget: what a handshake's cost is made of.
+fn primitives(dir: StringView, budget: u64) {
+    let slice = budget / 5;
+    let x = X25519PrivateKey.generate() ?? { die("x25519"); };
+    let peer = (X25519PrivateKey.generate() ?? { die("x25519"); }).publicKey();
+    var n: u64 = 0;
+    var t = Clock.monotonicNanos();
+    while (Clock.monotonicNanos() - t < slice) {
+        let _ = x.sharedSecret(peer[..]);
+        n += 1;
+    }
+    line("x25519", Clock.monotonicNanos() - t, n);
+    let p = P256PrivateKey.generate() ?? { die("p256"); };
+    let digest = [7u8; 32];
+    n = 0;
+    t = Clock.monotonicNanos();
+    var sig = [0u8; 64];
+    while (Clock.monotonicNanos() - t < slice) {
+        sig = p.signSha256(digest);
+        n += 1;
+    }
+    line("p256-sign", Clock.monotonicNanos() - t, n);
+    let pub256 = p.publicKey();
+    n = 0;
+    t = Clock.monotonicNanos();
+    while (Clock.monotonicNanos() - t < slice) {
+        if (!pub256.verify(digest[..], sig[..])) {
+            die("p256 verify");
+        }
+        n += 1;
+    }
+    line("p256-verify", Clock.monotonicNanos() - t, n);
+    let path = joined(dir, "rsa.key.der");
+    let der = readWhole(path.view());
+    let rsa = RsaPrivateKey.fromDer(der.view()) ?? { die("rsa key"); };
+    var out = [0u8; 256];
+    n = 0;
+    t = Clock.monotonicNanos();
+    while (Clock.monotonicNanos() - t < slice) {
+        if (!rsa.signPss(RsaHash.Sha256, digest[..], mut out[..])) {
+            die("rsa sign");
+        }
+        n += 1;
+    }
+    line("rsa2048-sign", Clock.monotonicNanos() - t, n);
+    let verifier = rsa.publicKey();
+    n = 0;
+    t = Clock.monotonicNanos();
+    while (Clock.monotonicNanos() - t < slice) {
+        if (!verifier.verifyPss(RsaHash.Sha256, digest[..], out[..], 32)) {
+            die("rsa verify");
+        }
+        n += 1;
+    }
+    line("rsa2048-verify", Clock.monotonicNanos() - t, n);
+}
+
+fn line(what: StringView, ns: u64, n: u64) {
+    Console.write("{\"impl\": \"ceetls\", \"primitive\": \"");
+    Console.write(what);
+    Console.write("\", \"count\": ");
+    Console.write(n);
+    Console.write(", \"ns\": ");
+    Console.write(ns);
+    Console.write("}\n");
+}
+
+fn main() -> i32 {
+    let dir = Process.argument(1) ?? { die("usage: bench_ceetls <certificates> <scenario> <seconds>"); };
+    let scenario = Process.argument(2) ?? { die("no scenario"); };
+    let seconds = (Process.argument(3) ?? "2").parseInt<u64>() ?? { die("seconds"); };
+    let budget = seconds * 1000000000;
+    let rsa = scenario == "handshake-rsa";
+    let leaf = joined(dir, if (rsa) "rsa.pem" else "ecdsa.pem");
+    let key = joined(dir, if (rsa) "rsa.key" else "ecdsa.key");
+    let ca = joined(dir, if (rsa) "rsa-ca.pem" else "ecdsa-ca.pem");
+    let suite = if (scenario == "bulk-aes256") "TLS_AES_256_GCM_SHA384"
+        else if (scenario == "bulk-chacha") "TLS_CHACHA20_POLY1305_SHA256"
+        else "TLS_AES_128_GCM_SHA256";
+    let caPem = readWhole(ca.view());
+    let client = clientConfig(caPem.view(), suite);
+    let leafPem = readWhole(leaf.view());
+    let keyPem = readWhole(key.view());
+    let server = serverConfig(leafPem.view(), keyPem.view());
+    var buffer = Vector<u8>.create();
+    buffer.resize(CHUNK + 4096, 0)!;
+    var clocks = Clocks { client: 0, server: 0 };
+    var count: u64 = 0;
+    var bytes: u64 = 0;
+    let start = Clock.monotonicNanos();
+    if (scenario == "handshake-ecdsa" || scenario == "handshake-rsa") {
+        while (Clock.monotonicNanos() - start < budget) {
+            let _ = handshake(client, server, null, false, mut clocks, mut buffer[..]);
+            count += 1;
+        }
+    } else if (scenario == "resume") {
+        var throwaway = Clocks { client: 0, server: 0 };
+        var session = handshake(client, server, null, false, mut throwaway, mut buffer[..]);
+        while (Clock.monotonicNanos() - start < budget) {
+            let s = session ?? { die("no ticket"); };
+            session = handshake(client, server, Some(s), true, mut clocks, mut buffer[..]);
+            count += 1;
+        }
+    } else if (scenario == "bulk-aes128" || scenario == "bulk-aes256" || scenario == "bulk-chacha") {
+        var c = match (ClientConnection.create(client.clone(), "localhost", null)) {
+            Ok(c) => c,
+            Err(_) => { die("no client"); }
+        };
+        var s = ServerConnection.create(server.clone());
+        var setup = Clocks { client: 0, server: 0 };
+        pump(mut c, mut s, mut setup, mut buffer[..]);
+        var data = Vector<u8>.create();
+        data.resize(CHUNK, 0x5a)!;
+        var received = Vector<u8>.create();
+        received.resize(CHUNK, 0)!;
+        let begin = Clock.monotonicNanos();
+        while (Clock.monotonicNanos() - begin < budget) {
+            var t = Clock.monotonicNanos();
+            if (c.write(data.view()).isErr()) {
+                die("the client could not write");
+            }
+            clocks.client += Clock.monotonicNanos() - t;
+            pump(mut c, mut s, mut clocks, mut buffer[..]);
+            var got: usize = 0;
+            while (got < CHUNK) {
+                t = Clock.monotonicNanos();
+                let n = s.read(mut received[..]);
+                clocks.server += Clock.monotonicNanos() - t;
+                if (n == 0) {
+                    die("the server read less than was sent");
+                }
+                got += n;
+            }
+            count += 1;
+            bytes += CHUNK as u64;
+        }
+    } else if (scenario == "primitives") {
+        primitives(dir, budget);
+        return 0;
+    } else {
+        die("unknown scenario");
+    }
+    report(scenario, count, bytes, clocks);
+    return 0;
+}

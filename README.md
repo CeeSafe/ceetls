@@ -28,6 +28,9 @@ stage 1), [0002](docs/decisions/0002-stage-2-tls13-server.md), [0003](docs/decis
 and [0004](docs/decisions/0004-stage-4-quic-and-dtls.md), each with its progress. Until it has had outside review, do
 not use it to protect anything.
 
+How fast it is against OpenSSL, BoringSSL, rustls, GnuTLS and Go's crypto/tls, and where the time goes:
+[docs/benchmark.md](docs/benchmark.md).
+
 ## Why
 
 - **No C dependency:** no OpenSSL to build for each phone and each target, and TLS in the interpreter and in
