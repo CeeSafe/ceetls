@@ -347,3 +347,35 @@ On TLS 1.2's handshake, which PR #4 adds:
   - **Not done:** ngtcp2's own example client and server, and the quic-interop-runner. Both need sources or
     images that are not on this machine or hanan, and so a download.
   - **Test count:** web_quic now has 26 tests, not 27. ceetls_quic runs 25, without the OpenSSL version test.
+- 2026-12-08: 4b's fuzzing (§5's last row) and RFC 9001's vectors (§3):
+  - **Vectors:** `quic/tests/rfc9001.cee` checks RFC 9001 Appendix A byte for byte through the backend's exports,
+    the functions ngtcp2 calls for every packet:
+    - A.1's Initial secrets, keys, IVs and header protection keys, with the labels;
+    - A.2's 1200-byte client Initial and A.3's server Initial, protected from their plaintext and opened again;
+    - A.4's Retry integrity tag, with §5.8's key and nonce derived from its fixed secret;
+    - A.5's ChaCha20-Poly1305 short-header packet.
+  - **The core's half:** `tests/quic_fuzz_tests.cee` records two conversations whose sides replay recorded
+    randomness: a full handshake, and a resumption with 0-RTT accepted. It feeds fresh replaying servers and
+    clients mutated messages in random pieces. The mutations change, cut, grow, drop, repeat and reorder
+    messages, and move them to another level. The invariants:
+    - no panic;
+    - an error closes the side, and the side takes no more input;
+    - at most 1 MiB of output, and secrets of 32 or 48 bytes;
+    - a side that is done chose h3, has the peer's parameters, and accepted 0-RTT only on a resumption.
+    8000 inputs with seed 7 broke none; 1716 of them still completed a handshake.
+  - **The bridge's half:** `quic/tests/fuzz.cee`. An Initial's keys come from its destination ID alone, so the
+    fuzz opens a real Initial and mutates the TLS message in its CRYPTO frames. A ClientHello's mutations land
+    inside quic_transport_parameters 60% of the time; ngtcp2 decodes those through the backend. The fuzz then
+    protects the packet again and feeds it to a fresh server; the ServerHello side does the same to a fresh client.
+    Every connection must still answer or fail cleanly, with datagrams within size. Two runs of 2000 inputs a
+    side (seeds 3 and 11) broke nothing; about a quarter of the ClientHellos and 40% of the ServerHellos were
+    still taken.
+  - **Found and fixed:** the allocation sweep of the bridge's fuzz found that a connection ngtcp2 had failed could
+    still be asked for a datagram. The case was a failed allocation while reading a client's Initial: no Initial
+    write key was installed, so ngtcp2's `conn_write_handshake_pkt` failed an assertion and aborted the process
+    from a safe call. The shim (`c/quic_shim.c`) now keeps the error that ended a connection: in `read_pkt`, in
+    `handle_expiry`, or a fatal one from a write. After it, `qs_read`, `qs_write`, `qs_handle_expiry` and
+    `qs_migrate` return that error; only `qs_close`'s CONNECTION_CLOSE is still written. web_quic's shim has the
+    same gap, which is CeeSafe.Web's to fix.
+  - **A lesson:** ngtcp2 asserts that its clock never goes back (`conn_update_timestamp`), an abort rather than an
+    error. A caller of `QuicConnection` must keep `now` monotonic. QuicServer does, from `Clock.monotonicNanos`.

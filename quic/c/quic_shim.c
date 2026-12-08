@@ -324,6 +324,11 @@ typedef struct qs_conn {
        client may send (QS_MAX_TOKEN) is not kept. */
     uint8_t new_token[QS_MAX_TOKEN];
     size_t new_token_len;
+    /* The error that ended the connection in ngtcp2_conn_read_pkt or ngtcp2_conn_handle_expiry, or 0. After one,
+       ngtcp2 may only write a CONNECTION_CLOSE (qs_close): writing a packet or running its timers can fail one of
+       its assertions, which aborts the process (the allocation sweep found one: a failed allocation while reading the
+       client's Initial left no Initial write key). qs_write, qs_handle_expiry and qs_migrate return it instead. */
+    int dead;
 } qs_conn;
 
 
@@ -800,9 +805,15 @@ int32_t qs_read(qs_conn *c, const uint8_t *remote, uint32_t ecn, const uint8_t *
     path.remote.addr = (ngtcp2_sockaddr *)&from.storage;
     path.remote.addrlen = from.length;
     ngtcp2_pkt_info pi = {(uint8_t)ecn};
+    if (c->dead) {
+        return c->dead;
+    }
     int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, len, now);
     if (c->queue.failed || c->ids.failed) {
         rv = NGTCP2_ERR_NOMEM; /* the queue could not grow: memory, since flow control bounds it */
+    }
+    if (rv != 0) {
+        c->dead = rv;
     }
     if (rv != 0 && rv != NGTCP2_ERR_DRAINING) {
         ngtcp2_ccerr_set_liberr(&c->last_error, rv, NULL, 0);
@@ -817,7 +828,13 @@ static int64_t qs_write_one(qs_conn *c, uint8_t *out, size_t cap, uint64_t now, 
    written to `to`: ngtcp2 chooses the path, which changes when the peer migrates (RFC 9000 §9) and while a new path is
    validated (§8.2). */
 int64_t qs_write(qs_conn *c, uint8_t *out, size_t cap, uint64_t now, uint32_t *ecn, uint8_t *to) {
+    if (c->dead) {
+        return c->dead;
+    }
     int64_t n = qs_write_one(c, out, cap, now, ecn);
+    if (n < 0 && ngtcp2_err_is_fatal((int)n)) {
+        c->dead = (int)n;
+    }
     if (n > 0 && !qs_addr_bytes(&c->path.remote, to)) {
         return NGTCP2_ERR_INTERNAL;
     }
@@ -827,6 +844,9 @@ int64_t qs_write(qs_conn *c, uint8_t *out, size_t cap, uint64_t now, uint32_t *e
 /* Moves a client connection to the local address `local` (19 bytes): ngtcp2 validates the new path, then uses it
    (RFC 9000 §9.2). 0, or ngtcp2's error. */
 int32_t qs_migrate(qs_conn *c, const uint8_t *local, uint64_t now) {
+    if (c->dead) {
+        return c->dead;
+    }
     qs_addr fresh;
     if (!qs_addr_from(&fresh, local)) {
         return NGTCP2_ERR_INVALID_ARGUMENT;
@@ -916,7 +936,13 @@ uint64_t qs_expiry(qs_conn *c) {
 
 /* Runs the timers due at `now`: 0, or ngtcp2's error (NGTCP2_ERR_IDLE_CLOSE: the idle timeout passed). */
 int32_t qs_handle_expiry(qs_conn *c, uint64_t now) {
+    if (c->dead) {
+        return c->dead;
+    }
     int rv = ngtcp2_conn_handle_expiry(c->conn, now);
+    if (rv != 0) {
+        c->dead = rv;
+    }
     if (rv != 0 && rv != NGTCP2_ERR_IDLE_CLOSE) {
         ngtcp2_ccerr_set_liberr(&c->last_error, rv, NULL, 0);
     }
