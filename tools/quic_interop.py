@@ -12,6 +12,7 @@ CeeSafe.Web itself is only read.
     python3 tools/quic_interop.py --web ~/dev/CeeSafe.Web hq --client .../examples/.libs/osslhqclient
     python3 tools/quic_interop.py --web ~/dev/CeeSafe.Web ngtcp2-h3 --client .../examples/.libs/osslclient
     python3 tools/quic_interop.py ngtcp2-servers --examples .../ngtcp2-1.26.0/examples/.libs
+    python3 tools/quic_interop.py --web ~/dev/CeeSafe.Web endpoint [--image ceetls-endpoint:latest]
     python3 tools/quic_interop.py probe [name ...]
 
 `h3` is examples/h3 with tests/interop/curl_h3.py: curl's HTTP/3 (nghttp3 over ngtcp2 with OpenSSL, an
@@ -26,6 +27,10 @@ for wolfSSL): CeeSafe.Web's docs/milestones/M10.md has the commands.
 `ngtcp2-servers` is the other direction against ngtcp2: ceetls_quic's client (quic/examples/probe) against ngtcp2's
 example servers `osslserver` (h3) and `osslhqserver` (hq-interop, built as the client is), each with and without
 Retry (`-V`), trusting the test CA: a full handshake and a ticket, then a resumption with 0-RTT accepted.
+
+`endpoint` builds CeeSafe.Web's quic-interop-runner server (tests/interop/endpoint, Web ADR 0014 amendment 7) on
+ceetls_quic, and, with --image on a Linux host with Docker, its image: CeeSafe.Web's Dockerfile on the runner's
+endpoint base, without the OpenSSL that web_quic needs. The runner itself is run by hand (docs/quic-interop-runner.md).
 
 `probe` is the other direction against the public: ceetls_quic's client (quic/examples/probe) against public HTTP/3 servers, each
 another QUIC stack, verified with the system's roots: a full handshake and a ticket, then a resumption that offers
@@ -77,12 +82,13 @@ def renamed(work):
     return tls, quic
 
 
-def example(web, work, name, tls, quic):
-    """examples/`name` in `work`, its packages CeeSafe.Web's, but web_tls and web_quic patched to the copies."""
+def example(web, work, name, tls, quic, source=None):
+    """examples/`name` (or `source`, a directory of the checkout) in `work`, its packages CeeSafe.Web's, but web_tls
+    and web_quic patched to the copies."""
     root = work / name
-    copy(web / "examples" / name, root)
+    copy(web / (source or f"examples/{name}"), root)
     manifest = root / "ceesafe.toml"
-    text = manifest.read_text().replace('path = "../../packages/', f'path = "{web}/packages/')
+    text = re.sub(r'path = "(\.\./)+packages/', f'path = "{web}/packages/', manifest.read_text())
     text += ("\n[patch]\n"
              f'web_tls = {{ path = "{tls}" }}\n'
              f'web_quic = {{ path = "{quic}" }}\n'
@@ -129,6 +135,22 @@ def probe(names):
     return 0 if passed == len(names) else 1
 
 
+def image(web, root, tag):
+    """The runner's image of the endpoint built in `root`, tagged `tag`: CeeSafe.Web's Dockerfile, no OpenSSL."""
+    docker = web / "tests" / "interop" / "endpoint" / "docker"
+    context = pathlib.Path(tempfile.mkdtemp(prefix="ceetls-endpoint-image-"))
+    try:
+        shutil.copy(docker / "run_endpoint.sh", context)
+        shutil.copy(root / "out" / "endpoint", context / "endpoint")
+        (context / "lib").mkdir()  # the Dockerfile copies web_quic's OpenSSL from here: ceetls_quic has none
+        (context / "lib" / "README").write_text("ceetls_quic links no OpenSSL.\n")
+        dockerfile = (docker / "Dockerfile").read_text()
+        (context / "Dockerfile").write_text("# ceetls: CeeSafe.Web's endpoint image, on ceetls_quic.\n" + dockerfile)
+        return run(["docker", "build", "-q", "-t", tag, context])
+    finally:
+        shutil.rmtree(context)
+
+
 def ngtcp2_servers(examples):
     """quic/examples/probe against ngtcp2's servers in `examples`: 0 if every case passes."""
     root = ROOT / "quic" / "examples" / "probe"
@@ -171,8 +193,9 @@ def main():
     ap.add_argument("--curl", default="curl", help="for h3: the command that runs a curl with HTTP/3")
     ap.add_argument("--client", help="for hq and ngtcp2-h3: ngtcp2's osslhqclient or osslclient")
     ap.add_argument("--examples", help="for ngtcp2-servers: the directory of osslserver and osslhqserver")
+    ap.add_argument("--image", help="for endpoint: also build this Docker image of it")
     ap.add_argument("--work", help="where to build (default: a new temporary directory, kept)")
-    ap.add_argument("check", choices=["h3", "hq", "ngtcp2-h3", "ngtcp2-servers", "probe"])
+    ap.add_argument("check", choices=["h3", "hq", "ngtcp2-h3", "ngtcp2-servers", "endpoint", "probe"])
     ap.add_argument("names", nargs="*", help="for probe: the servers (default: a list of public ones)")
     args = ap.parse_args()
     if args.check == "probe":
@@ -191,13 +214,16 @@ def main():
         print(f"quic_interop: CeeSafe.Web is at {head[:9]}, not {PIN}: trying it anyway", flush=True)
     work = pathlib.Path(args.work or tempfile.mkdtemp(prefix="ceetls-quic-interop-")).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    name = "hq" if args.check == "hq" else "h3"
+    name = {"hq": "hq", "endpoint": "endpoint"}.get(args.check, "h3")
     for d in ("web_tls", "web_quic", name):
         shutil.rmtree(work / d, ignore_errors=True)
     tls, quic = renamed(work)
-    root = example(web, work, name, tls, quic)
+    source = "tests/interop/endpoint" if name == "endpoint" else None
+    root = example(web, work, name, tls, quic, source)
     if run(["ceesafec", "fetch"], cwd=root) != 0 or run(["ceesafec", "build"], cwd=root) != 0:
         return 1
+    if name == "endpoint":
+        return image(web, root, args.image) if args.image else 0
     if args.check == "h3":
         script = web / "tests" / "interop" / "curl_h3.py"
         return run([sys.executable, script, "--curl", args.curl, root / "out" / name])
