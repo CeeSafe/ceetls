@@ -82,6 +82,8 @@ const CE_CRL_DISTRIBUTION: u8 = 31;
 const CE_POLICIES: u8 = 32;
 const CE_AUTHORITY_KEY_ID: u8 = 35;
 const CE_EXT_KEY_USAGE: u8 = 37;
+/// The most extensions outside id-ce below 64 in one certificate; more are refused.
+const EXTENSIONS_OTHER_MAX: usize = 32;
 
 /// keyUsage's bits (RFC 5280 §4.2.1.3), as bit `n` of a mask.
 public const KEY_USAGE_DIGITAL_SIGNATURE: u16 = 0x0001;
@@ -397,6 +399,10 @@ struct CertificateFields {
         if (!derIntegerIsMinimal(der, serial) || serial.end - serial.start > 21) {
             return Err(bad);
         }
+        // Positive (RFC 5280 §4.1.2.2); a trust anchor is taken as configured.
+        if (!anchor && (der[serial.start] >= 0x80 || (serial.end - serial.start == 1 && der[serial.start] == 0))) {
+            return Err(bad);
+        }
         let innerAlgorithm = derExpect(der, serial.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
         // The two copies of the algorithm must be the same (RFC 5280 §4.1.1.2).
         if (der[innerAlgorithm.at..innerAlgorithm.next] != der[outerAlgorithm.at..outerAlgorithm.next]) {
@@ -512,10 +518,12 @@ struct CertificateFields {
         return Ok();
     }
 
-    /// The extensions: each at most once; an unknown one refused when critical.
+    /// The extensions: each at most once, whatever its OID (RFC 5280 §4.2); an unknown one refused when critical.
     fn readExtensions(borrow mut this, der: Slice<u8>, list: DerElement) -> Result<void, CertificateError> {
         let bad = CertificateError.Malformed;
-        var seen: u64 = 0; // bit n: id-ce n, for n below 64
+        var seen: u64 = 0;                                              // bit n: id-ce n, for n below 64
+        var others = [Span { start: 0, end: 0 }; EXTENSIONS_OTHER_MAX]; // the OIDs of the rest, to find a repeat
+        var otherCount: usize = 0;
         var at = list.start;
         while (at < list.end) {
             let x = derExpect(der, at, list.end, DER_SEQUENCE) ?? { return Err(bad); };
@@ -547,11 +555,24 @@ struct CertificateFields {
                     return Err(bad);
                 }
                 let known = this.readExtension(der, n, value.start, value.end)?;
-                if (!known && critical) {
+                // A critical CRL distribution point asks for a revocation check, which ceetls does not make.
+                if ((!known || n == CE_CRL_DISTRIBUTION) && critical) {
                     return Err(CertificateError.UnknownCriticalExtension);
                 }
-            } else if (critical) {
-                return Err(CertificateError.UnknownCriticalExtension);
+            } else {
+                if (critical) {
+                    return Err(CertificateError.UnknownCriticalExtension);
+                }
+                for (k in 0..otherCount) {
+                    if (der[others[k].start..others[k].end] == der[oid.start..oid.end]) {
+                        return Err(CertificateError.DuplicateExtension);
+                    }
+                }
+                if (otherCount == EXTENSIONS_OTHER_MAX) {
+                    return Err(bad);
+                }
+                others[otherCount] = Span { start: oid.start, end: oid.end };
+                otherCount += 1;
             }
             at = x.next;
         }
@@ -603,6 +624,10 @@ struct CertificateFields {
                 at = b.next;
             }
             if (at < s.end) {
+                // pathLenConstraint only with cA TRUE (RFC 5280 §4.2.1.9).
+                if (!this.ca) {
+                    return Err(bad);
+                }
                 let p = derExpect(der, at, s.end, DER_INTEGER) ?? { return Err(bad); };
                 this.pathLength = derSmallInteger(der, p) ?? { return Err(bad); };
                 at = p.next;
@@ -615,6 +640,11 @@ struct CertificateFields {
         if (n == CE_KEY_USAGE) {
             let b = derExpect(der, start, end, DER_BIT_STRING) ?? { return Err(bad); };
             if (b.next != end || b.end - b.start < 2 || b.end - b.start > 3 || der[b.start] > 7) {
+                return Err(bad);
+            }
+            // The unused bits are zero, as DER requires. DER would also leave a trailing zero byte out; one is taken,
+            // as it changes nothing and CAs write it (Trustwave's Global ECC roots: 03 03 07 06 00).
+            if ((der[b.end - 1] & ((1u8 << der[b.start]) - 1)) != 0) {
                 return Err(bad);
             }
             var mask: u16 = 0;
