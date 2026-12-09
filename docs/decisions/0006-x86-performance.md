@@ -282,3 +282,13 @@ About 3 weeks, half of it in CeeSafe.
     p - 2, 2^383 - 1, R² and others), then 10,000 random pairs and squares below p: 40 s interpreted. 826 compiled.
   - **Constant time.** `p384FpMontMul` joins BRANCH_FREE: no conditional branch on Apple clang, gcc-16, gcc 12 and
     clang 14.
+- 2026-12-09: C1's first half and C2 released in ceesafec 0.95.74 (CeeSafe 9d0b913e, tag v0.95.74), on 0.95.73;
+  ceetls adopts them.
+  - **The change.** `mac` is one `carryingMulAdd`, and RSA's squaring diagonal one `wideningMul`. X25519 and
+    Poly1305 keep `wrappingMul` and `mulHigh`, as measured above. CI, the README and every package's `ceesafec`
+    line move to 0.95.74. The AES-GCM counter fix is in the runtime, so it needs no change here.
+  - **Measured on hanan**, P-384 micro-benchmark A/B against the written-out field on 0.95.72: ECDH ×1.20 (1,018 to
+    1,221 a second), signing ×1.19 (2,523 to 3,012), verification ×1.20 (962 to 1,152). RSA and P-256 as in C2's
+    entry above.
+  - **Tests.** 826 compiled; web 23, dtls 2, quic 31; every package CI checks passes `ceesafec check`.
+  - **Constant time.** BRANCH_FREE's 19 functions have no conditional branch on Apple clang and gcc-16.

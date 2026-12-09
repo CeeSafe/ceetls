@@ -1,7 +1,7 @@
 // P-256 (NIST secp256r1; SEC 1, FIPS 186-5): its field, its scalars, its points, and ECDH.
 //
 // Both moduli, the field's p and the group order n, use Montgomery arithmetic on four 64-bit limbs (CIOS), with
-// `wrappingMul` and `mulHigh` for products, `carryingAdd` and `borrowingSub` for carries and borrows (CeeSafe ADR
+// `carryingMulAdd` for products (CeeSafe ADR 0336), `carryingAdd` and `borrowingSub` for carries and borrows (ADR
 // 0332), and `Secret.barrier` on every mask made from one (ADR 0324): no branch on a secret, and no `+`, `-` or `*`
 // on one (the package's rule, ADR 0001 §6). Points are projective (X : Y : Z) and
 // use the complete formulas of Renes, Costello and Batina (2016), algorithms 4 and 6 for a = -3, which have no
@@ -38,11 +38,7 @@ const P256_N_MINUS_2: [u64; 4] = [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffff
 // ---- Limb arithmetic ----
 
 /// a + b·c + d, as (low, high): at most (2^64 - 1)^2 + 2(2^64 - 1) = 2^128 - 1, so it fits.
-fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
-    let (s1, c1) = b.wrappingMul(c).carryingAdd(a, 0);
-    let (s2, c2) = s1.carryingAdd(d, 0);
-    return (s2, b.mulHigh(c).wrappingAdd(c1).wrappingAdd(c2));
-}
+fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) => b.carryingMulAdd(c, a, d); // one product (CeeSafe ADR 0336)
 
 /// a + b + carry (carry 0 or 1), as (sum, carry out): one add-with-carry (CeeSafe ADR 0332).
 fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) => a.carryingAdd(b, carry);

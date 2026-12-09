@@ -184,8 +184,9 @@ struct CtModulus {
         }
         var carry: u64 = 0;
         for (i in 0..size) {
-            let (lo, c1) = adc(t[2 * i], a[i].wrappingMul(a[i]), carry);
-            let (hi, c2) = adc(t[2 * i + 1], a[i].mulHigh(a[i]), c1);
+            let (square, squareHigh) = a[i].wideningMul(a[i]);
+            let (lo, c1) = adc(t[2 * i], square, carry);
+            let (hi, c2) = adc(t[2 * i + 1], squareHigh, c1);
             t[2 * i] = lo;
             t[2 * i + 1] = hi;
             carry = c2;

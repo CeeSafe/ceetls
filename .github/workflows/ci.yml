@@ -16,7 +16,7 @@ concurrency:
 
 env:
   # The release stage 4b needs: lib/std's AES block cipher (CeeSafe ADR 0329), for QUIC's header protection.
-  CEESAFE_VERSION: v0.95.71
+  CEESAFE_VERSION: v0.95.74
 
 defaults:
   run:
