@@ -361,6 +361,82 @@ fn p384ScalarMul(k: [u64; 6], p: P384Point) -> P384Point {
     return r;
 }
 
+/// P + Q for an affine Q = (qx, qy), not the point at infinity: Renes, Costello and Batina (2016), algorithm 5
+/// (complete mixed addition, a = -3), as P-256's `pointAddAffine`.
+fn p384AddAffine(p: P384Point, qx: [u64; 6], qy: [u64; 6]) -> P384Point {
+    var t0 = p384FpMul(p.x, qx);
+    var t1 = p384FpMul(p.y, qy);
+    var t3 = p384FpAdd(qx, qy);
+    var t4 = p384FpAdd(p.x, p.y);
+    t3 = p384FpMul(t3, t4);
+    t4 = p384FpAdd(t0, t1);
+    t3 = p384FpSub(t3, t4);
+    t4 = p384FpMul(qy, p.z);
+    t4 = p384FpAdd(t4, p.y);
+    var y3 = p384FpMul(qx, p.z);
+    y3 = p384FpAdd(y3, p.x);
+    var z3 = p384FpMul(P384_B, p.z);
+    var x3 = p384FpSub(y3, z3);
+    z3 = p384FpAdd(x3, x3);
+    x3 = p384FpAdd(x3, z3);
+    z3 = p384FpSub(t1, x3);
+    x3 = p384FpAdd(t1, x3);
+    y3 = p384FpMul(P384_B, y3);
+    t1 = p384FpAdd(p.z, p.z);
+    var t2 = p384FpAdd(t1, p.z);
+    y3 = p384FpSub(y3, t2);
+    y3 = p384FpSub(y3, t0);
+    t1 = p384FpAdd(y3, y3);
+    y3 = p384FpAdd(t1, y3);
+    t1 = p384FpAdd(t0, t0);
+    t0 = p384FpAdd(t1, t0);
+    t0 = p384FpSub(t0, t2);
+    t1 = p384FpMul(t4, y3);
+    t2 = p384FpMul(t0, y3);
+    y3 = p384FpMul(x3, z3);
+    y3 = p384FpAdd(y3, t2);
+    x3 = p384FpMul(t3, x3);
+    x3 = p384FpSub(x3, t1);
+    z3 = p384FpMul(t4, z3);
+    t1 = p384FpMul(t3, t0);
+    z3 = p384FpAdd(z3, t1);
+    return P384Point { x: x3, y: y3, z: z3 };
+}
+
+/// Entry `e` of a flat P-384 G table: its limbs 6·e to 6·e + 5.
+fn p384TableEntry(table: borrow [u64; 8640], e: usize) -> [u64; 6] {
+    var r = [0u64; 6];
+    for (i in 0..6usize) {
+        r[i] = table[6 * e + i];
+    }
+    return r;
+}
+
+/// k·G for a scalar of six limbs, by the comb over P384_G_TABLE (ADR 0005 §2.2, step 4), as P-256's `baseMul`: for
+/// each of k's 96 4-bit windows the row is read whole and the digit's entry kept by a mask, then added; a digit of 0
+/// keeps the sum by a mask.
+fn p384BaseMul(k: [u64; 6]) -> P384Point {
+    var r = P384Point.infinity();
+    var x = [0u64; 6];
+    var y = [0u64; 6];
+    for (window in 0..96usize) {
+        let digit = (k[window / 16] >> ((window % 16) * 4) as u64) & 15;
+        for (j in 0..15usize) {
+            let mask = zeroMask(digit ^ ((j + 1) as u64));
+            x = select6(mask, p384TableEntry(P384_G_TABLE_X, 15 * window + j), x);
+            y = select6(mask, p384TableEntry(P384_G_TABLE_Y, 15 * window + j), y);
+        }
+        let sum = p384AddAffine(r, x, y);
+        let keep = zeroMask(digit);
+        r.x = select6(keep, r.x, sum.x);
+        r.y = select6(keep, r.y, sum.y);
+        r.z = select6(keep, r.z, sum.z);
+    }
+    Secret.wipe(mut x);
+    Secret.wipe(mut y);
+    return r;
+}
+
 /// The affine coordinates (Montgomery form) of `p`, and all ones when it is the point at infinity (then they are
 /// 0 and 0).
 fn p384ToAffine(p: P384Point) -> ([u64; 6], [u64; 6], u64) {
@@ -412,7 +488,7 @@ fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>) -> [u8; 96] {
             nonces.reject();
             continue;
         }
-        let (rx, ry, infinity) = p384ToAffine(p384ScalarMul(k, P384Point.generator()));
+        let (rx, ry, infinity) = p384ToAffine(p384BaseMul(k));
         let r = p384FnReduce(p384FpFromMont(rx));
         // r and s are the signature: testing them for 0 reveals nothing more.
         if (isZero6(r) != 0) {
@@ -470,7 +546,15 @@ fn p384EcdsaVerifyPublic(q: P384Point, digest: Slice<u8>, r: [u64; 6], s: [u64; 
     let w = p384FnInvert(p384FnToMont(s));
     let u1 = wnaf5Public(p384FnFromMont(p384FnMul(p384FnToMont(e), w))[..]);
     let u2 = wnaf5Public(p384FnFromMont(p384FnMul(p384FnToMont(r), w))[..]);
-    let gTable = p384OddMultiples(P384Point.generator());
+    // G's odd multiples are the comb table's first row: entries 0, 2, …, 14 are G, 3G, …, 15G.
+    var gTable = [P384Point.generator(); 8];
+    for (j in 0..8usize) {
+        gTable[j] = P384Point {
+            x: p384TableEntry(P384_G_TABLE_X, 2 * j),
+            y: p384TableEntry(P384_G_TABLE_Y, 2 * j),
+            z: P384_ONE_P,
+        };
+    }
     let qTable = p384OddMultiples(q);
     var point = P384Point.infinity();
     var started = false;
@@ -602,7 +686,7 @@ public struct P384PrivateKey {
 
     /// The public key: d·G.
     public fn publicKey(borrow this) -> P384PublicKey {
-        let (x, y, infinity) = p384ToAffine(p384ScalarMul(this.d, P384Point.generator()));
+        let (x, y, infinity) = p384ToAffine(p384BaseMul(this.d));
         return P384PublicKey { x: x, y: y };
     }
 

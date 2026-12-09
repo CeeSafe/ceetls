@@ -344,4 +344,26 @@ compilers, and in step 7, if the C compiler does not vectorize.
       have |t| at most 2.7, and the control's leak is found.
   - **A fix.** Step 2 made `RsaPrivateKey` a type that is not copied, which broke `tools/timing`. The gates had
     not built `tools/`. Fixed in its own commit; the gates now also check every package that CI checks.
-  - **P-384.** Its table (about 140 KB) is next.
+- 2026-12-09: step 4, the G table, P-384 (§2.2):
+  - **The table.** The same tool, now for both curves, writes `src/crypto/p384_table.cee`: 96 windows, 1,440
+    points, 135 KB.
+  - **The code.** `p384BaseMul` and `p384AddAffine` mirror P-256's. P-384 signing and key generation use the comb,
+    and its verification takes G's odd multiples from the table.
+  - **Measured.** The benchmark has no P-384 row. By the timing test's medians, before and after on the same
+    machine, P-384 signing is ×3.0 faster (1,001 to 329 µs).
+  - **Tests.** In `tests/comb_tests.cee`, as for P-256:
+    - every entry against ceetls's own point arithmetic;
+    - 2,000 mixed additions against `p384Add`;
+    - the comb against `p384ScalarMul` on 24 random and 6 edge scalars.
+  - **Statics, not constants.** The tables are now `static`, for P-256 too.
+    - CeeSafe folds a `const` into every use, so each entry read built the whole table as a C temporary. clang
+      optimized that away, and P-256's speed is the same either way. gcc and the interpreter might not, and the
+      P-384 test's frame went over the 256 KiB limit.
+    - A static is one object with an address, which is a table's job (CeeSafe ADR 0180).
+  - **Constant time.**
+    - The assembly scan now finds a stack protector's guard up to eight lines before its branch, not four: arm64
+      clang reloads the frame in between. `pointAddAffine` and `p384AddAffine` then show no conditional branch on
+      clang or gcc-16. `p384BaseMul`'s branches are its loop counters.
+    - The timing test passes: p384-sign, p384-ecdh and p256-sign all have |t| at most 3.3, and the control's leak
+      is found.
+

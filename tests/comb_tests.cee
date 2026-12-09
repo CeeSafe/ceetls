@@ -1,5 +1,6 @@
-// P-256's comb (ADR 0005 §2.2, step 4): the generated G table against ceetls's own point arithmetic, the mixed
-// addition against the projective one, and k·G by the comb against scalarMul, which it replaced for k·G.
+// P-256's and P-384's combs (ADR 0005 §2.2, step 4): the generated G tables against ceetls's own point arithmetic,
+// the mixed additions against the projective ones, and k·G by the comb against the scalar multiplication it replaced
+// for k·G.
 
 /// Whether projective P is the affine point (x, y): X = x·Z and Y = y·Z, and Z is not 0.
 fn isAffinePoint(p: ProjectivePoint, x: [u64; 4], y: [u64; 4]) -> bool =>
@@ -72,6 +73,79 @@ fn p256CombMatchesScalarMul() -> Result<void, TestFailure> {
     for (n in 0..64usize) {
         let k = if (n < 6) edges[n] else [r.next(), r.next(), r.next(), r.next()];
         Check.isTrue(samePoint(baseMul(k), scalarMul(k, ProjectivePoint.generator())), "the same multiple")?;
+    }
+    return Ok();
+}
+
+/// Whether projective P-384 P is the affine point (x, y).
+fn p384IsAffinePoint(p: P384Point, x: [u64; 6], y: [u64; 6]) -> bool =>
+    isZero6(p.z) == 0 && p384FpMul(x, p.z) == p.x && p384FpMul(y, p.z) == p.y;
+
+/// Whether P-384 points P and Q are the same point (either may be the point at infinity).
+fn p384SamePoint(p: P384Point, q: P384Point) -> bool =>
+    p384FpMul(p.x, q.z) == p384FpMul(q.x, p.z) && p384FpMul(p.y, q.z) == p384FpMul(q.y, p.z);
+
+@test
+fn p384CombTableIsGsMultiples() -> Result<void, TestFailure> {
+    var base = P384Point.generator();
+    for (i in 0..96usize) {
+        var point = base;
+        for (j in 0..15usize) {
+            if (j > 0) {
+                point = p384Add(point, base);
+            }
+            let e = 15 * i + j;
+            Check.isTrue(
+                p384IsAffinePoint(point, p384TableEntry(P384_G_TABLE_X, e), p384TableEntry(P384_G_TABLE_Y, e)),
+                "an entry",
+            )?;
+        }
+        base = p384Add(point, base);
+    }
+    return Ok();
+}
+
+@test
+fn p384MixedAdditionMatchesProjective() -> Result<void, TestFailure> {
+    var r = FuzzRandom.seeded(9);
+    for (n in 0..2000) {
+        let e = r.below(1440);
+        let qx = p384TableEntry(P384_G_TABLE_X, e);
+        let qy = p384TableEntry(P384_G_TABLE_Y, e);
+        let q = P384Point { x: qx, y: qy, z: P384_ONE_P };
+        var p = P384Point.infinity();
+        let kind = n % 4;
+        if (kind == 0) {
+            let f = r.below(1440);
+            p = P384Point { x: p384TableEntry(P384_G_TABLE_X, f), y: p384TableEntry(P384_G_TABLE_Y, f), z: P384_ONE_P };
+        } else if (kind == 1) {
+            p = q;
+        } else if (kind == 2) {
+            p = P384Point { x: qx, y: p384FpSub([0u64; 6], qy), z: P384_ONE_P };
+        }
+        var lambda = [r.next(), r.next(), r.next(), r.next(), r.next(), r.next() >> 1];
+        lambda[0] = lambda[0] | 1;
+        let scaled = P384Point { x: p384FpMul(p.x, lambda), y: p384FpMul(p.y, lambda), z: p384FpMul(p.z, lambda) };
+        Check.isTrue(p384SamePoint(p384AddAffine(scaled, qx, qy), p384Add(p, q)), "the same sum")?;
+    }
+    return Ok();
+}
+
+@test
+fn p384CombMatchesScalarMul() -> Result<void, TestFailure> {
+    var r = FuzzRandom.seeded(10);
+    let all: u64 = 0xFFFFFFFFFFFFFFFF;
+    let edges = [
+        [0u64; 6],
+        [1u64, 0, 0, 0, 0, 0],
+        [P384_N[0] - 1, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]],
+        [all, all, all, all, all, all],
+        [0u64, 0, 0, 0, 0, 0xF000000000000000],
+        [0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F],
+    ];
+    for (n in 0..30usize) {
+        let k = if (n < 6) edges[n] else [r.next(), r.next(), r.next(), r.next(), r.next(), r.next()];
+        Check.isTrue(p384SamePoint(p384BaseMul(k), p384ScalarMul(k, P384Point.generator())), "the same multiple")?;
     }
     return Ok();
 }

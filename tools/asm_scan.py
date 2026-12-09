@@ -58,6 +58,9 @@ DEFAULT = [
     "ceeF_modAdd6",
     "ceeF_modSub6",
     "ceeF_p384Add",
+    # P-384's comb and mixed addition (ADR 0005 §2.2, step 4).
+    "ceeF_p384BaseMul",
+    "ceeF_p384AddAffine",
     "ceeF_p384Double",
     "ceeF_p384ScalarMul",
     "ceeF_p384ToAffine",
@@ -166,11 +169,12 @@ def main():
                         failures.append("%s on %s: not found" % (name, cc))
                     continue
                 # Each branch with the instructions before it, so a reader sees what it tests. A stack
-                # protector's check (the canary compared before the return) is public, and kept apart.
+                # protector's check (the canary compared before the return) is public, and kept apart: the guard
+                # is loaded up to eight lines before the branch (arm64 clang puts the frame's reload between).
                 branches, guards = [], []
                 for k, l in enumerate(body):
                     if BRANCH.match(l):
-                        before = [b.strip() for b in body[max(0, k - 4):k] if b.strip() and not b.strip().startswith(".")]
+                        before = [b.strip() for b in body[max(0, k - 8):k] if b.strip() and not b.strip().startswith(".")]
                         entry = (l.strip(), before[-3:])
                         (guards if any(STACK_GUARD.search(b) for b in before) else branches).append(entry)
                 selects = [l.strip() for l in body if SELECT.match(l)]
