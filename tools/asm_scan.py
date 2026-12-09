@@ -79,6 +79,8 @@ DEFAULT = [
     "ceeM_9CtModulus_reduceWide",
     "ceeM_9CtModulus_power",
     "ceeM_9CtModulus_square",
+    "ceeM_9CtModulus_mulInto",
+    "ceeM_9CtModulus_squareInto",
     "ceeM_13RsaPrivateKey_half",
     "ceeM_13RsaPrivateKey_privateOperation",
     # The CRT recombination (ADR 0005 §2.2, step 2). The blinding pair's freshBlinding and takeBlinding are inlined

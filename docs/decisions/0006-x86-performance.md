@@ -240,3 +240,33 @@ About 3 weeks, half of it in CeeSafe.
     clang 14.
   - **Still to do.** The P-256 client is at 1,405 against the target of 1,487; C2 (one multiplication per product)
     is expected to close it. P-384 gets the same treatment after C2.
+- 2026-12-09: step 3, RSA's working arrays (§2.2):
+  - **The change.**
+    - `mulInto` and `squareInto` write into the caller's buffer, with the caller's working space, and zero only the
+      limbs in use. `mul` and `square` stay as wrappers for the paths that are not hot.
+    - `power` alternates five squarings between two buffers. It reuses its window's choice, and wipes its working
+      space once, at the end.
+    - `ctReduceOnce` makes two passes, the first for the final borrow only, instead of keeping the difference in
+      1 KiB.
+  - **Measured on hanan**, A/B against step 2's build: the RSA server ×1.25 (346 to 433); the client unchanged.
+    `squareInto` is 55% of the server's run.
+  - **What is left: the carry on the stack.** The `carryingAdd` in `mac` is emitted as a call that writes the
+    carry through a pointer into a stack tuple. In a loop that also stores to `t` through a pointer, gcc cannot
+    keep it in a register: each carry is stored and loaded again, on the critical path, and that one load is 27% of
+    `squareInto`'s samples. P-256's straight-line `fpMontMul` does not have this problem. C2 (one widening
+    product) removes it; experiment B was ×1.29. C2's proposal also asks for `carryingAdd` to be emitted without the
+    pointer.
+  - **Tests.** 825 compiled; eight signing tests interpreted (the blinding pair, the 2049-bit key, five of
+    Wycheproof's signing cases, a TLS server with a PKCS #1 key); the allocation sweep on the signing tests.
+  - **Constant time.** `mulInto` and `squareInto` join the scan's reviewed list beside `mul` and `square`. Their
+    branches (clang, arm64) are the loops over the limb count, the range checks, and the vectorizer's checks that
+    buffers do not overlap.
+- 2026-12-09: C2, CeeSafe ADR 0336 (`wideningMul`, `carryingMulAdd`, and carries emitted through a scalar of the
+  call's own), accepted ("I accept ADR 0336 as written") and implemented on CeeSafe branch `adr/0336-widening-mul`;
+  not yet released.
+  - **Measured on hanan**, A/B with that compiler, `mac` as `carryingMulAdd` and RSA's squaring diagonal as one
+    `wideningMul`: RSA handshakes ×1.25 / ×1.82 (server 343 to 623), P-256 ×1.08 / ×1.05 (client 1,400 to 1,510:
+    past its target of 1,487), resumption and ChaCha20-Poly1305 unchanged.
+  - **Not in X25519 or Poly1305.** There, every product is independent, and `wideningMul` was ×0.95 on resumption
+    and ×0.97 on ChaCha20-Poly1305. They keep `wrappingMul` and `mulHigh`.
+  - ceetls adopts it once a ceesafec with it is released, and CI moves to that version.
