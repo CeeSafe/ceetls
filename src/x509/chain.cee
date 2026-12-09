@@ -65,9 +65,12 @@ const CHAIN_MAX_PEER: usize = 64;
 /// Trust anchors: the roots a chain must end at.
 public struct TrustStore {
     roots: Vector<Certificate>;
+    /// SHA-256 chained over each anchor's SHA-256, in the order they were added: two stores with the same anchors,
+    /// added in the same order (a `copy`), have the same identity. A client's session is bound to it.
+    identity: [u8; 32];
 
     /// No anchors yet.
-    public fn create() -> TrustStore => TrustStore { roots: Vector<Certificate>.create() };
+    public fn create() -> TrustStore => TrustStore { roots: Vector<Certificate>.create(), identity: [0u8; 32] };
 
     /// How many anchors there are.
     public fn length(borrow this) -> usize => this.roots.length;
@@ -92,6 +95,10 @@ public struct TrustStore {
         if (this.roots.push(c).isErr()) {
             return Err(CertificateError.OutOfMemory);
         }
+        var h = Sha256.create();
+        h.update(this.identity[..]);
+        h.update(Sha256.of(der)[..]);
+        this.identity = h.finish();
         return Ok();
     }
 
