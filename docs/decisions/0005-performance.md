@@ -468,3 +468,11 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - ChaCha20's vectors go to a CeeSafe ADR proposing vector types in lib/std (question 5): clang and gcc did not
     vectorize the portable code.
   Steps 5 and the rest of 2 and 7 wait on those ADRs; this stage's other steps are done.
+- 2026-12-09: the two CeeSafe ADRs, proposed (numbers agreed with the other sessions):
+  - **CeeSafe ADR 0332, `carryingAdd` and `borrowingSub`** (branch `adr/0332-carrying-add`). A 2048-bit Montgomery
+    multiplication in C, with the carries as ceesafec emits them today and with native carries: ×2.04 on x86-64
+    gcc 12, ×2.26 on clang 14, ×1.4–2.0 on arm64. `_addcarry_u64` (x86-64) and `__builtin_addcll` (arm64) compile a
+    four-limb addition to one `add` and three `adc`. It asks for ADR 0324's value barrier in the same release.
+  - **CeeSafe ADR 0333, `U32x4` and `U64x2`** (branch `adr/0333-vector-types`). ChaCha20's four blocks in C with
+    `vector_size(16)` lanes: ×2.07 on x86-64 gcc 12, ×1.66 on arm64 Apple clang.
+  - Both wait for the owner. When they land, steps 2 and 5 (the carries) and 7 (ChaCha20) resume here.
