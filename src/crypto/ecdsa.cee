@@ -140,7 +140,7 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool, extra: Slice<u8>) -> 
     limbsToBytes(e, mut h1[..], 0);
     h1[32..32 + extra.length].copyFrom(extra);
     var nonces = NonceGenerator.create(sha384, x[..], h1[..32 + extra.length]);
-    let dMont = fnToMont(d);
+    var dMont = fnToMont(d);
     let eMont = fnToMont(e);
     var out = [0u8; 64];
     while (true) {
@@ -158,10 +158,12 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool, extra: Slice<u8>) -> 
             continue;
         }
         // s = k^-1 (e + r d) mod n
-        let kInverse = fnInvert(fnToMont(k));
-        let rd = fnMul(fnToMont(r), dMont);
+        var kInverse = fnInvert(fnToMont(k));
+        var rd = fnMul(fnToMont(r), dMont);
         let s = fnFromMont(fnMul(kInverse, fnAdd(eMont, rd)));
         Secret.wipe(mut k);
+        Secret.wipe(mut kInverse);
+        Secret.wipe(mut rd);
         if (isZero4(s) != 0) {
             nonces.reject();
             continue;
@@ -172,6 +174,7 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool, extra: Slice<u8>) -> 
     }
     Secret.wipe(mut x);
     Secret.wipe(mut h1);
+    Secret.wipe(mut dMont);
     return out;
 }
 

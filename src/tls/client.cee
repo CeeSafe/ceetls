@@ -1793,7 +1793,14 @@ public struct ClientConnection {
                     match (signingScheme(k, this.requestedSchemes.view())) {
                         Some(scheme) => {
                             writeCertificateMessage(mut flight, mut this.transcript, k.chain.view())?;
-                            writeCertificateVerify(mut flight, mut this.transcript, k, false, scheme)?;
+                            writeCertificateVerify(
+                                mut flight,
+                                mut this.transcript,
+                                k,
+                                false,
+                                scheme,
+                                this.entropy.replaying,
+                            )?;
                             this.certificateSent = true;
                         }
                         null => {}
@@ -1899,6 +1906,11 @@ public struct ClientConnection {
         this.clientTrafficSecret = nextTrafficSecret(this.sha384, this.clientTrafficSecret.view());
         this.writing = RecordProtection.create(this.suite, this.clientTrafficSecret.view());
         return Ok();
+    }
+
+    /// The TLS 1.2 secrets that no type of their own wipes: the master secret.
+    drop {
+        Secret.wipe(mut this.master12);
     }
 }
 

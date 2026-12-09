@@ -463,7 +463,7 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
                 memory(flight.u8(HANDSHAKE_CERTIFICATE_VERIFY))?;
                 let cvAt = memory(flight.open(3))?;
                 memory(flight.u16(scheme))?;
-                writeSignature12(mut flight, k, scheme, c.messages12.view())?;
+                writeSignature12(mut flight, k, scheme, c.messages12.view(), c.entropy.replaying)?;
                 flight.close(cvAt, 3);
                 clientHash12(c, flight.bytes.view()[verifyAt..])?;
                 c.certificateSent = true;

@@ -71,16 +71,18 @@ fn prfHmac(sha384: bool, secret: Slice<u8>, w: Slice<u8>, x: Slice<u8>, y: Slice
         h.update(x);
         h.update(y);
         h.update(z);
-        let d = h.finish();
+        var d = h.finish();
         out.copyFrom(d[..]);
+        Secret.wipe(mut d);
     } else {
         var h = HmacSha256.create(secret);
         h.update(w);
         h.update(x);
         h.update(y);
         h.update(z);
-        let d = h.finish();
+        var d = h.finish();
         out.copyFrom(d[..]);
+        Secret.wipe(mut d);
     }
 }
 

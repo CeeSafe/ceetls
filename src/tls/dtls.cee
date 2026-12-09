@@ -1067,7 +1067,7 @@ public struct DtlsConnection {
         dtlsMemory(content.extend(this.clientRandom[..]))?;
         dtlsMemory(content.extend(this.serverRandom[..]))?;
         dtlsMemory(content.extend(params.view()))?;
-        let signature = dtlsMemory(dtlsSign(borrow this.key, content.view()))?;
+        let signature = dtlsMemory(dtlsSign(borrow this.key, content.view(), this.entropy.replaying))?;
         var exchange = Writer.create();
         dtlsMemory(exchange.put(params.view()))?;
         dtlsMemory(exchange.u16(DTLS_SCHEME))?;
@@ -1219,7 +1219,7 @@ public struct DtlsConnection {
 
     /// A CertificateVerify's body: the scheme and the signature over the transcript.
     fn signTranscript(borrow mut this) -> Result<Vector<u8>, DtlsFailure> {
-        let signature = dtlsMemory(dtlsSign(borrow this.key, this.transcript.view()))?;
+        let signature = dtlsMemory(dtlsSign(borrow this.key, this.transcript.view(), this.entropy.replaying))?;
         var w = Writer.create();
         dtlsMemory(w.u16(DTLS_SCHEME))?;
         dtlsMemory(w.u16(truncate<u16>(signature.length)))?;
@@ -1239,9 +1239,11 @@ public struct DtlsConnection {
     }
 }
 
-/// ECDSA with SHA-256 over `content`, DER-encoded.
-fn dtlsSign(key: borrow P256PrivateKey, content: Slice<u8>) -> Result<Vector<u8>, AllocError> {
-    let raw = key.signSha256(Sha256.of(content));
+/// ECDSA with SHA-256 over `content`, DER-encoded; with RFC 6979's nonce unhedged when `deterministic` (a
+/// connection replaying recorded randomness, in the tests).
+fn dtlsSign(key: borrow P256PrivateKey, content: Slice<u8>, deterministic: bool) -> Result<Vector<u8>, AllocError> {
+    let digest = Sha256.of(content);
+    let raw = if (deterministic) key.signRfc6979(digest[..], false) else key.signSha256(digest);
     var der = [0u8; 72];
     let length = P256.signatureToDer(raw[..], mut der[..]) ?? { panic("an ECDSA signature is 64 bytes"); };
     var out = Vector<u8>.withCapacity(length)?;

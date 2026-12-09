@@ -1155,7 +1155,14 @@ public struct ServerConnection {
 
         if (!this.pskAccepted) {
             writeCertificateMessage(mut flight, mut this.transcript, certified.chain.view())?;
-            writeCertificateVerify(mut flight, mut this.transcript, certified, true, this.signatureScheme)?;
+            writeCertificateVerify(
+                mut flight,
+                mut this.transcript,
+                certified,
+                true,
+                this.signatureScheme,
+                this.entropy.replaying,
+            )?;
         }
         let finishedAt = flight.bytes.length;
 
@@ -1405,5 +1412,12 @@ public struct ServerConnection {
         this.serverTrafficSecret = nextTrafficSecret(this.sha384, this.serverTrafficSecret.view());
         this.writing = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
         return Ok();
+    }
+
+    /// The TLS 1.2 secrets that no type of their own wipes: the master secret and the ECDHE key, which a handshake
+    /// that ends before the ClientKeyExchange leaves in place.
+    drop {
+        Secret.wipe(mut this.master12);
+        Secret.wipe(mut this.ephemeral);
     }
 }

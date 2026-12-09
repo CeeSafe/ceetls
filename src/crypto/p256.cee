@@ -528,9 +528,14 @@ public struct P256PrivateKey {
     /// when it was made and d is from 1 to n - 1, so on this curve of prime order the product is never the point
     /// at infinity.
     public fn sharedSecret(borrow this, peer: borrow P256PublicKey) -> [u8; 32] {
-        let (x, y, infinity) = toAffine(scalarMul(this.d, peer.point()));
+        let (var x, var y, infinity) = toAffine(scalarMul(this.d, peer.point()));
         var out = [0u8; 32];
-        limbsToBytes(fpFromMont(x), mut out[..], 0);
+        var plain = fpFromMont(x);
+        limbsToBytes(plain, mut out[..], 0);
+        // d·Q is the secret: its coordinates are wiped.
+        Secret.wipe(mut x);
+        Secret.wipe(mut y);
+        Secret.wipe(mut plain);
         return out;
     }
 

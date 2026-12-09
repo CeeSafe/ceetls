@@ -479,7 +479,7 @@ fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>, extra: Slice<u8>) -> [u8; 96] {
     limbs6ToBytes(e, mut h1[..], 0);
     h1[48..48 + extra.length].copyFrom(extra);
     var nonces = NonceGenerator.create(true, x[..], h1[..48 + extra.length]);
-    let dMont = p384FnToMont(d);
+    var dMont = p384FnToMont(d);
     let eMont = p384FnToMont(e);
     var out = [0u8; 96];
     while (true) {
@@ -497,10 +497,12 @@ fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>, extra: Slice<u8>) -> [u8; 96] {
             continue;
         }
         // s = k^-1 (e + r d) mod n
-        let kInverse = p384FnInvert(p384FnToMont(k));
-        let rd = p384FnMul(p384FnToMont(r), dMont);
+        var kInverse = p384FnInvert(p384FnToMont(k));
+        var rd = p384FnMul(p384FnToMont(r), dMont);
         let s = p384FnFromMont(p384FnMul(kInverse, p384FnAdd(eMont, rd)));
         Secret.wipe(mut k);
+        Secret.wipe(mut kInverse);
+        Secret.wipe(mut rd);
         if (isZero6(s) != 0) {
             nonces.reject();
             continue;
@@ -511,6 +513,7 @@ fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>, extra: Slice<u8>) -> [u8; 96] {
     }
     Secret.wipe(mut x);
     Secret.wipe(mut h1);
+    Secret.wipe(mut dMont);
     return out;
 }
 
@@ -695,9 +698,14 @@ public struct P384PrivateKey {
     /// The ECDH shared secret (SEC 1 §3.3.1): the x coordinate of d·Q, 48 big-endian bytes. The curve's order is
     /// prime and `peer` was checked, so the product is never the point at infinity.
     public fn sharedSecret(borrow this, peer: borrow P384PublicKey) -> [u8; 48] {
-        let (x, y, infinity) = p384ToAffine(p384ScalarMul(this.d, peer.point()));
+        let (var x, var y, infinity) = p384ToAffine(p384ScalarMul(this.d, peer.point()));
         var out = [0u8; 48];
-        limbs6ToBytes(p384FpFromMont(x), mut out[..], 0);
+        var plain = p384FpFromMont(x);
+        limbs6ToBytes(plain, mut out[..], 0);
+        // d·Q is the secret: its coordinates are wiped.
+        Secret.wipe(mut x);
+        Secret.wipe(mut y);
+        Secret.wipe(mut plain);
         return out;
     }
 

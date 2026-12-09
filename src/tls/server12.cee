@@ -65,12 +65,14 @@ fn schemeHash12(scheme: u16) -> RsaHash {
     return if (code == 4) RsaHash.Sha256 else if (code == 5) RsaHash.Sha384 else RsaHash.Sha512;
 }
 
-/// Appends `certified`'s signature of `content` under `scheme` to `w`, with its 2-byte length.
+/// Appends `certified`'s signature of `content` under `scheme` to `w`, with its 2-byte length. ECDSA's nonce is
+/// hedged unless `deterministic` (a connection replaying recorded randomness, in the tests).
 fn writeSignature12(
     w: borrow mut Writer,
     certified: borrow CertifiedKey,
     scheme: u16,
     content: Slice<u8>,
+    deterministic: bool,
 ) -> Result<void, TlsError> {
     let hash = schemeHash12(scheme);
     var digest = [0u8; 64];
@@ -84,12 +86,12 @@ fn writeSignature12(
                 RsaHash.Sha256 => {
                     var d = [0u8; 32];
                     d[..].copyFrom(digest[..32]);
-                    key.signSha256(d)
+                    if (deterministic) key.signRfc6979(d[..], false) else key.signSha256(d)
                 }
                 _ => {
                     var d = [0u8; 48];
                     d[..].copyFrom(digest[..48]);
-                    key.signSha384(d)
+                    if (deterministic) key.signRfc6979(d[..], true) else key.signSha384(d)
                 }
             };
             var der = [0u8; 72];
@@ -351,7 +353,7 @@ fn handleClientHello12(
     memory(signed.extend(s.serverRandom[..]))?;
     memory(signed.extend(w.bytes.view()[paramsAt..]))?;
     memory(w.u16(scheme))?;
-    writeSignature12(mut w, certified, scheme, signed.view())?;
+    writeSignature12(mut w, certified, scheme, signed.view(), s.entropy.replaying)?;
     w.close(skeAt, 3);
     if (s.certificateRequested) {
         // CertificateRequest (RFC 5246 §7.4.4): ECDSA or RSA keys, the schemes the server verifies, any CA.
