@@ -333,7 +333,8 @@ fn lastNonZero(bytes: Slice<u8>) -> usize {
     var group = [g0, g1, g2, g3];
     for (j in 0..4usize) {
         let mask = nonZeroMask(group[j]);
-        // Wrapping, so that no overflow check branches on the group's index (it is below 2^59).
+        // Wrapping here and below, so that no overflow check branches on a position found in the data (each is
+        // far below the limit).
         lastWord = (lastWord & ~mask) | (lastGroup.wrappingMul(4).wrappingAdd(j as u64) & mask);
         lastValue = (lastValue & ~mask) | (group[j] & mask);
     }
@@ -352,7 +353,7 @@ fn lastNonZero(bytes: Slice<u8>) -> usize {
     var last: u64 = 0;
     for (j in 0..8u64) {
         let mask = nonZeroMask((lastValue >> (8 * j)) & 0xFF);
-        last = (last & ~mask) | ((8 * lastWord + j) & mask);
+        last = (last & ~mask) | (lastWord.wrappingMul(8).wrappingAdd(j) & mask);
     }
     for (i in 8 * words..bytes.length) {
         let mask = nonZeroMask(bytes[i] as u64);
