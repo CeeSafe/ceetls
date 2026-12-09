@@ -22,7 +22,10 @@ fn p256CombTableIsGsMultiples() -> Result<void, TestFailure> {
                 point = pointAdd(point, base);
             }
             let e = 15 * i + j;
-            Check.isTrue(isAffinePoint(point, tableEntry(P256_G_TABLE_X, e), tableEntry(P256_G_TABLE_Y, e)), "an entry")?;
+            Check.isTrue(
+                isAffinePoint(point, tableEntry(P256_G_TABLE_X, e), tableEntry(P256_G_TABLE_Y, e)),
+                "an entry",
+            )?;
         }
         base = pointAdd(point, base);
     }
@@ -141,7 +144,14 @@ fn p384CombMatchesScalarMul() -> Result<void, TestFailure> {
         [P384_N[0] - 1, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]],
         [all, all, all, all, all, all],
         [0u64, 0, 0, 0, 0, 0xF000000000000000],
-        [0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F],
+        [
+            0x0F0F0F0F0F0F0F0F,
+            0x0F0F0F0F0F0F0F0F,
+            0x0F0F0F0F0F0F0F0F,
+            0x0F0F0F0F0F0F0F0F,
+            0x0F0F0F0F0F0F0F0F,
+            0x0F0F0F0F0F0F0F0F,
+        ],
     ];
     for (n in 0..30usize) {
         let k = if (n < 6) edges[n] else [r.next(), r.next(), r.next(), r.next(), r.next(), r.next()];

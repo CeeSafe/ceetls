@@ -355,7 +355,7 @@ fn recordsSplitEveryWay() -> Result<void, TestFailure> {
     receivedInPieces(1, 13)?; // a byte at a time: every record split across feeds
     receivedInPieces(7, 1)?;
     receivedInPieces(5000, 16384)?;
-    receivedInPieces(16389, 4096)?; // whole records, and records across two feeds
+    receivedInPieces(16389, 4096)?;  // whole records, and records across two feeds
     receivedInPieces(100000, 1000)?; // every record in one feed, copied out of it
     return receivedInPieces(100000, 40000);
 }
