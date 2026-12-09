@@ -117,22 +117,9 @@ fn chachaBlock(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u8>
     Secret.wipe(mut s);
 }
 
-/// One quarter round (RFC 8439 §2.1) on words a, b, c and d of four states at once: each word is a `U32x4` whose
-/// lane l is block l's (CeeSafe ADR 0333), so each operation is one vector instruction (SSE2, NEON).
-fn quarterRound4(x: borrow mut [U32x4; 16], a: usize, b: usize, c: usize, d: usize) {
-    x[a] = x[a].wrappingAdd(x[b]);
-    x[d] = (x[d] ^ x[a]).rotateLeft(16);
-    x[c] = x[c].wrappingAdd(x[d]);
-    x[b] = (x[b] ^ x[c]).rotateLeft(12);
-    x[a] = x[a].wrappingAdd(x[b]);
-    x[d] = (x[d] ^ x[a]).rotateLeft(8);
-    x[c] = x[c].wrappingAdd(x[d]);
-    x[b] = (x[b] ^ x[c]).rotateLeft(7);
-}
-
 /// The 256 bytes of key stream for blocks `counter` to `counter` + 3 (ADR 0005 §2.2, step 7): four states side by
-/// side, word k of block l in lane l of `x[k]`, so that each quarter round works on four blocks. The caller keeps
-/// the counter from wrapping.
+/// side, word k of block l in lane l of a `U32x4` (CeeSafe ADR 0333), so that each operation works on four blocks.
+/// The caller keeps the counter from wrapping.
 fn chachaBlocks4(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u8>) {
     var initial = [U32x4.zero(); 16];
     for (k in 0..4usize) {
@@ -145,17 +132,94 @@ fn chachaBlocks4(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u
     for (k in 0..3usize) {
         initial[13 + k] = U32x4.splat(nonce.readLE<u32>(4 * k));
     }
-    var x = initial;
+    // The state as sixteen values, word k of block l in lane l of xk; the double round is written out, the four
+    // independent quarter rounds of each half step by step (ADR 0006 §2.2, step 1: as a function on an array
+    // it was a call per quarter round, with the state in memory).
+    var x0 = initial[0];
+    var x1 = initial[1];
+    var x2 = initial[2];
+    var x3 = initial[3];
+    var x4 = initial[4];
+    var x5 = initial[5];
+    var x6 = initial[6];
+    var x7 = initial[7];
+    var x8 = initial[8];
+    var x9 = initial[9];
+    var x10 = initial[10];
+    var x11 = initial[11];
+    var x12 = initial[12];
+    var x13 = initial[13];
+    var x14 = initial[14];
+    var x15 = initial[15];
     for (round in 0..10) {
-        quarterRound4(mut x, 0, 4, 8, 12);
-        quarterRound4(mut x, 1, 5, 9, 13);
-        quarterRound4(mut x, 2, 6, 10, 14);
-        quarterRound4(mut x, 3, 7, 11, 15);
-        quarterRound4(mut x, 0, 5, 10, 15);
-        quarterRound4(mut x, 1, 6, 11, 12);
-        quarterRound4(mut x, 2, 7, 8, 13);
-        quarterRound4(mut x, 3, 4, 9, 14);
+        // The columns.
+        x0 = x0.wrappingAdd(x4);
+        x1 = x1.wrappingAdd(x5);
+        x2 = x2.wrappingAdd(x6);
+        x3 = x3.wrappingAdd(x7);
+        x12 = (x12 ^ x0).rotateLeft(16);
+        x13 = (x13 ^ x1).rotateLeft(16);
+        x14 = (x14 ^ x2).rotateLeft(16);
+        x15 = (x15 ^ x3).rotateLeft(16);
+        x8 = x8.wrappingAdd(x12);
+        x9 = x9.wrappingAdd(x13);
+        x10 = x10.wrappingAdd(x14);
+        x11 = x11.wrappingAdd(x15);
+        x4 = (x4 ^ x8).rotateLeft(12);
+        x5 = (x5 ^ x9).rotateLeft(12);
+        x6 = (x6 ^ x10).rotateLeft(12);
+        x7 = (x7 ^ x11).rotateLeft(12);
+        x0 = x0.wrappingAdd(x4);
+        x1 = x1.wrappingAdd(x5);
+        x2 = x2.wrappingAdd(x6);
+        x3 = x3.wrappingAdd(x7);
+        x12 = (x12 ^ x0).rotateLeft(8);
+        x13 = (x13 ^ x1).rotateLeft(8);
+        x14 = (x14 ^ x2).rotateLeft(8);
+        x15 = (x15 ^ x3).rotateLeft(8);
+        x8 = x8.wrappingAdd(x12);
+        x9 = x9.wrappingAdd(x13);
+        x10 = x10.wrappingAdd(x14);
+        x11 = x11.wrappingAdd(x15);
+        x4 = (x4 ^ x8).rotateLeft(7);
+        x5 = (x5 ^ x9).rotateLeft(7);
+        x6 = (x6 ^ x10).rotateLeft(7);
+        x7 = (x7 ^ x11).rotateLeft(7);
+        // The diagonals.
+        x0 = x0.wrappingAdd(x5);
+        x1 = x1.wrappingAdd(x6);
+        x2 = x2.wrappingAdd(x7);
+        x3 = x3.wrappingAdd(x4);
+        x15 = (x15 ^ x0).rotateLeft(16);
+        x12 = (x12 ^ x1).rotateLeft(16);
+        x13 = (x13 ^ x2).rotateLeft(16);
+        x14 = (x14 ^ x3).rotateLeft(16);
+        x10 = x10.wrappingAdd(x15);
+        x11 = x11.wrappingAdd(x12);
+        x8 = x8.wrappingAdd(x13);
+        x9 = x9.wrappingAdd(x14);
+        x5 = (x5 ^ x10).rotateLeft(12);
+        x6 = (x6 ^ x11).rotateLeft(12);
+        x7 = (x7 ^ x8).rotateLeft(12);
+        x4 = (x4 ^ x9).rotateLeft(12);
+        x0 = x0.wrappingAdd(x5);
+        x1 = x1.wrappingAdd(x6);
+        x2 = x2.wrappingAdd(x7);
+        x3 = x3.wrappingAdd(x4);
+        x15 = (x15 ^ x0).rotateLeft(8);
+        x12 = (x12 ^ x1).rotateLeft(8);
+        x13 = (x13 ^ x2).rotateLeft(8);
+        x14 = (x14 ^ x3).rotateLeft(8);
+        x10 = x10.wrappingAdd(x15);
+        x11 = x11.wrappingAdd(x12);
+        x8 = x8.wrappingAdd(x13);
+        x9 = x9.wrappingAdd(x14);
+        x5 = (x5 ^ x10).rotateLeft(7);
+        x6 = (x6 ^ x11).rotateLeft(7);
+        x7 = (x7 ^ x8).rotateLeft(7);
+        x4 = (x4 ^ x9).rotateLeft(7);
     }
+    var x = [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15];
     for (k in 0..16usize) {
         var words = x[k].wrappingAdd(initial[k]).lanes();
         for (l in 0..4usize) {
@@ -163,8 +227,20 @@ fn chachaBlocks4(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u
         }
         Secret.wipe(mut words);
     }
+    // `x` holds the final state; the sixteen values it was made from live in registers (or the compiler's spill
+    // slots, which no wipe reaches): wiping each would only force them out to the stack.
     Secret.wipe(mut initial);
     Secret.wipe(mut x);
+}
+
+/// `out[i] ^= stream[i]` for every byte of `out`; `stream` is at least as long. One call per 256 bytes, its loop a
+/// byte at a time, which the C compiler vectorizes: `readLE` and `writeLE` are a call per word (ADR 0006 §2.2,
+/// step 1).
+fn xorBytes(out: SliceMut<u8>, stream: Slice<u8>) {
+    let s = stream[..out.length];
+    for (i in 0..out.length) {
+        out[i] = out[i] ^ s[i];
+    }
 }
 
 /// XORs `data` with the key stream from block `counter` on (RFC 8439 §2.4). Panics if the blocks it needs run past
@@ -180,10 +256,7 @@ fn chachaXor(key: Slice<u8>, nonce: Slice<u8>, counter: u32, data: SliceMut<u8>)
     var stream4 = [0u8; 256];
     while (data.length - at >= 256) {
         chachaBlocks4(key, nonce, block, mut stream4[..]);
-        for (k in 0..32usize) {
-            let x = data.readLE<u64>(at + 8 * k) ^ stream4[..].readLE<u64>(8 * k);
-            data.writeLE(at + 8 * k, x);
-        }
+        xorBytes(mut data[at..at + 256], stream4[..]);
         at += 256;
         if (at < data.length) {
             block += 4;

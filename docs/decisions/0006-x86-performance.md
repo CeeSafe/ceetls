@@ -209,3 +209,19 @@ About 3 weeks, half of it in CeeSafe.
     branches are the length and the range checks.
   - **Where AES-GCM stands on hanan:** 2,746 / 2,310 MB/s, against OpenSSL 3.6.4's 3,399 / 3,487. Both are within
     2× (1.24× / 1.51×), so the AES rows meet §2.5 once C1 is released.
+- 2026-12-09: step 1, ChaCha20 written out (§2.2):
+  - **The change.**
+    - `chachaBlocks4` keeps the state as sixteen local `U32x4` values, and its double round is written out. The
+      four independent quarter rounds of each half are interleaved step by step. `quarterRound4` is gone.
+    - The key stream is XORed in by `xorBytes`, one call per 256 bytes, whose byte loop the C compiler vectorizes.
+      It was 64 calls of `readLE` and `writeLE`.
+    - The sixteen values are not wiped one by one: that only forced them out to the stack. `x`, the final state,
+      is wiped as before.
+  - **Measured on hanan**, A/B against step 4's build: ChaCha20-Poly1305 ×1.58 / ×1.56 (330 to 522, 323 to 504
+    MB/s). `chachaXor`, with the rounds inlined, is now 59% of the run, and `polyBlock` 24%. On the M1, no
+    regression could be seen, but the machine was under load (load average 30). The runs are to be repeated.
+  - **Tests.** 824 compiled; the ChaCha20 tests interpreted (3½ minutes, `chachaFourBlocksMatchOneAtATime`
+    included) and under the allocation sweep.
+  - **Constant time.** gcc-16 (arm64) leaves no branch in `chachaBlocks4` and one length check in `xorBytes`. On
+    clang the branches are the key's and nonce's length checks, the loops' bounds, and the vectorizer's checks that
+    `xorBytes`'s two slices do not overlap. `xorBytes` joins the scan's reviewed list, and `quarterRound4` leaves it.
