@@ -419,3 +419,28 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - **Constant time.** `chachaBlocks4` and `quarterRound4` are in the scan's reviewed list. Their branches on
     clang are the key's and nonce's length checks, the loop counters and the constant word indices; gcc-16's
     versions have none. The timing test's aead-seal and aead-open-tag targets pass (|t| at most 2.6).
+- 2026-12-09: where the steps leave ceetls. A run of `tools/bench.py` (1 second, 3 rounds, medians) on the same
+  machine as `docs/benchmark.md`, against OpenSSL 3.6.4 in the same run:
+
+  | | ceetls | OpenSSL 3.6.4 | OpenSSL's lead | Before the steps (`docs/benchmark.md`) |
+  |---|---|---|---|---|
+  | P-256 handshakes, client / server | 1,175 / 3,686 | 3,835 / 6,748 | 3.3× / 1.8× | 685 / 1,868 |
+  | RSA-2048 handshakes, client / server | 2,775 / 417 | 5,317 / 1,438 | 1.9× / 3.4× | — / 200 |
+  | Resumed, client / server | 6,617 / 6,560 | 8,205 / 7,854 | 1.2× / 1.2× | 5,494 / 5,393 |
+  | AES-128-GCM MB/s, sending / receiving | 3,041 / 2,367 | 4,913 / 5,232 | 1.6× / 2.2× | 2,947 / 1,375 |
+  | AES-256-GCM MB/s | 2,733 / 2,172 | 4,278 / 4,571 | 1.6× / 2.1× | |
+  | ChaCha20-Poly1305 MB/s | 462 / 444 | 1,522 / 1,544 | 3.3× / 3.5× | 362 / 317 |
+
+  - **Within 2×:**
+    - resumption, both sides (ahead of Go's client);
+    - the P-256 server;
+    - the RSA client;
+    - AES-GCM sending.
+  - **Not yet within 2×:**
+    - the P-256 client (verification and the chain);
+    - the RSA server (signing);
+    - AES-GCM receiving (2.1–2.2×);
+    - ChaCha20-Poly1305.
+  - **What stands in the way.** The first two wait on the carries (steps 2 and 5's finding). ChaCha20 waits on
+    vector instructions, Poly1305 on the carries too. ADR 0005's "done when" is not met: the rest needs the owner's
+    decision on the carries, and a way to vectorize ChaCha20.
