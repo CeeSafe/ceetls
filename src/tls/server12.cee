@@ -159,8 +159,8 @@ fn handleClientHello12(
             Some(t) => {
                 let now = c.now();
                 let fresh = withinLifetime(t.issuedMillis, t.lifetime, now);
-                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && fresh && ticketAuthorized(t, c, now) &&
-                    t.serverName.view() == ch.serverName.view()) {
+                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && suite12Allowed(c, t.tls12Suite) && fresh &&
+                    ticketAuthorized(t, c, now) && t.serverName.view() == ch.serverName.view()) {
                     resumed = t;
                 }
             }
@@ -168,15 +168,21 @@ fn handleClientHello12(
         }
     }
 
-    // The suite: the server's order, AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, for its certificate's key.
+    // The suite: the first of the server's suites (`setCipherSuites13`'s order, which TLS 1.2 follows too) whose
+    // TLS 1.2 form for its certificate's key the client offers.
     var code: u16 = 0;
     match (borrow resumed) {
         Some(t) => { code = t.tls12Suite; }
         null => {
-            for (offered12 in SUITES12) {
-                let suite = suite12Of(offered12) ?? { return Err(TlsError.Alert(AlertDescription.InternalError)); };
-                if (code == 0 && suite.rsa == rsa && ch.offersSuite(offered12)) {
-                    code = offered12;
+            for (preferred in c.suites.view()) {
+                for (offered12 in SUITES12) {
+                    let suite = suite12Of(offered12) ?? {
+                        return Err(TlsError.Alert(AlertDescription.InternalError));
+                    };
+                    if (code == 0 && suiteCode(suite.aead) == suiteCode(preferred) && suite.rsa == rsa &&
+                        ch.offersSuite(offered12)) {
+                        code = offered12;
+                    }
                 }
             }
         }
@@ -678,4 +684,15 @@ fn processRecord12(s: borrow mut ServerConnection, record: borrow mut Vector<u8>
     var copy = memory(Vector<u8>.withCapacity(length))?;
     memory(copy.extend(record.view()[RECORD_HEADER + at..RECORD_HEADER + at + length]))?;
     return s.processPlaintext(contentType, copy.view());
+}
+
+/// Whether the TLS 1.2 suite `code` uses one of `c`'s suites' AEAD and hash.
+fn suite12Allowed(c: borrow ServerConfig, code: u16) -> bool {
+    let suite = suite12Of(code) ?? { return false; };
+    for (s in c.suites.view()) {
+        if (suiteCode(s) == suiteCode(suite.aead)) {
+            return true;
+        }
+    }
+    return false;
 }

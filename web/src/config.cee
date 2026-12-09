@@ -116,7 +116,7 @@ public struct TlsConfig {
     }
 
     /// Restricts TLS 1.3 to the cipher suites in `list`, OpenSSL's names, colon-separated and in preference order
-    /// (`"TLS_CHACHA20_POLY1305_SHA256"`).
+    /// (`"TLS_CHACHA20_POLY1305_SHA256"`); and TLS 1.2, when on, to the suites with the same AEAD and hash.
     public fn setCipherSuites13(borrow mut this, list: StringView) -> Result<void, TlsSetupError> {
         var taken = false;
         if (this.connecting.isSome()) {

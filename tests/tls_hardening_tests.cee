@@ -80,3 +80,27 @@ fn extensionsRepeatedAreFound() -> Result<void, TestFailure> {
     Check.isTrue(!extensionRepeated(mut seen, 13)!, "signature_algorithms")?;
     return Check.isTrue(extensionRepeated(mut seen, 42)!, "a second early_data");
 }
+
+/// The TLS 1.2 suite `suites` (the server's setCipherSuites13 setting) gives a client of TLS 1.2 alone.
+fn suite12Under(suites: StringView) -> Result<CipherSuite, TestFailure> {
+    var config = taken(ServerConfig.create(webServerPem().bytes(), webServerKey().bytes()))!;
+    Check.isTrue(config.setCipherSuites13(suites)!, "the suites")?;
+    var client = webClientConfig()!;
+    client.offer13 = false;
+    var p = pairOf(Arc.create(client)!, "localhost", null, Arc.create(config)!)!;
+    Check.isTrue(pumped(mut p), "a TLS 1.2 handshake")?;
+    return Ok(p.server.cipherSuite());
+}
+
+/// The server's suite setting holds for TLS 1.2 too: the client offers all six suites, the server takes the first
+/// of its own.
+@test
+fn server12FollowsItsSuites() -> Result<void, TestFailure> {
+    let only256 = suite12Under("TLS_AES_256_GCM_SHA384")?;
+    Check.isTrue(suiteCode(only256) == suiteCode(CipherSuite.Aes256GcmSha384), "AES-256-GCM alone")?;
+    let chachaFirst = suite12Under("TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256")?;
+    return Check.isTrue(
+        suiteCode(chachaFirst) == suiteCode(CipherSuite.ChaCha20Poly1305Sha256),
+        "ChaCha20-Poly1305 first",
+    );
+}

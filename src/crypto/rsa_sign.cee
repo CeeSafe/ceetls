@@ -6,7 +6,7 @@
 // The private operation is constant time for a given key size (ADR 0001 §4): its loops run over the limb counts,
 // which are public, and nothing else decides a branch or an index.
 //   - Montgomery multiplication (CIOS) with its final subtraction masked;
-//   - exponentiation by a fixed 4-bit window: every window squared four times and multiplied by the table entry
+//   - exponentiation by a fixed 5-bit window: every window squared five times and multiplied by the table entry
 //     that a scan of the whole table selects, over every limb of the exponent;
 //   - CRT, with the base blinded by r^e for a random r, and unblinded modulo each prime by r^-1. A fresh r's
 //     inverse is r^(p - 2) and r^(q - 2) (Fermat), so that no inverse needs a gcd that branches; the key keeps the

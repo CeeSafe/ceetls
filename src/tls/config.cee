@@ -421,8 +421,9 @@ public struct ServerConfig {
     }
 
     /// The TLS 1.3 suites, in the server's order of preference, by OpenSSL's names separated by colons
-    /// ("TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"). False, and nothing changed, for a name it does not
-    /// have, a repeated one, or none.
+    /// ("TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"). TLS 1.2, when on, takes only the suites with their
+    /// AEAD and hash, in the same order. False, and nothing changed, for a name it does not have, a repeated one, or
+    /// none.
     public fn setCipherSuites13(borrow mut this, names: StringView) -> Result<bool, AllocError> {
         let chosen = suitesNamed(names)? ?? { return Ok(false); };
         this.suites = chosen;

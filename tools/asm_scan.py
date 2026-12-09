@@ -128,6 +128,17 @@ BRANCH_FREE = [
     "ceeF_reduceOnce",
     "ceeF_modAdd",
     "ceeF_modSub",
+    # P-256's and P-384's masks, selects and field steps on secret coordinates and scalars.
+    "ceeF_select4",
+    "ceeF_isZero4",
+    "ceeF_lessMask",
+    "ceeF_select6",
+    "ceeF_isZero6",
+    "ceeF_lessMask6",
+    "ceeF_equal6",
+    "ceeF_reduceOnce6",
+    "ceeF_modAdd6",
+    "ceeF_modSub6",
     # The record's content type, found behind its padding in constant time (ADR 0005 §2.2, step 1).
     "ceeF_nonZeroMask",
 ]
