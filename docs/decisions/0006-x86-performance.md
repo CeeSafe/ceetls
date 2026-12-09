@@ -185,3 +185,27 @@ About 3 weeks, half of it in CeeSafe.
   the profiles and the three experiments' builds are in `/root/prof`.
 - 2026-12-09: the owner accepts the ADR as written ("I accept the ADR as written"). Work starts by §2.4: C1's
   counter fix in CeeSafe, and step 4.
+- 2026-12-09: C1's first half, the AES-GCM counter (CeeSafe branch `fix/aesgcm-counter`, d37c176b, not yet
+  released):
+  - **The change.** The runtime loads the nonce block once per call and puts each counter into its last four bytes
+    in a register: `movd`, `pslldq` and `por` on x86-64 (SSE2), `vsetq_lane_u32` on little-endian AArch64.
+  - **Measured on hanan** (the harness's C from the fixed compiler, gcc 12 `-O2`, three runs of each, A/B):
+    AES-128-GCM ×2.00 sending and ×1.60 receiving (1,376 to 2,746, 958 to 1,530 MB/s); AES-256-GCM ×1.92 and ×1.54.
+    Resumption unchanged. On the M1, ×1.4–1.6, from noisy runs.
+  - **Tests.** CeeSafe's AES corpus and `tools/aes_gcm_check.py` (608 model cases; parity with lib/std's own code
+    natively and on x86-64); ceetls's 824 compiled tests built with the fixed compiler.
+- 2026-12-09: step 4, the padding scan (§2.2):
+  - **The change.** `lastNonZero` takes 32 bytes at a time and keeps the last group that is not zero, then finds
+    the last word in that group. The four words are read in the loop itself. A first version called a helper,
+    which gcc did not inline either (×1.05). The group's index goes through wrapping arithmetic, so that no
+    overflow check branches on it.
+  - **Measured on hanan**, on top of C1: AES-128-GCM receiving ×1.51 (1,529 to 2,310 MB/s); sending unchanged.
+  - **Tests.** `paddingSearchMatchesBytewise` covers every length up to 100 (three groups and every tail). It
+    tests each last-byte position twice: with every byte before it non-zero, and with that byte alone. Its random
+    records are unchanged. It passes compiled and interpreted (98 s; it was 114 s); 824 compiled; the allocation
+    sweep.
+  - **Constant time.** On clang (arm64) the branches are the loops' bounds over the length, the subslices' range
+    checks, and the `8 * lastWord` overflow check that ADR 0005 reviewed. gcc-16 vectorizes the group loop; its
+    branches are the length and the range checks.
+  - **Where AES-GCM stands on hanan:** 2,746 / 2,310 MB/s, against OpenSSL 3.6.4's 3,399 / 3,487. Both are within
+    2× (1.24× / 1.51×), so the AES rows meet §2.5 once C1 is released.

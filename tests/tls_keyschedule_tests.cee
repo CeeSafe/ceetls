@@ -253,18 +253,21 @@ fn lastNonZeroByBytes(bytes: Slice<u8>) -> usize {
 
 @test
 fn paddingSearchMatchesBytewise() -> Result<void, TestFailure> {
-    // Every length up to 80 with every position of the last non-zero byte, and none; then random records of up to
-    // 16 KiB with random padding, as the word-at-a-time search reads them.
+    // Every length up to 100 (three 32-byte groups and every tail) with every position of the last non-zero byte,
+    // and none: once with every byte before it non-zero, once with it alone, so that the words around it in its
+    // group are zero. Then random records of up to 16 KiB with random padding.
     var buffer = [0u8; 16401];
-    for (length in 0..80usize) {
+    for (length in 0..100usize) {
         for (last in 0..length + 1) {
-            for (i in 0..length) {
-                buffer[i] = if (i < last) 0x17 else 0;
+            for (alone in 0..2) {
+                for (i in 0..length) {
+                    buffer[i] = if (i < last && alone == 0) 0x17 else 0;
+                }
+                if (last > 0) {
+                    buffer[last - 1] = 0x17;
+                }
+                Check.equalU64(lastNonZero(buffer[..length]) as u64, lastNonZeroByBytes(buffer[..length]) as u64)?;
             }
-            if (last > 0) {
-                buffer[last - 1] = 0x17;
-            }
-            Check.equalU64(lastNonZero(buffer[..length]) as u64, lastNonZeroByBytes(buffer[..length]) as u64)?;
         }
     }
     var r = FuzzRandom.seeded(5);
