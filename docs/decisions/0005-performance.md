@@ -462,3 +462,9 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - **The fix.** The target signs with a copy of the class's key, made in the same place for every sample, as
     before c0ac722. The copy's first signature, unmeasured, makes its blinding pair; the second, measured, takes it
     from the key, as a server's signatures do.
+- 2026-12-09: the owner accepts the ADR as written, with the log above ("I accept ADR 005 as written"). So, by §4's
+  answers to questions 5 and 6:
+  - the carries go to a CeeSafe ADR proposal (question 6), and
+  - ChaCha20's vectors go to a CeeSafe ADR proposing vector types in lib/std (question 5): clang and gcc did not
+    vectorize the portable code.
+  Steps 5 and the rest of 2 and 7 wait on those ADRs; this stage's other steps are done.
