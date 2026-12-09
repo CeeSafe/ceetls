@@ -925,8 +925,9 @@ public struct ClientConnection {
                 ClientState.Closed => false,
                 _ => true,
             };
+            // Not between the fragments of a handshake message (§5.1).
             if (!waiting || this.sawChangeCipherSpec || record.length != RECORD_HEADER + 1 ||
-                record[RECORD_HEADER] != 1) {
+                record[RECORD_HEADER] != 1 || this.handshake.length > 0) {
                 return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
             }
             this.sawChangeCipherSpec = true;
@@ -995,6 +996,10 @@ public struct ClientConnection {
             }
             memory(this.handshake.extend(body))?;
             return this.processHandshake();
+        }
+        if (contentType == CONTENT_ALERT && this.handshake.length > 0) {
+            // Between the fragments of a handshake message, only the rest of it may come (§5.1).
+            return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
         }
         if (contentType == CONTENT_ALERT) {
             if (body.length == 0) {
@@ -1617,8 +1622,11 @@ public struct ClientConnection {
                 offered = offered || k == kind;
             }
             if (!offered || kind == EXT_KEY_SHARE || kind == EXT_PRE_SHARED_KEY || kind == EXT_SUPPORTED_VERSIONS ||
-                kind == EXT_COOKIE || kind == EXT_SIGNATURE_ALGORITHMS || kind == EXT_PSK_KEY_EXCHANGE_MODES) {
-                // Only the responses to what the client sent, and none of these (§4.2).
+                kind == EXT_COOKIE || kind == EXT_SIGNATURE_ALGORITHMS || kind == EXT_PSK_KEY_EXCHANGE_MODES ||
+                kind == EXT_EXTENDED_MASTER_SECRET || kind == EXT_SESSION_TICKET || kind == EXT_RENEGOTIATION_INFO ||
+                kind == EXT_EC_POINT_FORMATS) {
+                // Only the responses to what the client sent, and none of these (§4.2), nor TLS 1.2's, offered
+                // beside TLS 1.3 when TLS 1.2 is on.
                 return Err(TlsError.Alert(AlertDescription.UnsupportedExtension));
             }
             if (kind == EXT_SERVER_NAME) {
@@ -1695,9 +1703,14 @@ public struct ClientConnection {
             return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // empty in the handshake (§4.3.2)
         }
         var schemes = false;
+        var seen = Vector<u16>.create();
         while (!exts.finished()) {
             let kind = exts.u16(message) ?? { return Err(decode); };
             var body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+            // Each extension once (§4.2).
+            if (memory(extensionRepeated(mut seen, kind))?) {
+                return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+            }
             if (kind == EXT_SIGNATURE_ALGORITHMS) {
                 if (schemes) {
                     return Err(TlsError.Alert(AlertDescription.IllegalParameter));
@@ -1845,9 +1858,14 @@ public struct ClientConnection {
             return Err(decode);
         }
         var maxEarlyData: u32 = 0;
+        var seen = Vector<u16>.create();
         while (!exts.finished()) {
             let kind = exts.u16(message) ?? { return Err(decode); };
             var body = exts.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+            // Each extension once (§4.2): a second early_data does not override the first.
+            if (memory(extensionRepeated(mut seen, kind))?) {
+                return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+            }
             if (kind == EXT_EARLY_DATA) {
                 maxEarlyData = body.u32(message) ?? { return Err(decode); };
                 if (!body.finished()) {

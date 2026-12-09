@@ -54,3 +54,29 @@ fn tls12AesGcmStopsAtItsRecordLimit() -> Result<void, TestFailure> {
     chacha.sequence = TLS12_AES_GCM_RECORDS_MAX;
     return Check.isTrue(!chacha.exhausted(), "ChaCha20-Poly1305 stopped at AES-GCM's limit");
 }
+
+/// Between the fragments of one handshake message only the rest of it may come (RFC 8446 §5.1): an alert there is
+/// refused, not taken.
+@test
+fn serverRefusesAnAlertBetweenHandshakeFragments() -> Result<void, TestFailure> {
+    let server = webServer(webServerPem(), webServerKey())!;
+    var p = pairOf(Arc.create(webClientConfig()!)!, "localhost", null, server)!;
+    var buffer = [0u8; 8192];
+    let n = p.client.takeOutput(mut buffer[..]);
+    Check.isTrue(n > 5 + 10 && buffer[0] == 22, "a ClientHello record")?;
+    // The ClientHello's first 10 bytes in a record of their own, then a warning alert, then the rest.
+    var first = [22u8, 3, 1, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    first[5..15].copyFrom(buffer[5..15]);
+    Check.isTrue(p.server.feed(first[..]).isOk(), "the first fragment")?;
+    let alert = [21u8, 3, 3, 0, 2, 1, 0]; // close_notify, which would otherwise be a clean close
+    Check.isTrue(p.server.feed(alert[..]).isErr(), "an alert between fragments is taken")?;
+    return Ok();
+}
+
+@test
+fn extensionsRepeatedAreFound() -> Result<void, TestFailure> {
+    var seen = Vector<u16>.create();
+    Check.isTrue(!extensionRepeated(mut seen, 42)!, "the first early_data")?;
+    Check.isTrue(!extensionRepeated(mut seen, 13)!, "signature_algorithms")?;
+    return Check.isTrue(extensionRepeated(mut seen, 42)!, "a second early_data");
+}
