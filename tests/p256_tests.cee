@@ -32,11 +32,11 @@ fn rfc6979Case(message: StringView, sha384: bool, r: StringView, s: StringView) 
         let d = Sha384.of(message.bytes());
         digest = d;
         digestLength = 48;
-        signature = key.signSha384(d);
+        signature = key.signRfc6979(d[..], true);
     } else {
         let d = Sha256.of(message.bytes());
         digest[..32].copyFrom(d[..]);
-        signature = key.signSha256(d);
+        signature = key.signRfc6979(d[..], false);
     }
     expectHex(signature[..32], r)?;
     expectHex(signature[32..], s)?;
@@ -138,11 +138,12 @@ fn p256EcdhAgrees() -> Result<void, TestFailure> {
     let k1 = a.sharedSecret(pb);
     let k2 = b.sharedSecret(pa);
     Check.equalBytes(k1[..], k2[..])?;
-    // A fresh signature verifies; signing is deterministic.
+    // A fresh signature verifies; signing is hedged, so two of one digest differ, and both verify.
     let digest = Sha256.of(k1[..]);
     let s1 = a.signSha256(digest);
     let s2 = a.signSha256(digest);
-    Check.equalBytes(s1[..], s2[..])?;
+    Check.isTrue(s1[..] != s2[..], "two signatures of one digest are the same")?;
+    Check.isTrue(pa.verify(digest[..], s2[..]), "a second signature was refused")?;
     return Check.isTrue(pa.verify(digest[..], s1[..]), "a fresh signature was refused");
 }
 

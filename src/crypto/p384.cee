@@ -470,14 +470,15 @@ fn p384DigestToScalar(digest: Slice<u8>) -> [u64; 6] {
 }
 
 /// Signs a digest: r ‖ s, 96 bytes, with RFC 6979's nonce under HMAC-SHA-384 (qlen = hlen = 384: one V per
-/// candidate).
-fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>) -> [u8; 96] {
+/// candidate), with `extra` as §3.6's k' (`ecdsaSign`).
+fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>, extra: Slice<u8>) -> [u8; 96] {
     let e = p384DigestToScalar(digest);
     var x = [0u8; 48];
     limbs6ToBytes(d, mut x[..], 0);
-    var h1 = [0u8; 48];
+    var h1 = [0u8; 80];
     limbs6ToBytes(e, mut h1[..], 0);
-    var nonces = NonceGenerator.create(true, x[..], h1[..]);
+    h1[48..48 + extra.length].copyFrom(extra);
+    var nonces = NonceGenerator.create(true, x[..], h1[..48 + extra.length]);
     let dMont = p384FnToMont(d);
     let eMont = p384FnToMont(e);
     var out = [0u8; 96];
@@ -509,6 +510,7 @@ fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>) -> [u8; 96] {
         break;
     }
     Secret.wipe(mut x);
+    Secret.wipe(mut h1);
     return out;
 }
 
@@ -700,8 +702,16 @@ public struct P384PrivateKey {
     }
 
     /// ECDSA with SHA-384 (`ecdsa_secp384r1_sha384`): the signature of a SHA-384 digest, as r ‖ s, with RFC
-    /// 6979's deterministic nonce.
-    public fn signSha384(borrow this, digest: [u8; 48]) -> [u8; 96] => p384EcdsaSign(this.d, digest[..]);
+    /// 6979's nonce, hedged with random bytes (`ecdsaHedge`).
+    public fn signSha384(borrow this, digest: [u8; 48]) -> [u8; 96] {
+        var extra = [0u8; 32];
+        let n = ecdsaHedge(mut extra[..]);
+        return p384EcdsaSign(this.d, digest[..], extra[..n]);
+    }
+
+    /// As `signSha384`, with RFC 6979's nonce unhedged: the same signature for the same digest, for test vectors
+    /// and comparisons with other implementations.
+    public fn signRfc6979(borrow this, digest: Slice<u8>) -> [u8; 96] => p384EcdsaSign(this.d, digest, []);
 
     drop {
         Secret.wipe(mut this.d);
