@@ -42,7 +42,7 @@ fn ctReduceOnce(x: borrow mut [u64; 128], m: borrow [u64; 128], size: usize, car
         d[i] = v;
         owing = b;
     }
-    let keep = 0u64.wrappingSub(carry | (owing ^ 1));
+    let keep = bitMask(carry | (owing ^ 1));
     for (i in 0..size) {
         x[i] = (d[i] & keep) | (x[i] & ~keep);
     }
@@ -451,7 +451,7 @@ public struct RsaPrivateKey {
             difference[i] = v;
             owing = o;
         }
-        let mask = 0u64.wrappingSub(owing);
+        let mask = bitMask(owing);
         var carry: u64 = 0;
         for (i in 0..half) {
             let (v, c) = adc(difference[i], p.m[i] & mask, carry);

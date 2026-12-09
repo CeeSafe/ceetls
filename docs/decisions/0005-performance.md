@@ -476,3 +476,36 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - **CeeSafe ADR 0333, `U32x4` and `U64x2`** (branch `adr/0333-vector-types`). ChaCha20's four blocks in C with
     `vector_size(16)` lanes: ×2.07 on x86-64 gcc 12, ×1.66 on arm64 Apple clang.
   - Both wait for the owner. When they land, steps 2 and 5 (the carries) and 7 (ChaCha20) resume here.
+- 2026-12-09: the owner accepts CeeSafe ADRs 0332 and 0333 ("I accept ADRs 0332 and 0333 as written"); they are
+  implemented with ADR 0324, and released in ceesafec 0.95.71 ("Go ahead and release"). Steps 2 and 5's carries
+  (§2.2):
+  - **The change.** `adc` and `sbb` are now one `carryingAdd` and one `borrowingSub` each. `mac` takes its two
+    carries from `carryingAdd`, and Poly1305's block and final reduction do the same. `carryOut` and `borrowOut`,
+    the bit formulas, are gone.
+  - **The masks.** The compiler now knows a carry is 0 or 1, so every mask made from one goes through
+    `Secret.barrier`, in a new `bitMask`:
+    - P-256's `reduceOnce`, `modSub` and `lessMask`;
+    - P-384's three;
+    - RSA's `ctReduceOnce` and `combine`;
+    - Poly1305's final choice;
+    - X25519's `feSwap`.
+    `zeroMask` is `ConstantTime.isZero`'s.
+  - **Constant time.** `tools/asm_scan.py --branch-free` passes on arm64 (Apple clang, gcc-16) and on x86-64
+    (clang 14, gcc 12). Its list gains `bitMask` and `zeroMask`, and loses `carryOut`.
+    - On x86-64 clang 14, P-384's `modSub6`, which branched on its final borrow when the carry was a comparison
+      (step 2's finding), now has no branch. So do `reduceOnce6`, `modAdd6` and `lessMask6`.
+    - gcc 12 keeps their six-limb loops: each of its branches compares a counter or a pointer with the loop's end, as
+      before the change. They stay in the scan's reviewed list, not the branch-free one.
+    - The `cset`s and `setc`s the scan lists as selects copy the carry flag into a register; they choose nothing.
+  - **Measured on x86-64** (hanan, one core pinned, `tools/bench`'s scenarios, five rounds of 2 seconds, old and new
+    interleaved, both built with 0.95.71):
+
+    | | Client | Server |
+    |---|---|---|
+    | P-256 handshakes | ×1.61 (661 → 1,067) | ×1.25 (2,655 → 3,331) |
+    | RSA-2048 handshakes | ×1.19 | ×1.18 (290 → 342) |
+    | Resumption, AES-GCM, ChaCha20-Poly1305 | ×0.99–1.05 | ×0.96–1.04 |
+
+  - **Tests.** 824 compiled; the allocation sweep (46,968 runs, 0 failures); web, dtls and quic; the core crypto
+    files' 40 tests interpreted.
+  - **Requires** ceesafec 0.95.71, in every package's manifest and in CI. Step 7's ChaCha20 on `U32x4` comes next.

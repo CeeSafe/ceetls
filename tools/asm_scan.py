@@ -25,7 +25,9 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 DEFAULT = [
-    "ceeF_carryOut",
+    # The carries and masks of CeeSafe ADRs 0332 and 0324: one add-with-carry, and a barrier on each mask.
+    "ceeF_bitMask",
+    "ceeF_zeroMask",
     "ceeF_polyBlock",
     "ceeM_8Poly1305_update",
     "ceeM_8Poly1305_finish",
@@ -60,6 +62,7 @@ DEFAULT = [
     "ceeF_montMul6",
     "ceeF_modAdd6",
     "ceeF_modSub6",
+    "ceeF_lessMask6",
     "ceeF_p384Add",
     # P-384's comb and mixed addition (ADR 0005 §2.2, step 4).
     "ceeF_p384BaseMul",
@@ -106,7 +109,10 @@ CALL = re.compile(r"\s+(bl|call\w*)\b")
 # constants, so any branch would be on a secret. The others branch on lengths, loop counters and public checks,
 # which a reader tells apart.
 BRANCH_FREE = [
-    "ceeF_carryOut",
+    # The carries are `carryingAdd` and `borrowingSub` (CeeSafe ADR 0332), inlined into adc, sbb and mac; each mask
+    # made from a carry goes through `Secret.barrier` (ADR 0324), here and in P-384 and RSA.
+    "ceeF_bitMask",
+    "ceeF_zeroMask",
     "ceeF_polyBlock",
     "ceeF_feMul",
     "ceeF_feSwap",

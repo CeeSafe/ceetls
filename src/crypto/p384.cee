@@ -99,7 +99,7 @@ fn reduceOnce6(a: [u64; 6], top: u64, m: [u64; 6]) -> [u64; 6] {
         owing = bi;
     }
     // Keep the difference when there was a bit 384 or no owing.
-    let take = 0u64.wrappingSub(top | (owing ^ 1));
+    let take = bitMask(top | (owing ^ 1));
     return select6(take, d, a);
 }
 
@@ -157,7 +157,7 @@ fn modSub6(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6] {
         owing = bi;
     }
     // Add m back when it borrowed.
-    let mask = 0u64.wrappingSub(owing);
+    let mask = bitMask(owing);
     var e = [0u64; 6];
     var carry: u64 = 0;
     for (i in 0..6usize) {
@@ -193,7 +193,7 @@ fn lessMask6(a: [u64; 6], m: [u64; 6]) -> u64 {
         let (di, bi) = sbb(a[i], m[i], owing);
         owing = bi;
     }
-    return 0u64.wrappingSub(owing);
+    return bitMask(owing);
 }
 
 /// The 48 big-endian bytes at `at` of `s`, as limbs.

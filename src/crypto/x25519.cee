@@ -282,7 +282,7 @@ fn feInvert(z: [u64; 5]) -> [u64; 5] {
 /// Swaps `a` and `b` when `swap` is 1, keeps them when it is 0, by a mask: the same loads and stores either way.
 fn feSwap(swap: u64, a: borrow mut [u64; 5], b: borrow mut [u64; 5]) {
     // Written out, not as a loop: no branch at all on any compiler (GCC for x86-64 kept the loop of 5).
-    let mask = 0u64.wrappingSub(swap);
+    let mask = bitMask(swap);
     let t0 = mask & (a[0] ^ b[0]);
     let t1 = mask & (a[1] ^ b[1]);
     let t2 = mask & (a[2] ^ b[2]);

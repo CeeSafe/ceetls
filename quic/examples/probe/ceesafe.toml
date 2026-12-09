@@ -2,7 +2,7 @@
 name = "probe"
 version = "0.1.0"
 kind = "executable"
-ceesafec = ">=0.95.68"
+ceesafec = ">=0.95.71"
 
 [dependencies]
 ceetls_quic = { path = "../.." }
