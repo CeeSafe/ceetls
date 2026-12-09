@@ -1,6 +1,7 @@
 # ADR 0006 — Performance on x86-64: what the second benchmark found
 
-**Status:** proposed 2026-12-09. **Builds on:**
+**Status:** accepted 2026-12-09 (the owner: "I accept the ADR as written"): §4's four answers as recommended.
+Proposed the same day. **Builds on:**
 - ADR 0005, the first performance stage (Apple M1), and its rule for variable-time code (§2.1);
 - CeeSafe ADRs 0324, 0332 and 0333 (value barrier, `carryingAdd`, `U32x4`), released in ceesafec 0.95.71;
 - CeeSafe ADR 0058 (withdrawn): the generated C stays at `-O2`.
@@ -182,3 +183,5 @@ About 3 weeks, half of it in CeeSafe.
 
 - 2026-12-09: proposed. The x86-64 run's raw results are kept on hanan (`/root/ceetls-ci/bench/run-x86.json`);
   the profiles and the three experiments' builds are in `/root/prof`.
+- 2026-12-09: the owner accepts the ADR as written ("I accept the ADR as written"). Work starts by §2.4: C1's
+  counter fix in CeeSafe, and step 4.
