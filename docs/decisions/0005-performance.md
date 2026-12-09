@@ -317,3 +317,31 @@ compilers, and in step 7, if the C compiler does not vectorize.
     - Wycheproof's ECDSA sets, which include the x(R) ≥ n cases, now run through the new verifications.
   - **The assembly scan.** The two verifications and `wnaf5Public` are in its report, marked variable-time on
     purpose.
+- 2026-12-09: step 4, the G table, P-256 (§2.2):
+  - **The table.** `tools/p256_table.py` writes `src/crypto/p256_table.cee`: (j + 1)·16^i·G for 64 windows and
+    j from 0 to 14, affine, in Montgomery form. That is 960 points, 60 KB of constant data, in two flat tables
+    (x and y), because a constant array holds integers and not arrays. CI checks that the file is what the tool
+    writes (`--check`).
+  - **The comb.** `baseMul` computes k·G as 64 mixed additions and no doubling. Each window's row is read whole
+    and the digit's entry kept by a mask. A digit of 0 keeps the sum by a mask. `pointAddAffine` is Renes,
+    Costello and Batina's algorithm 5.
+  - **Where it is used.** k·G in ECDSA signing and in P-256 key generation. Verification also takes G's odd
+    multiples from the table's first row.
+  - **Measured.** A/B against step 3:
+    - P-256 signing ×3.2 (about 2,960 to 9,400 a second), within the expected 3–4×;
+    - P-256 handshakes on the server ×1.84.
+  - **Tests.**
+    - `p256CombTableIsGsMultiples` checks all 960 entries against ceetls's own point arithmetic.
+    - `p256MixedAdditionMatchesProjective` compares 3,000 mixed additions with the projective one, including
+      P = Q, P = -Q and the point at infinity, each with a random Z.
+    - `p256CombMatchesScalarMul` compares the comb with `scalarMul` on 58 random scalars and 6 edge scalars: 0, 1,
+      n - 1, all ones, only the top digit, and alternating digits. Interpreted, that takes 3.5 minutes; §3's
+      10,000 would take some ten hours.
+  - **Constant time.**
+    - The assembly scan reviews `baseMul` and `pointAddAffine`. `pointAddAffine` has no branch on clang or gcc-16.
+      `baseMul`'s two branches on clang are its loop counters, and gcc's version has none.
+    - The timing test passes on the new build: p256-sign (now 109 µs), p256-public, p256-ecdh and rsa-sign all
+      have |t| at most 2.7, and the control's leak is found.
+  - **A fix.** Step 2 made `RsaPrivateKey` a type that is not copied, which broke `tools/timing`. The gates had
+    not built `tools/`. Fixed in its own commit; the gates now also check every package that CI checks.
+  - **P-384.** Its table (about 140 KB) is next.

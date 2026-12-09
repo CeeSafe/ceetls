@@ -135,7 +135,7 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool) -> [u8; 64] {
             nonces.reject();
             continue;
         }
-        let (rx, ry, infinity) = toAffine(scalarMul(k, ProjectivePoint.generator()));
+        let (rx, ry, infinity) = toAffine(baseMul(k));
         let r = fnReduce(fpFromMont(rx));
         // r and s are the signature: testing them for 0 reveals nothing more.
         if (isZero4(r) != 0) {
@@ -234,7 +234,15 @@ fn ecdsaVerifyPublic(q: ProjectivePoint, digest: Slice<u8>, r: [u64; 4], s: [u64
     let w = fnInvert(fnToMont(s));
     let u1 = wnaf5Public(fnFromMont(fnMul(fnToMont(e), w))[..]);
     let u2 = wnaf5Public(fnFromMont(fnMul(fnToMont(r), w))[..]);
-    let gTable = oddMultiples(ProjectivePoint.generator());
+    // G's odd multiples are the comb table's first row: entries 0, 2, …, 14 are G, 3G, …, 15G.
+    var gTable = [ProjectivePoint.generator(); 8];
+    for (j in 0..8usize) {
+        gTable[j] = ProjectivePoint {
+            x: tableEntry(P256_G_TABLE_X, 2 * j),
+            y: tableEntry(P256_G_TABLE_Y, 2 * j),
+            z: P256_ONE_P,
+        };
+    }
     let qTable = oddMultiples(q);
     var point = ProjectivePoint.infinity();
     var started = false;

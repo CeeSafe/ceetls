@@ -47,6 +47,9 @@ DEFAULT = [
     "ceeF_pointAdd",
     "ceeF_pointDouble",
     "ceeF_scalarMul",
+    # k·G by the comb over the generated table, and its mixed addition (ADR 0005 §2.2, step 4).
+    "ceeF_baseMul",
+    "ceeF_pointAddAffine",
     "ceeF_toAffine",
     "ceeF_ecdsaSign",
     # P-384 (ADR 0003 §2.4): the same arithmetic on six limbs.

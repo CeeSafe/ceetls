@@ -343,6 +343,82 @@ fn scalarMul(k: [u64; 4], p: ProjectivePoint) -> ProjectivePoint {
     return r;
 }
 
+/// P + Q for an affine Q = (qx, qy), not the point at infinity: Renes, Costello and Batina (2016), algorithm 5
+/// (complete mixed addition, a = -3), step by step. Algorithm 4 with Q's Z at 1, a quarter fewer multiplications.
+fn pointAddAffine(p: ProjectivePoint, qx: [u64; 4], qy: [u64; 4]) -> ProjectivePoint {
+    var t0 = fpMul(p.x, qx);
+    var t1 = fpMul(p.y, qy);
+    var t3 = fpAdd(qx, qy);
+    var t4 = fpAdd(p.x, p.y);
+    t3 = fpMul(t3, t4);
+    t4 = fpAdd(t0, t1);
+    t3 = fpSub(t3, t4);
+    t4 = fpMul(qy, p.z);
+    t4 = fpAdd(t4, p.y);
+    var y3 = fpMul(qx, p.z);
+    y3 = fpAdd(y3, p.x);
+    var z3 = fpMul(P256_B, p.z);
+    var x3 = fpSub(y3, z3);
+    z3 = fpAdd(x3, x3);
+    x3 = fpAdd(x3, z3);
+    z3 = fpSub(t1, x3);
+    x3 = fpAdd(t1, x3);
+    y3 = fpMul(P256_B, y3);
+    t1 = fpAdd(p.z, p.z);
+    var t2 = fpAdd(t1, p.z);
+    y3 = fpSub(y3, t2);
+    y3 = fpSub(y3, t0);
+    t1 = fpAdd(y3, y3);
+    y3 = fpAdd(t1, y3);
+    t1 = fpAdd(t0, t0);
+    t0 = fpAdd(t1, t0);
+    t0 = fpSub(t0, t2);
+    t1 = fpMul(t4, y3);
+    t2 = fpMul(t0, y3);
+    y3 = fpMul(x3, z3);
+    y3 = fpAdd(y3, t2);
+    x3 = fpMul(t3, x3);
+    x3 = fpSub(x3, t1);
+    z3 = fpMul(t4, z3);
+    t1 = fpMul(t3, t0);
+    z3 = fpAdd(z3, t1);
+    return ProjectivePoint { x: x3, y: y3, z: z3 };
+}
+
+/// k·G for a scalar of four limbs (any value below 2^256), by the comb over P256_G_TABLE (ADR 0005 §2.2, step 4):
+/// for each of k's 64 4-bit windows, the table's row for that window is read whole and the entry for the digit kept
+/// by a mask, then added (mixed addition); a digit of 0 keeps the sum as it was, by a mask. No doubling, and nothing
+/// that depends on k decides a branch or an index.
+fn baseMul(k: [u64; 4]) -> ProjectivePoint {
+    var x = [0u64; 4];
+    var y = [0u64; 4];
+    var r = ProjectivePoint.infinity();
+    for (window in 0..64usize) {
+        let digit = (k[window / 16] >> ((window % 16) * 4) as u64) & 15;
+        for (j in 0..15usize) {
+            let mask = zeroMask(digit ^ ((j + 1) as u64));
+            x = select4(mask, tableEntry(P256_G_TABLE_X, 15 * window + j), x);
+            y = select4(mask, tableEntry(P256_G_TABLE_Y, 15 * window + j), y);
+        }
+        let sum = pointAddAffine(r, x, y);
+        let keep = zeroMask(digit);
+        r.x = select4(keep, r.x, sum.x);
+        r.y = select4(keep, r.y, sum.y);
+        r.z = select4(keep, r.z, sum.z);
+    }
+    Secret.wipe(mut x);
+    Secret.wipe(mut y);
+    return r;
+}
+
+/// Entry `e` of a flat G table: its limbs 4·e to 4·e + 3.
+fn tableEntry(table: borrow [u64; 3840], e: usize) -> [u64; 4] => [
+    table[4 * e],
+    table[4 * e + 1],
+    table[4 * e + 2],
+    table[4 * e + 3],
+];
+
 /// The affine coordinates (Montgomery form) of `p`, and all ones when it is the point at infinity (then they are
 /// 0 and 0).
 fn toAffine(p: ProjectivePoint) -> ([u64; 4], [u64; 4], u64) {
@@ -458,7 +534,7 @@ public struct P256PrivateKey {
 
     /// The public key: d·G.
     public fn publicKey(borrow this) -> P256PublicKey {
-        let (x, y, infinity) = toAffine(scalarMul(this.d, ProjectivePoint.generator()));
+        let (x, y, infinity) = toAffine(baseMul(this.d));
         return P256PublicKey { x: x, y: y };
     }
 

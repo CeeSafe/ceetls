@@ -1,0 +1,77 @@
+// P-256's comb (ADR 0005 §2.2, step 4): the generated G table against ceetls's own point arithmetic, the mixed
+// addition against the projective one, and k·G by the comb against scalarMul, which it replaced for k·G.
+
+/// Whether projective P is the affine point (x, y): X = x·Z and Y = y·Z, and Z is not 0.
+fn isAffinePoint(p: ProjectivePoint, x: [u64; 4], y: [u64; 4]) -> bool =>
+    isZero4(p.z) == 0 && fpMul(x, p.z) == p.x && fpMul(y, p.z) == p.y;
+
+/// Whether P and Q are the same point (either may be the point at infinity): X1·Z2 = X2·Z1 and Y1·Z2 = Y2·Z1.
+fn samePoint(p: ProjectivePoint, q: ProjectivePoint) -> bool =>
+    fpMul(p.x, q.z) == fpMul(q.x, p.z) && fpMul(p.y, q.z) == fpMul(q.y, p.z);
+
+@test
+fn p256CombTableIsGsMultiples() -> Result<void, TestFailure> {
+    // Entry 15·i + j is (j + 1)·16^i·G: each row by adding 16^i·G, the next row's base as the row's last entry plus
+    // 16^i·G again.
+    var base = ProjectivePoint.generator();
+    for (i in 0..64usize) {
+        var point = base;
+        for (j in 0..15usize) {
+            if (j > 0) {
+                point = pointAdd(point, base);
+            }
+            let e = 15 * i + j;
+            Check.isTrue(isAffinePoint(point, tableEntry(P256_G_TABLE_X, e), tableEntry(P256_G_TABLE_Y, e)), "an entry")?;
+        }
+        base = pointAdd(point, base);
+    }
+    return Ok();
+}
+
+@test
+fn p256MixedAdditionMatchesProjective() -> Result<void, TestFailure> {
+    // Random points P (projective, with a random Z) and affine Q from the table, including P = Q, P = -Q and P the
+    // point at infinity.
+    var r = FuzzRandom.seeded(7);
+    for (n in 0..3000) {
+        let e = r.below(960);
+        let qx = tableEntry(P256_G_TABLE_X, e);
+        let qy = tableEntry(P256_G_TABLE_Y, e);
+        let q = ProjectivePoint { x: qx, y: qy, z: P256_ONE_P };
+        var p = ProjectivePoint.infinity();
+        let kind = n % 4;
+        if (kind == 0) {
+            let f = r.below(960);
+            p = ProjectivePoint { x: tableEntry(P256_G_TABLE_X, f), y: tableEntry(P256_G_TABLE_Y, f), z: P256_ONE_P };
+        } else if (kind == 1) {
+            p = q;
+        } else if (kind == 2) {
+            p = ProjectivePoint { x: qx, y: fpSub([0u64; 4], qy), z: P256_ONE_P };
+        }
+        // The same point with another Z: each coordinate times a random λ.
+        var lambda = [r.next(), r.next(), r.next(), r.next() >> 1];
+        lambda[0] = lambda[0] | 1;
+        let scaled = ProjectivePoint { x: fpMul(p.x, lambda), y: fpMul(p.y, lambda), z: fpMul(p.z, lambda) };
+        Check.isTrue(samePoint(pointAddAffine(scaled, qx, qy), pointAdd(p, q)), "the same sum")?;
+    }
+    return Ok();
+}
+
+@test
+fn p256CombMatchesScalarMul() -> Result<void, TestFailure> {
+    // Random scalars, then 0, 1, n - 1, every digit 15, every digit 0 but the top, and digits alternating 0 and 15.
+    var r = FuzzRandom.seeded(8);
+    let edges = [
+        [0u64; 4],
+        [1u64, 0, 0, 0],
+        [P256_N[0] - 1, P256_N[1], P256_N[2], P256_N[3]],
+        [0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF],
+        [0u64, 0, 0, 0xF000000000000000],
+        [0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F, 0x0F0F0F0F0F0F0F0F],
+    ];
+    for (n in 0..64usize) {
+        let k = if (n < 6) edges[n] else [r.next(), r.next(), r.next(), r.next()];
+        Check.isTrue(samePoint(baseMul(k), scalarMul(k, ProjectivePoint.generator())), "the same multiple")?;
+    }
+    return Ok();
+}

@@ -45,6 +45,8 @@ jobs:
           ceesafec check --deny-warnings
           ceesafec fmt --check
           ceesafec fmt --check tests
+          # The generated G table is what its tool writes (ADR 0005 §2.2, step 4).
+          python3 -I tools/p256_table.py --check
           # The TLS timing targets, checked with the package's sources as one package.
           ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee src/x509/*.cee tools/timing_tls.cee
           ceesafec fmt --check tools/timing_tls.cee
