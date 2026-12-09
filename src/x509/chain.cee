@@ -37,7 +37,8 @@ public enum ChainError {
     NameMismatch,
     /// A name on the path is outside an issuer's name constraints.
     NameConstraint,
-    /// A path would be longer than 8 certificates, or more than 64 signatures were checked.
+    /// A path would be longer than 8 certificates, or the search went past its budget: 1024 issuers tried, or 32
+    /// signatures checked.
     TooLong,
     /// A version 1 certificate other than a trust anchor.
     UnsupportedVersion,
@@ -53,8 +54,11 @@ public enum ChainPurpose {
 
 /// The most certificates on a path, anchor included.
 const CHAIN_MAX_LENGTH: usize = 8;
-/// The most signatures checked for one chain.
-const CHAIN_MAX_SIGNATURES: usize = 64;
+/// The most signatures checked for one chain. Each is made with a key that an anchor vouched for (`signaturesHold`).
+const CHAIN_MAX_SIGNATURES: usize = 32;
+/// The most issuers tried, by name, while searching for a path: past it, the chain is refused rather than search
+/// the paths that many certificates of one name would make.
+const CHAIN_MAX_STEPS: usize = 1024;
 /// The most certificates taken from the peer; more are an error.
 const CHAIN_MAX_PEER: usize = 64;
 
@@ -210,6 +214,8 @@ public struct TrustStore {
             error: ChainError.UnknownIssuer,
             found: false,
             nameChecks: 0,
+            steps: 0,
+            stopped: false,
         };
         extendPath(mut search, peer.view(), this.roots.view());
         if (search.found) {
@@ -231,6 +237,8 @@ struct ChainSearch {
     error: ChainError;
     found: bool;
     nameChecks: usize; // names compared with constraints, against CHAIN_MAX_NAME_CHECKS
+    steps: usize;      // issuers tried, against CHAIN_MAX_STEPS
+    stopped: bool;     // a budget ran out: the search ends
 }
 
 /// The most comparisons of a name with a constraint for one chain: past it, the chain is refused rather than take
@@ -277,8 +285,8 @@ fn mayHaveIssued(issuer: borrow Certificate, child: borrow Certificate) -> bool 
     return true;
 }
 
-/// The checks of an issuer (`anchor` or an intermediate) with `below` intermediates under it, once its signature
-/// on its child verified.
+/// The checks of an issuer (`anchor` or an intermediate) with `below` intermediates under it. Its signature on its
+/// child is checked later, from the anchor down.
 fn checkIssuer(c: borrow Certificate, anchor: bool, below: usize, s: borrow ChainSearch) -> Result<void, ChainError> {
     if (c.f.version == 1) {
         if (!anchor) {
@@ -314,6 +322,11 @@ fn noteFailure(s: borrow mut ChainSearch, e: ChainError) {
 
 /// Extends the path from its last certificate: to an anchor, which ends it, or else to one of the peer's
 /// certificates, then on. Sets `found` when a path is complete.
+///
+/// The search goes by names and the cheap checks only. A path that reaches an anchor then has its signatures
+/// checked from the anchor down (`signaturesHold`), so a chain that does not lead to an anchor costs no signature,
+/// and a forged one fails at its first, made with the anchor's key: a peer's own keys are used only once a trusted
+/// one has vouched for them.
 fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<Certificate>) {
     let child = s.path[s.length - 1];
     var below: usize = 0;
@@ -326,14 +339,8 @@ fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<
         if (!mayHaveIssued(roots[r], peer[child])) {
             continue;
         }
-        if (s.signatures == CHAIN_MAX_SIGNATURES) {
-            noteFailure(mut s, ChainError.TooLong);
+        if (!takeStep(mut s)) {
             return;
-        }
-        s.signatures += 1;
-        if (!peer[child].isSignedBy(roots[r])) {
-            noteFailure(mut s, ChainError.BadSignature);
-            continue;
         }
         match (checkIssuer(roots[r], true, below, s)) {
             Ok(_) => {}
@@ -343,14 +350,18 @@ fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<
             }
         }
         match (checkNameConstraints(mut s, peer, roots[r])) {
-            Ok(_) => {
-                s.found = true;
-                return;
-            }
+            Ok(_) => {}
             Err(e) => {
                 noteFailure(mut s, e);
                 continue;
             }
+        }
+        if (signaturesHold(mut s, peer, roots[r])) {
+            s.found = true;
+            return;
+        }
+        if (s.stopped) {
+            return;
         }
     }
     if (s.length + 2 > CHAIN_MAX_LENGTH) {
@@ -366,14 +377,8 @@ fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<
         if (s.used[i] || i == child || !mayHaveIssued(peer[i], peer[child])) {
             continue;
         }
-        if (s.signatures == CHAIN_MAX_SIGNATURES) {
-            noteFailure(mut s, ChainError.TooLong);
+        if (!takeStep(mut s)) {
             return;
-        }
-        s.signatures += 1;
-        if (!peer[child].isSignedBy(peer[i])) {
-            noteFailure(mut s, ChainError.BadSignature);
-            continue;
         }
         match (checkIssuer(peer[i], false, below, s)) {
             Ok(_) => {}
@@ -386,12 +391,47 @@ fn extendPath(s: borrow mut ChainSearch, peer: Slice<Certificate>, roots: Slice<
         s.path[s.length] = i;
         s.length += 1;
         extendPath(mut s, peer, roots);
-        if (s.found) {
+        if (s.found || s.stopped) {
             return;
         }
         s.length -= 1;
         s.used[i] = false;
     }
+}
+
+/// Counts one issuer tried against CHAIN_MAX_STEPS; false, with the search stopped, past it.
+fn takeStep(s: borrow mut ChainSearch) -> bool {
+    if (s.steps == CHAIN_MAX_STEPS) {
+        noteFailure(mut s, ChainError.TooLong);
+        s.stopped = true;
+        return false;
+    }
+    s.steps += 1;
+    return true;
+}
+
+/// Whether every signature on the complete path holds, checked from `anchor` down to the leaf, each against
+/// CHAIN_MAX_SIGNATURES. The first that fails ends the check.
+fn signaturesHold(s: borrow mut ChainSearch, peer: Slice<Certificate>, anchor: borrow Certificate) -> bool {
+    var k = s.length;
+    while (k > 0) {
+        k -= 1;
+        if (s.signatures == CHAIN_MAX_SIGNATURES) {
+            noteFailure(mut s, ChainError.TooLong);
+            s.stopped = true;
+            return false;
+        }
+        s.signatures += 1;
+        let child = s.path[k];
+        let signed = if (k + 1 == s.length) peer[child].isSignedBy(anchor) else peer[child].isSignedBy(
+            peer[s.path[k + 1]],
+        );
+        if (!signed) {
+            noteFailure(mut s, ChainError.BadSignature);
+            return false;
+        }
+    }
+    return true;
 }
 
 /// The name constraints of every issuer on the complete path (the intermediates, then `anchor`) on every
@@ -422,7 +462,8 @@ fn checkNameConstraints(
 
 /// Whether every name in `c`'s subjectAltName is within `ca`'s name constraints. DNS names and IP addresses are
 /// checked (a DNS name that is not one, `.example.com` say, is refused under any DNS constraint); a name of any
-/// other type is refused when `ca` constrains that type, since ceetls does not check those. A subtree with a
+/// other type is refused when `ca` constrains that type, since ceetls does not check those; so is a non-empty
+/// subject when `ca` has a directoryName constraint. A subtree with a
 /// minimum or a maximum (RFC 5280 says they must not be there) refuses everything. `checks` counts the comparisons.
 fn withinConstraints(
     ca: borrow Certificate,
@@ -432,6 +473,16 @@ fn withinConstraints(
     let caDer = ca.der();
     let der = c.der();
     let subtrees = countSubtrees(caDer, ca.f.permittedSubtrees) + countSubtrees(caDer, ca.f.excludedSubtrees);
+    // ceetls does not compare subjects with directoryName constraints, so a certificate with a subject under a CA
+    // that has any is refused, rather than let the constraint go unchecked.
+    if (c.subjectDer().length > 2) {
+        let subject = c.subjectDer();
+        let permitted = subtreesMatch(caDer, ca.f.permittedSubtrees, NAME_DIRECTORY, subject, false);
+        let excluded = subtreesMatch(caDer, ca.f.excludedSubtrees, NAME_DIRECTORY, subject, true);
+        if (permitted != SUBTREES_NONE || excluded != SUBTREES_NONE) {
+            return Err(ChainError.NameConstraint);
+        }
+    }
     var at = c.f.subjectAltName.start;
     while (at < c.f.subjectAltName.end) {
         let name = derRead(der, at, c.f.subjectAltName.end) ?? { return Err(ChainError.NameConstraint); };

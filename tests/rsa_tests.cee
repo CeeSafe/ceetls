@@ -79,18 +79,32 @@ fn rsaRefusesBadKeys() -> Result<void, TestFailure> {
     if (RsaPublicKey.fromComponents(n.view()[2..], e.view()).isSome()) {
         return Check.fail("a modulus of 2040 bits is accepted");
     }
+    // 256 bytes, but 2047 bits: the size is counted in bits.
+    var short = unhex(RSA_2049_N);
+    short[0] = 0;
+    short[1] = 0x7f;
+    short[short.length - 1] = short[short.length - 1] | 1;
+    if (RsaPublicKey.fromComponents(short.view()[1..], e.view()).isSome()) {
+        return Check.fail("a modulus of 2047 bits is accepted");
+    }
     let big = repeated(0xff, 1025);
     if (RsaPublicKey.fromComponents(big.view(), e.view()).isSome()) {
         return Check.fail("a modulus of 8200 bits is accepted");
     }
-    // Exponents: 1, even, and wider than 64 bits.
+    // Exponents: 1, even, wider than 64 bits, and wider than 32.
     let one = unhex("01");
     let even2 = unhex("010000");
     let wide = unhex("010000000000000001");
+    let over32 = unhex("0100000001");
     if (RsaPublicKey.fromComponents(n.view(), one.view()).isSome() ||
         RsaPublicKey.fromComponents(n.view(), even2.view()).isSome() ||
-        RsaPublicKey.fromComponents(n.view(), wide.view()).isSome()) {
+        RsaPublicKey.fromComponents(n.view(), wide.view()).isSome() ||
+        RsaPublicKey.fromComponents(n.view(), over32.view()).isSome()) {
         return Check.fail("a bad exponent is accepted");
+    }
+    let widest = unhex("ffffffff");
+    if (RsaPublicKey.fromComponents(n.view(), widest.view()).isNull()) {
+        return Check.fail("a 32-bit exponent is refused");
     }
     // Leading zeros are allowed.
     let padded = unhex("0000010001");

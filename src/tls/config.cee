@@ -186,6 +186,9 @@ public struct ServerConfig {
     /// Connections keep their secrets as key log lines (`ServerConnection.takeKeyLog`).
     keyLogging: bool;
     clientRoots: TrustStore;
+    /// The SHA-256 of the client authentication's mode and roots (zeros for none), sealed into each ticket: a
+    /// ticket issued under other roots, or none, does not resume (`ticketAuthorized`).
+    clientAuthId: [u8; 32];
     /// The trace tests: the client's RSA key (modulus, exponent) in place of a chain, and the signature schemes of
     /// the CertificateRequest (RFC 8448 §6 lists fifteen).
     replayClientKey: Vector<Vector<u8>>;
@@ -320,6 +323,7 @@ public struct ServerConfig {
             clientAuth: CLIENT_AUTH_NONE,
             keyLogging: false,
             clientRoots: TrustStore.create(),
+            clientAuthId: [0u8; 32],
             replayClientKey: Vector<Vector<u8>>.create(),
             replayRequestSchemes: Vector<u16>.create(),
             tls12: true,
@@ -344,8 +348,12 @@ public struct ServerConfig {
         if (n == 0) {
             return Err(CertificateError.Malformed);
         }
+        var id = Sha256.create();
+        id.update([mode][..]);
+        id.update(rootsPem);
         this.clientRoots = roots;
         this.clientAuth = mode;
+        this.clientAuthId = id.finish();
         return Ok(n);
     }
 
@@ -401,6 +409,7 @@ public struct ServerConfig {
             clientAuth: this.clientAuth,
             keyLogging: this.keyLogging,
             clientRoots: this.clientRoots.copy().ok() ?? { return Err(AllocError.OutOfMemory); },
+            clientAuthId: this.clientAuthId,
             replayClientKey: copyAll(this.replayClientKey.view())?,
             replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
             tls12: this.tls12,

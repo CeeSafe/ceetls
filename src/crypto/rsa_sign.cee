@@ -346,6 +346,11 @@ public struct RsaPrivateKey {
         if (pLimbs == 0 || qLimbs == 0 || half > RSA_MAX_PRIME_LIMBS) {
             return null;
         }
+        // Neither factor tiny: with p = 1 and q = n the parts check out, but every signature then fails its own
+        // check. (Primality is not tested: a key is the owner's own.)
+        if (4 * pBytes.length < verifier.length || 4 * qBytes.length < verifier.length) {
+            return null;
+        }
         if ((pBytes[pBytes.length - 1] & 1) == 0 || (qBytes[qBytes.length - 1] & 1) == 0) {
             return null;
         }

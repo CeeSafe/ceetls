@@ -223,3 +223,22 @@ fn chainIpAddresses() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+// A root permitting only directoryName O=Good, and a client leaf under it named O=Evil, CN=admin (OpenSSL 3, P-256,
+// valid for 100 years from 2026-12-09). ceetls does not compare subjects with directoryName constraints, so it
+// refuses any subject under such a CA, which the review found it had let through.
+fn chainDirNameRootPem() -> StringView =>
+    "-----BEGIN CERTIFICATE-----\nMIIBpzCCAU2gAwIBAgIUWcokXQi8KnfN71Bpy9V/BwBsmZ4wCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTY2VldGxzIGRpck5hbWUgcm9vdDAgFw0yNjEyMDkxNzQxMDNa\nGA8yMTI2MTExNTE3NDEwM1owHjEcMBoGA1UEAwwTY2VldGxzIGRpck5hbWUgcm9v\ndDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJ8P/8kjMk7A3/G70SqVFrKDWmoz\nEQyn2q9xR6ghrN5CJ04EGsb/WS38ivo3CHE/TmSVl3uFYg3ObFJvSF/6N1SjZzBl\nMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMB0GA1UdDgQWBBTROhy/\nhrepGlxB/wnk4ClSuZ3vvjAjBgNVHR4BAf8EGTAXoBUwE6QRMA8xDTALBgNVBAoM\nBEdvb2QwCgYIKoZIzj0EAwIDSAAwRQIgBN9D7LMjMmLm/Beby9CvsxI7pBhMt7O5\nJKxbpgKW2GoCIQCi/Z8JmXCblm4NaNjoN9Ej/Z0VZWOQGG25OheregDRRg==\n-----END CERTIFICATE-----\n";
+
+fn chainDirNameEvilLeafPem() -> StringView =>
+    "-----BEGIN CERTIFICATE-----\nMIIBpDCCAUqgAwIBAgICEjQwCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTY2VldGxz\nIGRpck5hbWUgcm9vdDAgFw0yNjEyMDkxNzQxMDNaGA8yMTI2MTExNTE3NDEwM1ow\nHzENMAsGA1UECgwERXZpbDEOMAwGA1UEAwwFYWRtaW4wWTATBgcqhkjOPQIBBggq\nhkjOPQMBBwNCAAT8mEcQsO1Zz3NhORgThSIKZIfj4jdDMILcHr4VeINWdyx21uki\nixCcJDKp+1lA2ejy2Mhl+6myA8oITyU2a8h2o3UwczAMBgNVHRMBAf8EAjAAMA4G\nA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAjAfBgNVHSMEGDAWgBTR\nOhy/hrepGlxB/wnk4ClSuZ3vvjAdBgNVHQ4EFgQUaM/c5z+OlJUxPN3me+TrPzqH\ncuwwCgYIKoZIzj0EAwIDSAAwRQIhAJJvg+ZCxQpvb7JW0aX/kTaNeWN3WzMzzFuI\nF4pJUPHUAiBr5ViDc8I45/kEakqS7teFBgtNA2WRJgJLBsYI4xVeXQ==\n-----END CERTIFICATE-----\n";
+
+@test
+fn chainDirectoryNameConstraintRefuses() -> Result<void, TestFailure> {
+    let r = chainOutcome([chainDirNameRootPem()][..], [chainDirNameEvilLeafPem()][..], ChainPurpose.ClientAuth, "")!;
+    return match (r) {
+        Err(ChainError.NameConstraint) => Ok(),
+        Ok(_) => Check.fail("a subject outside a directoryName constraint is accepted"),
+        Err(_) => Check.fail("refused, but not for its name"),
+    };
+}

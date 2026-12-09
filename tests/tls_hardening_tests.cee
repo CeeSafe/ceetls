@@ -1,0 +1,38 @@
+// Fixes from the outside review of fcb76fa: the server's handshake budget after the handshake, and an unprotected
+// close_notify under handshake keys.
+
+/// The server's 64 KiB handshake budget bounds each post-handshake message, not their sum: a connection takes more
+/// KeyUpdates than would fit in it (each is 5 bytes; 13,108 fill 64 KiB).
+@test
+fn serverTakesKeyUpdatesPastTheHandshakeBudget() -> Result<void, TestFailure> {
+    let server = webServer(webServerPem(), webServerKey())!;
+    var p = pairOf(Arc.create(webClientConfig()!)!, "localhost", null, server)!;
+    Check.isTrue(pumped(mut p), "handshake")?;
+    for (i in 0..15000) {
+        Check.isTrue(p.client.updateWriteKeys(false).isOk(), "the client's KeyUpdate")?;
+        Check.isTrue(pumped(mut p), "a KeyUpdate was refused")?;
+    }
+    return exchange(mut p);
+}
+
+/// Once the server reads under handshake keys, a close_notify in the clear is refused, not taken as the client's
+/// clean close.
+@test
+fn serverRefusesPlaintextCloseNotifyUnderHandshakeKeys() -> Result<void, TestFailure> {
+    let server = webServer(webServerPem(), webServerKey())!;
+    var p = pairOf(Arc.create(webClientConfig()!)!, "localhost", null, server)!;
+    var buffer = [0u8; 8192];
+    let n = p.client.takeOutput(mut buffer[..]);
+    Check.isTrue(p.server.feed(buffer[..n]).isOk(), "ClientHello")?;
+    let alert = [21u8, 3, 3, 0, 2, 1, 0];
+    Check.isTrue(p.server.feed(alert[..]).isErr(), "a plaintext close_notify is taken")?;
+    while (true) {
+        let event = p.server.next() ?? { break; };
+        let closed = match (event) {
+            TlsEvent.PeerClosed => true,
+            _ => false,
+        };
+        Check.isTrue(!closed, "PeerClosed from an unprotected record")?;
+    }
+    return Ok();
+}

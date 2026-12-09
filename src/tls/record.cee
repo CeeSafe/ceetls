@@ -326,3 +326,7 @@ fn lastNonZero(bytes: Slice<u8>) -> usize {
     Secret.wipe(mut lastValue);
     return last as usize;
 }
+
+/// Whether `body`, an alert record's, is a close_notify: in the clear once keys are in use, it is not the peer's
+/// clean close, as nothing protects it.
+fn plainCloseNotify(body: Slice<u8>) -> bool => body.length == 2 && body[1] == 0;

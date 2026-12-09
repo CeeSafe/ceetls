@@ -1,0 +1,116 @@
+// A resumption takes over the client's certificate without the client proving its key again: tickets are honoured
+// only while what the full handshake established still holds (ticket.cee's `ticketAuthorized`).
+
+const T0: u64 = 1800000000000;
+const HOUR: u64 = 3600000;
+
+/// Roots added, or out of memory as an AllocError (for the allocation sweep); other errors are the test's mistake.
+fn rootsTaken(r: Result<usize, CertificateError>) -> Result<void, AllocError> => match (r) {
+    Ok(_) => Ok(),
+    Err(CertificateError.OutOfMemory) => Err(AllocError.OutOfMemory),
+    Err(_) => { panic("the test's roots were refused"); }
+};
+
+/// A server requiring web_tls's client CA, at `clock`.
+fn strictServer(clock: u64) -> Result<ServerConfig, AllocError> {
+    var s = taken(ServerConfig.create(webServerPem().bytes(), webServerKey().bytes()))?;
+    s.clockMillis = clock;
+    rootsTaken(s.requireClientCertificates(webCaPem().bytes()))?;
+    return Ok(s);
+}
+
+/// A copy of `base`, with its ticket keys, at `clock`.
+fn strictCopyAt(base: borrow ServerConfig, clock: u64) -> ServerConfig {
+    var s = base.copy()!;
+    s.clockMillis = clock;
+    return s;
+}
+
+/// A client with web_tls's client certificate, at `clock`; TLS 1.2 only when `tls12`.
+fn certifiedClientAt(clock: u64, tls12: bool) -> Result<Arc<ClientConfig>, AllocError> {
+    var c = webClientConfig()?;
+    c.clockMillis = clock;
+    if (tls12) {
+        c.offer13 = false;
+    }
+    taken(c.setCertificate(webClientPem().bytes(), webClientKey().bytes()))?;
+    return Arc.create(c);
+}
+
+/// A ticket issued where the client CA was trusted does not resume on a copy that trusts another CA.
+fn rootChangeRefused(tls12: bool) -> Result<void, TestFailure> {
+    let a = strictServer(T0)!;
+    var b = strictCopyAt(a, T0);
+    rootsTaken(b.requireClientCertificates(webStrangerPem().bytes()))!;
+    let serverA = Arc.create(a)!;
+    let serverB = Arc.create(b)!;
+    var first = pairOf(certifiedClientAt(T0, tls12)!, "localhost", null, serverA)!;
+    Check.isTrue(pumped(mut first), "full handshake")?;
+    exchange(mut first)?;
+    let session = first.client.takeSession() ?? { return Check.fail("no ticket"); };
+    var again = pairOf(certifiedClientAt(T0, tls12)!, "localhost", session, serverB)!;
+    let done = pumped(mut again);
+    Check.isTrue(!(done && again.server.resumed()), "a ticket resumed under other client roots")?;
+    // Without the ticket the handshake is a full one, which the new roots refuse.
+    Check.isTrue(!done, "the new roots took the client")?;
+    return Ok();
+}
+
+@test
+fn resumptionRefusedAfterClientRootsChange13() -> Result<void, TestFailure> => rootChangeRefused(false);
+
+@test
+fn resumptionRefusedAfterClientRootsChange12() -> Result<void, TestFailure> => rootChangeRefused(true);
+
+/// A chain of resumptions, each within its ticket's lifetime, ends a lifetime after the full handshake: the
+/// client must then show its certificate again.
+fn chainEndsAtLifetime(tls12: bool) -> Result<void, TestFailure> {
+    let base = strictServer(T0)!;
+    let at20 = strictCopyAt(base, T0 + 20 * HOUR);
+    let at40 = strictCopyAt(base, T0 + 40 * HOUR);
+    var first = pairOf(certifiedClientAt(T0, tls12)!, "localhost", null, Arc.create(base)!)!;
+    Check.isTrue(pumped(mut first), "full handshake")?;
+    exchange(mut first)?;
+    let s0 = first.client.takeSession() ?? { return Check.fail("no first ticket"); };
+    var r1 = pairOf(certifiedClientAt(T0 + 20 * HOUR, tls12)!, "localhost", s0, Arc.create(at20)!)!;
+    Check.isTrue(pumped(mut r1) && r1.server.resumed(), "no resumption within the lifetime")?;
+    exchange(mut r1)?;
+    let s1 = r1.client.takeSession() ?? { return Check.fail("no second ticket"); };
+    // The second ticket is 20 hours old, but the session 40: past the 24-hour lifetime.
+    var r2 = pairOf(certifiedClientAt(T0 + 40 * HOUR, tls12)!, "localhost", s1, Arc.create(at40)!)!;
+    Check.isTrue(pumped(mut r2), "the full handshake after the refused ticket")?;
+    Check.isTrue(!r2.server.resumed(), "a session resumed past its lifetime")?;
+    Check.isTrue(r2.client.sentCertificate(), "the client did not show its certificate again")?;
+    return Ok();
+}
+
+@test
+fn resumptionChainEndsAtLifetime13() -> Result<void, TestFailure> => chainEndsAtLifetime(false);
+
+@test
+fn resumptionChainEndsAtLifetime12() -> Result<void, TestFailure> => chainEndsAtLifetime(true);
+
+/// The client certificate's notAfter: 2126-01-01T00:00:00Z.
+const CLIENT_NOT_AFTER: u64 = 4922899200000;
+
+/// A ticket does not resume once the client's certificate has expired, though the ticket has not.
+fn expiredCertificateRefused(tls12: bool) -> Result<void, TestFailure> {
+    let before = CLIENT_NOT_AFTER - HOUR;
+    let base = strictServer(before)!;
+    let after = strictCopyAt(base, CLIENT_NOT_AFTER + HOUR);
+    var first = pairOf(certifiedClientAt(before, tls12)!, "localhost", null, Arc.create(base)!)!;
+    Check.isTrue(pumped(mut first), "full handshake")?;
+    exchange(mut first)?;
+    let session = first.client.takeSession() ?? { return Check.fail("no ticket"); };
+    // The client's clock is left before the expiry, so that only the server decides.
+    var again = pairOf(certifiedClientAt(before, tls12)!, "localhost", session, Arc.create(after)!)!;
+    let done = pumped(mut again);
+    Check.isTrue(!(done && again.server.resumed()), "a ticket resumed with an expired client certificate")?;
+    return Ok();
+}
+
+@test
+fn resumptionRefusedAfterClientCertificateExpires13() -> Result<void, TestFailure> => expiredCertificateRefused(false);
+
+@test
+fn resumptionRefusedAfterClientCertificateExpires12() -> Result<void, TestFailure> => expiredCertificateRefused(true);

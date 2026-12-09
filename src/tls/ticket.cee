@@ -2,13 +2,20 @@
 // server's ticket key, so that the server stores nothing.
 //
 // A ticket is a 12-byte nonce, the sealed state and its 16-byte tag. The state is a version byte (1), the suite,
-// the issue time in Unix milliseconds, the lifetime in seconds, age_add, then the PSK, the ALPN protocol, the SNI
-// name and the client's certificate (DER, empty for none), each with its length; then whether it allows 0-RTT,
-// and the SHA-256 of the early data context it was issued with (RFC 9001 §4.6.1), empty for none.
+// the issue time in Unix milliseconds, the lifetime in seconds, age_add, the time of the full handshake the
+// session began with (Unix milliseconds), the client certificate's notAfter (Unix seconds), then the PSK, the ALPN
+// protocol, the SNI name, the client's certificate (DER, empty for none) and the client authentication's
+// fingerprint (`ServerConfig.clientAuthId`), each with its length; then whether it allows 0-RTT, and the SHA-256
+// of the early data context it was issued with (RFC 9001 §4.6.1), empty for none.
+//
+// A resumption takes over the client's certificate without the client proving its key again, so a ticket is
+// honoured only while what that proof established still holds: the session is no older than the ticket lifetime
+// counted from its full handshake (a ticket issued on a resumption keeps that time), the certificate has not
+// expired, and the server asks for client certificates against the same roots it did.
 
-const TICKET_VERSION: u8 = 4;
+const TICKET_VERSION: u8 = 6;
 /// A TLS 1.2 session's ticket: the suite is its TLS 1.2 code, the PSK its 48-byte master secret.
-const TICKET_VERSION_12: u8 = 5;
+const TICKET_VERSION_12: u8 = 7;
 const TICKET_OVERHEAD: usize = 12 + 16;
 /// Ties a sealed ticket to this use of the key.
 const TICKET_CONTEXT: StringView = "ceetls ticket";
@@ -27,10 +34,16 @@ struct TicketState {
     ageAdd: u32;
     issuedMillis: u64;
     lifetime: u32;
+    /// When the session's full handshake was, in which the client last proved its key.
+    authMillis: u64;
+    /// The client certificate's notAfter, in Unix seconds; 0 without one.
+    peerValidUntil: i64;
     alpn: Vector<u8>;
     serverName: Vector<u8>;
     /// The client's certificate on the connection that issued it, which a resumption takes over.
     peerCertificate: Vector<u8>;
+    /// The server's `clientAuthId` when it was issued.
+    clientAuthId: Vector<u8>;
     /// Whether it allows 0-RTT (QUIC's only), and the hash of the early data context it was issued with.
     earlyData: bool;
     context: Vector<u8>;
@@ -47,9 +60,12 @@ struct TicketState {
             ageAdd: this.ageAdd,
             issuedMillis: this.issuedMillis,
             lifetime: this.lifetime,
+            authMillis: this.authMillis,
+            peerValidUntil: this.peerValidUntil,
             alpn: alpn,
             serverName: name,
             peerCertificate: copyBytes(this.peerCertificate.view())?,
+            clientAuthId: copyBytes(this.clientAuthId.view())?,
             earlyData: this.earlyData,
             context: copyBytes(this.context.view())?,
         });
@@ -68,6 +84,11 @@ struct TicketState {
         w.u32(truncate<u32>(this.issuedMillis))?;
         w.u32(this.lifetime)?;
         w.u32(this.ageAdd)?;
+        w.u32(truncate<u32>(this.authMillis >> 32))?;
+        w.u32(truncate<u32>(this.authMillis))?;
+        let until = truncate<u64>(this.peerValidUntil);
+        w.u32(truncate<u32>(until >> 32))?;
+        w.u32(truncate<u32>(until))?;
         let psk = w.open(1)?;
         w.put(this.psk.view())?;
         w.close(psk, 1);
@@ -80,6 +101,9 @@ struct TicketState {
         let peer = w.open(2)?;
         w.put(this.peerCertificate.view())?;
         w.close(peer, 2);
+        let auth = w.open(1)?;
+        w.put(this.clientAuthId.view())?;
+        w.close(auth, 1);
         w.u8(if (this.earlyData) 1 else 0)?;
         let context = w.open(1)?;
         w.put(this.context.view())?;
@@ -107,10 +131,15 @@ struct TicketState {
         let low = c.u32(data) ?? { return Ok(null); };
         let lifetime = c.u32(data) ?? { return Ok(null); };
         let ageAdd = c.u32(data) ?? { return Ok(null); };
+        let authHigh = c.u32(data) ?? { return Ok(null); };
+        let authLow = c.u32(data) ?? { return Ok(null); };
+        let untilHigh = c.u32(data) ?? { return Ok(null); };
+        let untilLow = c.u32(data) ?? { return Ok(null); };
         let psk = c.vector(data, 1, 32, 48) ?? { return Ok(null); };
         let alpn = c.vector(data, 1, 0, 255) ?? { return Ok(null); };
         let name = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
         let peer = c.vector(data, 2, 0, 65535) ?? { return Ok(null); };
+        let auth = c.vector(data, 1, 0, 32) ?? { return Ok(null); };
         let early = c.u8(data) ?? { return Ok(null); };
         let context = c.vector(data, 1, 0, 32) ?? { return Ok(null); };
         let pskLength: usize = if (tls12Suite != 0 || suiteUsesSha384(suite)) 48 else 32;
@@ -128,9 +157,12 @@ struct TicketState {
             ageAdd: ageAdd,
             issuedMillis: ((high as u64) << 32) | (low as u64),
             lifetime: lifetime,
+            authMillis: ((authHigh as u64) << 32) | (authLow as u64),
+            peerValidUntil: truncate<i64>(((untilHigh as u64) << 32) | (untilLow as u64)),
             alpn: alpnBytes,
             serverName: nameBytes,
             peerCertificate: copyBytes(data[peer.at..peer.end])?,
+            clientAuthId: copyBytes(data[auth.at..auth.end])?,
             earlyData: early == 1,
             context: copyBytes(data[context.at..context.end])?,
         });
@@ -193,10 +225,40 @@ fn ticketUsable(t: borrow TicketState, suite: CipherSuite, serverName: Slice<u8>
     if (t.tls12Suite != 0 || suiteCode(t.suite) != suiteCode(suite) || t.serverName.view() != serverName) {
         return false;
     }
-    if (now < t.issuedMillis) {
-        return t.issuedMillis - now <= TICKET_CLOCK_SKEW;
+    return withinLifetime(t.issuedMillis, t.lifetime, now);
+}
+
+/// Whether `now` is no more than `lifetime` seconds after `since`, or before it by no more than the clock skew.
+fn withinLifetime(since: u64, lifetime: u32, now: u64) -> bool {
+    if (now < since) {
+        return since - now <= TICKET_CLOCK_SKEW;
     }
-    return now - t.issuedMillis <= (t.lifetime as u64) * 1000;
+    return now - since <= (lifetime as u64) * 1000;
+}
+
+/// Whether what the session's full handshake established still holds for a ticket at `now` under `c`: the
+/// session is within the ticket's lifetime counted from that handshake, the server asks for client certificates
+/// against the same roots as it did then, the client's certificate (if any) has not expired, and one is there where
+/// the server requires it.
+fn ticketAuthorized(t: borrow TicketState, c: borrow ServerConfig, now: u64) -> bool {
+    if (!withinLifetime(t.authMillis, t.lifetime, now)) {
+        return false;
+    }
+    if (t.clientAuthId.view() != c.clientAuthId[..]) {
+        return false;
+    }
+    if (t.peerCertificate.length == 0) {
+        return c.clientAuth != CLIENT_AUTH_REQUIRE;
+    }
+    return truncate<i64>(now / 1000) <= t.peerValidUntil;
+}
+
+/// The notAfter of `leaf`, in Unix seconds; 0 when it does not parse, which no later resumption passes.
+fn notAfterOf(leaf: Slice<u8>) -> i64 {
+    return match (Certificate.parse(leaf)) {
+        Ok(cert) => cert.notAfter(),
+        Err(_) => 0,
+    };
 }
 
 /// Whether `binder` is the PSK binder of the ClientHello up to its binders (§4.2.11.2), after `prefix` (the

@@ -242,6 +242,47 @@ public struct TlsConfig {
         return Ok();
     }
 
+    /// Whether TLS 1.2 is taken beside TLS 1.3: by a server, from a client that offers no TLS 1.3; by a client,
+    /// offered in its ClientHello. On at first, as in web_tls. Off, only TLS 1.3 is spoken: for two ends that both
+    /// have it, which leaves TLS 1.2's code out of reach. Not in web_tls.
+    public fn setTls12(borrow mut this, on: bool) -> Result<void, TlsSetupError> {
+        if (this.serving.isNull()) {
+            let c = this.clientToChange()?;
+            c.setTls12(on);
+            return Ok();
+        }
+        let m = this.serverLock()?;
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            next.setTls12(on);
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// Whether a server issues session tickets, with which a client may resume without its full handshake. On at
+    /// first, as in web_tls. Off, no ticket is issued, and the ticket keys are replaced twice, so that none issued
+    /// before resumes: every connection makes a full handshake, a client certificate included. Not in web_tls.
+    public fn setSessionTickets(borrow this, on: bool) -> Result<void, TlsSetupError> {
+        let m = this.serverLock()?;
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            next.setTicketCount(if (on) 1 else 0);
+            if (!on) {
+                next.rotateTicketKeys();
+                next.rotateTicketKeys();
+            }
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
     /// Requires every client to present a certificate that verifies to a root in `rootsPem` (mTLS). A client without
     /// one, or with one that does not verify, fails its handshake.
     public fn requireClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<void, TlsSetupError> =>
