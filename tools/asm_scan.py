@@ -129,6 +129,8 @@ BRANCH_FREE = [
     "ceeF_sbb",
     # P-256's field multiplication written out (ADR 0006 §2.2, step 2).
     "ceeF_fpMontMul",
+    # P-384's field multiplication written out (ADR 0006 §2.2, step 2).
+    "ceeF_p384FpMontMul",
     "ceeF_reduceOnce",
     "ceeF_modAdd",
     "ceeF_modSub",

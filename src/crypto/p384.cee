@@ -214,14 +214,194 @@ fn limbs6ToBytes(a: [u64; 6], out: SliceMut<u8>, at: usize) {
 
 // ---- The field ----
 
-fn p384FpMul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => montMul6(a, b, P384_P, P384_P0);
-fn p384FpSquare(a: [u64; 6]) -> [u64; 6] => montMul6(a, a, P384_P, P384_P0);
+/// a · b · 2^-384 mod p, for a and b below p: `montMul6` for P-384's p, written out with p's words as constants
+/// (ADR 0006 §2.2, step 2). -p^-1 mod 2^64 is 2^32 + 1, so each row's q is t0 + t0·2^32 (mod 2^64): a shift and
+/// an add in place of a multiplication.
+fn p384FpMontMul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let a0 = a[0];
+    let a1 = a[1];
+    let a2 = a[2];
+    let a3 = a[3];
+    let a4 = a[4];
+    let a5 = a[5];
+    var t0: u64 = 0;
+    var t1: u64 = 0;
+    var t2: u64 = 0;
+    var t3: u64 = 0;
+    var t4: u64 = 0;
+    var t5: u64 = 0;
+    var t6: u64 = 0;
+    // Row 0: t += a · b[0], then t = (t + q · p) / 2^64.
+    let b0 = b[0];
+    let (s0_0, c0_0) = mac(t0, a0, b0, 0);
+    let (s1_0, c1_0) = mac(t1, a1, b0, c0_0);
+    let (s2_0, c2_0) = mac(t2, a2, b0, c1_0);
+    let (s3_0, c3_0) = mac(t3, a3, b0, c2_0);
+    let (s4_0, c4_0) = mac(t4, a4, b0, c3_0);
+    let (s5_0, c5_0) = mac(t5, a5, b0, c4_0);
+    let (s6_0, s7_0) = adc(t6, c5_0, 0);
+    let q0 = s0_0.wrappingAdd(s0_0 << 32);
+    let (_, d0_0) = mac(s0_0, q0, 0x00000000ffffffff, 0);
+    let (r1_0, d1_0) = mac(s1_0, q0, 0xffffffff00000000, d0_0);
+    let (r2_0, d2_0) = mac(s2_0, q0, 0xfffffffffffffffe, d1_0);
+    let (r3_0, d3_0) = mac(s3_0, q0, 0xffffffffffffffff, d2_0);
+    let (r4_0, d4_0) = mac(s4_0, q0, 0xffffffffffffffff, d3_0);
+    let (r5_0, d5_0) = mac(s5_0, q0, 0xffffffffffffffff, d4_0);
+    let (r6_0, d6_0) = adc(s6_0, d5_0, 0);
+    t0 = r1_0;
+    t1 = r2_0;
+    t2 = r3_0;
+    t3 = r4_0;
+    t4 = r5_0;
+    t5 = r6_0;
+    t6 = s7_0.wrappingAdd(d6_0);
+    // Row 1: t += a · b[1], then t = (t + q · p) / 2^64.
+    let b1 = b[1];
+    let (s0_1, c0_1) = mac(t0, a0, b1, 0);
+    let (s1_1, c1_1) = mac(t1, a1, b1, c0_1);
+    let (s2_1, c2_1) = mac(t2, a2, b1, c1_1);
+    let (s3_1, c3_1) = mac(t3, a3, b1, c2_1);
+    let (s4_1, c4_1) = mac(t4, a4, b1, c3_1);
+    let (s5_1, c5_1) = mac(t5, a5, b1, c4_1);
+    let (s6_1, s7_1) = adc(t6, c5_1, 0);
+    let q1 = s0_1.wrappingAdd(s0_1 << 32);
+    let (_, d0_1) = mac(s0_1, q1, 0x00000000ffffffff, 0);
+    let (r1_1, d1_1) = mac(s1_1, q1, 0xffffffff00000000, d0_1);
+    let (r2_1, d2_1) = mac(s2_1, q1, 0xfffffffffffffffe, d1_1);
+    let (r3_1, d3_1) = mac(s3_1, q1, 0xffffffffffffffff, d2_1);
+    let (r4_1, d4_1) = mac(s4_1, q1, 0xffffffffffffffff, d3_1);
+    let (r5_1, d5_1) = mac(s5_1, q1, 0xffffffffffffffff, d4_1);
+    let (r6_1, d6_1) = adc(s6_1, d5_1, 0);
+    t0 = r1_1;
+    t1 = r2_1;
+    t2 = r3_1;
+    t3 = r4_1;
+    t4 = r5_1;
+    t5 = r6_1;
+    t6 = s7_1.wrappingAdd(d6_1);
+    // Row 2: t += a · b[2], then t = (t + q · p) / 2^64.
+    let b2 = b[2];
+    let (s0_2, c0_2) = mac(t0, a0, b2, 0);
+    let (s1_2, c1_2) = mac(t1, a1, b2, c0_2);
+    let (s2_2, c2_2) = mac(t2, a2, b2, c1_2);
+    let (s3_2, c3_2) = mac(t3, a3, b2, c2_2);
+    let (s4_2, c4_2) = mac(t4, a4, b2, c3_2);
+    let (s5_2, c5_2) = mac(t5, a5, b2, c4_2);
+    let (s6_2, s7_2) = adc(t6, c5_2, 0);
+    let q2 = s0_2.wrappingAdd(s0_2 << 32);
+    let (_, d0_2) = mac(s0_2, q2, 0x00000000ffffffff, 0);
+    let (r1_2, d1_2) = mac(s1_2, q2, 0xffffffff00000000, d0_2);
+    let (r2_2, d2_2) = mac(s2_2, q2, 0xfffffffffffffffe, d1_2);
+    let (r3_2, d3_2) = mac(s3_2, q2, 0xffffffffffffffff, d2_2);
+    let (r4_2, d4_2) = mac(s4_2, q2, 0xffffffffffffffff, d3_2);
+    let (r5_2, d5_2) = mac(s5_2, q2, 0xffffffffffffffff, d4_2);
+    let (r6_2, d6_2) = adc(s6_2, d5_2, 0);
+    t0 = r1_2;
+    t1 = r2_2;
+    t2 = r3_2;
+    t3 = r4_2;
+    t4 = r5_2;
+    t5 = r6_2;
+    t6 = s7_2.wrappingAdd(d6_2);
+    // Row 3: t += a · b[3], then t = (t + q · p) / 2^64.
+    let b3 = b[3];
+    let (s0_3, c0_3) = mac(t0, a0, b3, 0);
+    let (s1_3, c1_3) = mac(t1, a1, b3, c0_3);
+    let (s2_3, c2_3) = mac(t2, a2, b3, c1_3);
+    let (s3_3, c3_3) = mac(t3, a3, b3, c2_3);
+    let (s4_3, c4_3) = mac(t4, a4, b3, c3_3);
+    let (s5_3, c5_3) = mac(t5, a5, b3, c4_3);
+    let (s6_3, s7_3) = adc(t6, c5_3, 0);
+    let q3 = s0_3.wrappingAdd(s0_3 << 32);
+    let (_, d0_3) = mac(s0_3, q3, 0x00000000ffffffff, 0);
+    let (r1_3, d1_3) = mac(s1_3, q3, 0xffffffff00000000, d0_3);
+    let (r2_3, d2_3) = mac(s2_3, q3, 0xfffffffffffffffe, d1_3);
+    let (r3_3, d3_3) = mac(s3_3, q3, 0xffffffffffffffff, d2_3);
+    let (r4_3, d4_3) = mac(s4_3, q3, 0xffffffffffffffff, d3_3);
+    let (r5_3, d5_3) = mac(s5_3, q3, 0xffffffffffffffff, d4_3);
+    let (r6_3, d6_3) = adc(s6_3, d5_3, 0);
+    t0 = r1_3;
+    t1 = r2_3;
+    t2 = r3_3;
+    t3 = r4_3;
+    t4 = r5_3;
+    t5 = r6_3;
+    t6 = s7_3.wrappingAdd(d6_3);
+    // Row 4: t += a · b[4], then t = (t + q · p) / 2^64.
+    let b4 = b[4];
+    let (s0_4, c0_4) = mac(t0, a0, b4, 0);
+    let (s1_4, c1_4) = mac(t1, a1, b4, c0_4);
+    let (s2_4, c2_4) = mac(t2, a2, b4, c1_4);
+    let (s3_4, c3_4) = mac(t3, a3, b4, c2_4);
+    let (s4_4, c4_4) = mac(t4, a4, b4, c3_4);
+    let (s5_4, c5_4) = mac(t5, a5, b4, c4_4);
+    let (s6_4, s7_4) = adc(t6, c5_4, 0);
+    let q4 = s0_4.wrappingAdd(s0_4 << 32);
+    let (_, d0_4) = mac(s0_4, q4, 0x00000000ffffffff, 0);
+    let (r1_4, d1_4) = mac(s1_4, q4, 0xffffffff00000000, d0_4);
+    let (r2_4, d2_4) = mac(s2_4, q4, 0xfffffffffffffffe, d1_4);
+    let (r3_4, d3_4) = mac(s3_4, q4, 0xffffffffffffffff, d2_4);
+    let (r4_4, d4_4) = mac(s4_4, q4, 0xffffffffffffffff, d3_4);
+    let (r5_4, d5_4) = mac(s5_4, q4, 0xffffffffffffffff, d4_4);
+    let (r6_4, d6_4) = adc(s6_4, d5_4, 0);
+    t0 = r1_4;
+    t1 = r2_4;
+    t2 = r3_4;
+    t3 = r4_4;
+    t4 = r5_4;
+    t5 = r6_4;
+    t6 = s7_4.wrappingAdd(d6_4);
+    // Row 5: t += a · b[5], then t = (t + q · p) / 2^64.
+    let b5 = b[5];
+    let (s0_5, c0_5) = mac(t0, a0, b5, 0);
+    let (s1_5, c1_5) = mac(t1, a1, b5, c0_5);
+    let (s2_5, c2_5) = mac(t2, a2, b5, c1_5);
+    let (s3_5, c3_5) = mac(t3, a3, b5, c2_5);
+    let (s4_5, c4_5) = mac(t4, a4, b5, c3_5);
+    let (s5_5, c5_5) = mac(t5, a5, b5, c4_5);
+    let (s6_5, s7_5) = adc(t6, c5_5, 0);
+    let q5 = s0_5.wrappingAdd(s0_5 << 32);
+    let (_, d0_5) = mac(s0_5, q5, 0x00000000ffffffff, 0);
+    let (r1_5, d1_5) = mac(s1_5, q5, 0xffffffff00000000, d0_5);
+    let (r2_5, d2_5) = mac(s2_5, q5, 0xfffffffffffffffe, d1_5);
+    let (r3_5, d3_5) = mac(s3_5, q5, 0xffffffffffffffff, d2_5);
+    let (r4_5, d4_5) = mac(s4_5, q5, 0xffffffffffffffff, d3_5);
+    let (r5_5, d5_5) = mac(s5_5, q5, 0xffffffffffffffff, d4_5);
+    let (r6_5, d6_5) = adc(s6_5, d5_5, 0);
+    t0 = r1_5;
+    t1 = r2_5;
+    t2 = r3_5;
+    t3 = r4_5;
+    t4 = r5_5;
+    t5 = r6_5;
+    t6 = s7_5.wrappingAdd(d6_5);
+    return reduceOnce6([t0, t1, t2, t3, t4, t5], t6, P384_P);
+}
+
+fn p384FpMul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => p384FpMontMul(a, b);
+fn p384FpSquare(a: [u64; 6]) -> [u64; 6] => p384FpMontMul(a, a);
 fn p384FpAdd(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => modAdd6(a, b, P384_P);
 fn p384FpSub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] => modSub6(a, b, P384_P);
-fn p384FpToMont(a: [u64; 6]) -> [u64; 6] => montMul6(a, P384_R2P, P384_P, P384_P0);
-fn p384FpFromMont(a: [u64; 6]) -> [u64; 6] => montMul6(a, [1, 0, 0, 0, 0, 0], P384_P, P384_P0);
+fn p384FpToMont(a: [u64; 6]) -> [u64; 6] => p384FpMontMul(a, P384_R2P);
+fn p384FpFromMont(a: [u64; 6]) -> [u64; 6] => p384FpMontMul(a, [1, 0, 0, 0, 0, 0]);
 /// 1 / a (0 for 0), by Fermat.
-fn p384FpInvert(a: [u64; 6]) -> [u64; 6] => montPow6(a, P384_P_MINUS_2, P384_P, P384_P0, P384_ONE_P);
+fn p384FpInvert(a: [u64; 6]) -> [u64; 6] {
+    // `montPow6` on `p384FpMontMul` (ADR 0006 §2.2, step 2). The exponent, p - 2, is public: its bits may choose.
+    var r = P384_ONE_P;
+    var limb: usize = 6;
+    while (limb > 0) {
+        limb -= 1;
+        var bit: u64 = 64;
+        while (bit > 0) {
+            bit -= 1;
+            r = p384FpMontMul(r, r);
+            if (((P384_P_MINUS_2[limb] >> bit) & 1) == 1) {
+                r = p384FpMontMul(r, a);
+            }
+        }
+    }
+    return r;
+}
 
 // ---- The scalars, modulo n ----
 

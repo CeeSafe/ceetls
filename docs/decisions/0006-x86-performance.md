@@ -239,7 +239,7 @@ About 3 weeks, half of it in CeeSafe.
   - **Constant time.** `fpMontMul` joins BRANCH_FREE: no conditional branch on Apple clang, gcc-16, gcc 12 and
     clang 14.
   - **Still to do.** The P-256 client is at 1,405 against the target of 1,487; C2 (one multiplication per product)
-    is expected to close it. P-384 gets the same treatment after C2.
+    is expected to close it. P-384 gets the same treatment after C2 (done before it: see below).
 - 2026-12-09: step 3, RSA's working arrays (§2.2):
   - **The change.**
     - `mulInto` and `squareInto` write into the caller's buffer, with the caller's working space, and zero only the
@@ -270,3 +270,15 @@ About 3 weeks, half of it in CeeSafe.
   - **Not in X25519 or Poly1305.** There, every product is independent, and `wideningMul` was ×0.95 on resumption
     and ×0.97 on ChaCha20-Poly1305. They keep `wrappingMul` and `mulHigh`.
   - ceetls adopts it once a ceesafec with it is released, and CI moves to that version.
+- 2026-12-09: step 2's second half, P-384's field multiplication written out (§2.2), done before C2: the products
+  go through `mac`, so C2's adoption changes `mac` alone and reaches both curves.
+  - **The change.** `p384FpMontMul` is `montMul6` for P-384's p, its 36 products and six reductions written out with
+    p's words as constants. -p^-1 mod 2^64 is 2^32 + 1, so each row's q is t0 + (t0 << 32): a shift and a wrapping
+    add in place of a multiplication. `p384FpMul`, `p384FpSquare`, `p384FpToMont`, `p384FpFromMont` and
+    `p384FpInvert` use it. The generic `montMul6` stays for n.
+  - **Measured on hanan**, A/B against step 3's build (a P-384 micro-benchmark, five alternating runs of 2 s):
+    ECDH ×1.30 (780 to 1,015 a second), signing ×1.19 (2,125 to 2,520), verification ×1.26 (757 to 958).
+  - **Tests.** `p384FieldMultiplicationMatchesMontMul` checks every pair of twelve edge values (0, 1, 2, p - 1,
+    p - 2, 2^383 - 1, R² and others), then 10,000 random pairs and squares below p: 40 s interpreted. 826 compiled.
+  - **Constant time.** `p384FpMontMul` joins BRANCH_FREE: no conditional branch on Apple clang, gcc-16, gcc 12 and
+    clang 14.
