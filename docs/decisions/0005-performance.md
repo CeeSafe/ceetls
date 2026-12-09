@@ -397,3 +397,25 @@ compilers, and in step 7, if the C compiler does not vectorize.
     2^54 - 1. RFC 7748's and Wycheproof's vectors pass.
   - **Constant time.** `feSquare`, `feMulA24`, `feCarry` and `productParts` join BRANCH_FREE, with no branch on
     clang or gcc-16. The timing test's x25519 target passes (|t| at most 2.0), and the control's leak is found.
+- 2026-12-09: step 7, ChaCha20's part (§2.2):
+  - **The change.** `chachaBlocks4` computes four blocks at once. The state is sixteen words of four lanes, one
+    lane a block, and `quarterRound4` works on all four. `chachaXor` takes 256 bytes at a time while it can, then
+    single blocks.
+  - **Measured.** A/B against the X25519 commit: ChaCha20-Poly1305 ×1.25 sending and receiving (about 340 to 420
+    MB/s).
+  - **What the compiler made of it.** clang (arm64) kept the lanes scalar; the gain is from interleaving four
+    independent blocks. gcc-16 vectorizes part of it.
+    - Rewriting the state as sixteen four-lane values did not change clang's choice.
+    - Rotating by two shifts and an or, which vector instructions have, made it ×0.57: clang stayed scalar and lost
+      its one-instruction rotate.
+    - Vectors need either a compiler that chooses them or vector types in CeeSafe.
+  - **What is left.** ChaCha20 is now 55% of the bulk run and Poly1305 35%. Poly1305 uses two 64-bit
+    multiplications per 16 bytes with bit-formula carries (step 2's finding).
+  - **Tests.**
+    - `chachaFourBlocksMatchOneAtATime`: 10,000 runs against a block-at-a-time reference, with random keys,
+      nonces and lengths up to 1,100 bytes, from counters 0 to 3 and from the highest counters that do not wrap.
+      That takes 4 minutes interpreted.
+    - RFC 8439's and Wycheproof's vectors pass.
+  - **Constant time.** `chachaBlocks4` and `quarterRound4` are in the scan's reviewed list. Their branches on
+    clang are the key's and nonce's length checks, the loop counters and the constant word indices; gcc-16's
+    versions have none. The timing test's aead-seal and aead-open-tag targets pass (|t| at most 2.6).
