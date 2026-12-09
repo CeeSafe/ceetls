@@ -282,3 +282,38 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - **The assembly scan.** `square` joins the reviewed list. On clang and gcc-16 its branches and `power`'s test
     loop bounds, index checks, the window's bit positions against the exponent's length, and the table index's
     parity; never a bit of the exponent or a limb.
+- 2026-12-09: step 3, variable-time verification (§2.2):
+  - **The change.** `ecdsaVerifyPublic` (P-256) and `p384EcdsaVerifyPublic` replace the constant-time
+    verifications:
+    - both scalars are in width-5 NAF (`wnaf5Public`, shared by the two curves);
+    - one pass shares the doublings (Shamir's trick) and adds G's and Q's odd multiples, negated for negative
+      digits;
+    - x(R) is compared in projective form, X = r·Z or (r + n)·Z when that is below p, which saves the field
+      inversion.
+    G's odd multiples are computed for each verification until step 4's table exists. The complete addition
+    formulas handle infinity and equal points, so the pass has no special cases.
+  - **Measured.** A/B against step 2:
+    - P-256 verification ×1.85 (about 1,620 to 2,980 a second);
+    - P-256 handshakes on the client ×1.67, on the server unchanged.
+    That is short of the 3–5× expected, which counted on step 4's table and cheaper field multiplications. The
+    point operations are about half what they were. Each one still costs field multiplications whose time is
+    mostly the bit-formula carries (step 2's finding). The benchmark has no P-384 rows.
+  - **Tests.**
+    - `ecdsaVerifyPublicMatchesConstantTime` and `p384EcdsaVerifyPublicMatchesConstantTime` compare each new
+      verification with the old one, kept in the tests as it was. They cover:
+      - valid signatures under random keys;
+      - one changed bit of the signature;
+      - a changed digest;
+      - another key;
+      - and, on P-256, r and s swapped.
+    - The counts are 6 cases on P-256 and 2 on P-384, not §3's 10,000. Interpreted, a case takes about 50 and 130
+      seconds; 100 and 40 cases timed out at 3,000 seconds, and CI's shards are within 20 minutes of their limit.
+      These take 5 and 4 minutes.
+    - `wnaf5DigitsRebuildTheScalar` takes §3's 10,000 on the new logic that the comparisons reach least, the NAF:
+      - random scalars of 1 to 6 limbs, plus 0, 1 and all ones;
+      - every digit is 0 or odd from -15 to 15;
+      - any five digits in a row have at most one that is not 0;
+      - the digits rebuild the scalar.
+    - Wycheproof's ECDSA sets, which include the x(R) ≥ n cases, now run through the new verifications.
+  - **The assembly scan.** The two verifications and `wnaf5Public` are in its report, marked variable-time on
+    purpose.

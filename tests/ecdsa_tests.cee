@@ -1,0 +1,191 @@
+// ecdsaVerifyPublic and p384EcdsaVerifyPublic (ADR 0005 §2.2, step 3) against the constant-time verifications they
+// replaced, kept here as it was
+// (ADR 0005 §3): on valid signatures and on signatures, digests and keys changed one way or another.
+
+/// The verification before ADR 0005: verifies (r, s) over a digest: r and s from 1 to n - 1, then R = (e·w)·G + (r·w)·Q with w = s^-1, and x(R)
+/// mod n = r. Everything here is public; the constant-time arithmetic is reused as it is.
+fn ecdsaVerifyConstantTime(q: ProjectivePoint, digest: Slice<u8>, r: [u64; 4], s: [u64; 4]) -> bool {
+    let inRange = lessMask(r, P256_N) & ~isZero4(r) & lessMask(s, P256_N) & ~isZero4(s);
+    if (inRange == 0) {
+        return false;
+    }
+    let e = digestToScalar(digest);
+    let w = fnInvert(fnToMont(s));
+    let u1 = fnFromMont(fnMul(fnToMont(e), w));
+    let u2 = fnFromMont(fnMul(fnToMont(r), w));
+    let point = pointAdd(scalarMul(u1, ProjectivePoint.generator()), scalarMul(u2, q));
+    let (x, y, infinity) = toAffine(point);
+    if (infinity != 0) {
+        return false;
+    }
+    let v = fnReduce(fpFromMont(x));
+    return isZero4([v[0] ^ r[0], v[1] ^ r[1], v[2] ^ r[2], v[3] ^ r[3]]) != 0;
+}
+
+/// A P-256 key from a random scalar, its top byte from 1 to 127 so that it is from 1 to n - 1.
+fn randomP256Key(r: borrow mut FuzzRandom) -> P256PrivateKey {
+    var bytes = [0u8; 32];
+    for (i in 0..32usize) {
+        bytes[i] = truncate<u8>(r.next());
+    }
+    // n begins ff ff ff ff, so a top byte from 1 to 127 keeps the scalar from 1 to n - 1.
+    bytes[0] = (bytes[0] & 0x7f) | 0x01;
+    return P256PrivateKey.fromBytes(bytes[..]) ?? { panic("a key below n"); };
+}
+
+/// Whether both verifications agree on (signature, digest) under `key`, and agree with `expected`.
+fn bothVerify(key: borrow P256PublicKey, digest: Slice<u8>, signature: Slice<u8>, expected: bool) -> bool {
+    let r = limbsFromBytes(signature, 0);
+    let s = limbsFromBytes(signature, 32);
+    let fast = ecdsaVerifyPublic(key.point(), digest, r, s);
+    let slow = ecdsaVerifyConstantTime(key.point(), digest, r, s);
+    return fast == slow && fast == expected;
+}
+
+@test
+fn ecdsaVerifyPublicMatchesConstantTime() -> Result<void, TestFailure> {
+    var r = FuzzRandom.seeded(4);
+    let other = randomP256Key(mut r).publicKey();
+    for (n in 0..6) {
+        let key = randomP256Key(mut r);
+        let verifier = key.publicKey();
+        var digest = [0u8; 32];
+        for (i in 0..32usize) {
+            digest[i] = truncate<u8>(r.next());
+        }
+        let signature = key.signSha256(digest);
+        Check.isTrue(bothVerify(verifier, digest[..], signature[..], true), "a valid signature")?;
+        // One bit of r, of s or of the digest changed; another key; r and s swapped.
+        var changed = signature;
+        let bit = r.below(512);
+        changed[bit / 8] = changed[bit / 8] ^ truncate<u8>(1u64 << (bit % 8) as u64);
+        Check.isTrue(bothVerify(verifier, digest[..], changed[..], false), "a changed signature")?;
+        var wrong = digest;
+        wrong[r.below(32)] = wrong[r.below(32)] ^ 0x80;
+        Check.isTrue(bothVerify(verifier, wrong[..], signature[..], wrong[..] == digest[..]), "a changed digest")?;
+        Check.isTrue(bothVerify(other, digest[..], signature[..], false), "another key")?;
+        var swapped = [0u8; 64];
+        swapped[..32].copyFrom(signature[32..]);
+        swapped[32..].copyFrom(signature[..32]);
+        Check.isTrue(bothVerify(verifier, digest[..], swapped[..], false), "r and s swapped")?;
+    }
+    return Ok();
+}
+
+/// P-384's verification before ADR 0005: verifies (r, s) over a digest: r and s from 1 to n - 1, then R = (e·w)·G + (r·w)·Q with w = s^-1, and x(R)
+/// mod n = r. Everything here is public.
+fn p384EcdsaVerifyConstantTime(q: P384Point, digest: Slice<u8>, r: [u64; 6], s: [u64; 6]) -> bool {
+    let inRange = lessMask6(r, P384_N) & ~isZero6(r) & lessMask6(s, P384_N) & ~isZero6(s);
+    if (inRange == 0) {
+        return false;
+    }
+    let e = p384DigestToScalar(digest);
+    let w = p384FnInvert(p384FnToMont(s));
+    let u1 = p384FnFromMont(p384FnMul(p384FnToMont(e), w));
+    let u2 = p384FnFromMont(p384FnMul(p384FnToMont(r), w));
+    let point = p384Add(p384ScalarMul(u1, P384Point.generator()), p384ScalarMul(u2, q));
+    let (x, y, infinity) = p384ToAffine(point);
+    if (infinity != 0) {
+        return false;
+    }
+    return equal6(p384FnReduce(p384FpFromMont(x)), r) != 0;
+}
+
+/// A P-384 key from a random scalar, its top byte from 1 to 127 so that it is from 1 to n - 1.
+fn randomP384Key(r: borrow mut FuzzRandom) -> P384PrivateKey {
+    var bytes = [0u8; 48];
+    for (i in 0..48usize) {
+        bytes[i] = truncate<u8>(r.next());
+    }
+    bytes[0] = (bytes[0] & 0x7f) | 0x01;
+    return P384PrivateKey.fromBytes(bytes[..]) ?? { panic("a key below n"); };
+}
+
+/// Whether both P-384 verifications agree on (signature, digest) under `key`, and agree with `expected`.
+fn bothVerify384(key: borrow P384PublicKey, digest: Slice<u8>, signature: Slice<u8>, expected: bool) -> bool {
+    let r = limbs6FromBytes(signature, 0);
+    let s = limbs6FromBytes(signature, 48);
+    let fast = p384EcdsaVerifyPublic(key.point(), digest, r, s);
+    let slow = p384EcdsaVerifyConstantTime(key.point(), digest, r, s);
+    return fast == slow && fast == expected;
+}
+
+@test
+fn p384EcdsaVerifyPublicMatchesConstantTime() -> Result<void, TestFailure> {
+    var r = FuzzRandom.seeded(5);
+    let other = randomP384Key(mut r).publicKey();
+    for (n in 0..2) {
+        let key = randomP384Key(mut r);
+        let verifier = key.publicKey();
+        var digest = [0u8; 48];
+        for (i in 0..48usize) {
+            digest[i] = truncate<u8>(r.next());
+        }
+        let signature = key.signSha384(digest);
+        Check.isTrue(bothVerify384(verifier, digest[..], signature[..], true), "a valid signature")?;
+        var changed = signature;
+        let bit = r.below(768);
+        changed[bit / 8] = changed[bit / 8] ^ truncate<u8>(1u64 << (bit % 8) as u64);
+        Check.isTrue(bothVerify384(verifier, digest[..], changed[..], false), "a changed signature")?;
+        var wrong = digest;
+        wrong[r.below(48)] = wrong[r.below(48)] ^ 0x80;
+        Check.isTrue(bothVerify384(verifier, wrong[..], signature[..], wrong[..] == digest[..]), "a changed digest")?;
+        Check.isTrue(bothVerify384(other, digest[..], signature[..], false), "another key")?;
+    }
+    return Ok();
+}
+
+@test
+fn wnaf5DigitsRebuildTheScalar() -> Result<void, TestFailure> {
+    // 10,000 random scalars of 1 to 6 limbs (ADR 0005 §3), with 0, 1 and all ones: the digits are 0 or odd from -15
+    // to 15, any five in a row have at most one not 0, and Σ digit·2^i, rebuilt from the top, is the scalar.
+    var r = FuzzRandom.seeded(6);
+    for (n in 0..10003) {
+        let limbs = 1 + r.below(6);
+        var k = [0u64; 6];
+        for (j in 0..limbs) {
+            k[j] = if (n < 10000) r.next() else if (n == 10000) 0 else if (n == 10001) 1 else 0xFFFFFFFFFFFFFFFF;
+        }
+        let digits = wnaf5Public(k[..limbs]);
+        var lastNonZero: usize = 0;
+        var seen = false;
+        // The rebuilt value, with one limb more for the top digit's carry; negative digits are subtracted.
+        var v = [0u64; 7];
+        var i = WNAF_DIGITS;
+        while (i > 0) {
+            i -= 1;
+            var carry: u64 = 0;
+            for (j in 0..7usize) {
+                let next = v[j] >> 63;
+                v[j] = (v[j] << 1) | carry;
+                carry = next;
+            }
+            let d = digits[i];
+            if (d != 0) {
+                Check.isTrue(d % 2 != 0 && d >= -15 && d <= 15, "an odd digit from -15 to 15")?;
+                Check.isTrue(!seen || lastNonZero - i >= 5, "four zeros after a digit")?;
+                seen = true;
+                lastNonZero = i;
+                if (d > 0) {
+                    var add = truncate<u64>(d);
+                    for (j in 0..7usize) {
+                        let (sum, c) = adc(v[j], add, 0);
+                        v[j] = sum;
+                        add = c;
+                    }
+                } else {
+                    var owe = truncate<u64>(-d);
+                    for (j in 0..7usize) {
+                        let (difference, b) = sbb(v[j], owe, 0);
+                        v[j] = difference;
+                        owe = b;
+                    }
+                }
+            }
+        }
+        for (j in 0..7usize) {
+            Check.equalU64(v[j], if (j < limbs) k[j] else 0)?;
+        }
+    }
+    return Ok();
+}

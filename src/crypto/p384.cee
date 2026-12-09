@@ -436,23 +436,70 @@ fn p384EcdsaSign(d: [u64; 6], digest: Slice<u8>) -> [u8; 96] {
     return out;
 }
 
+/// P, 3P, 5P, …, 15P: the odd multiples a width-5 NAF digit selects.
+fn p384OddMultiples(p: P384Point) -> [P384Point; 8] {
+    var table = [p; 8];
+    let twice = p384Double(p);
+    for (i in 1..8usize) {
+        table[i] = p384Add(table[i - 1], twice);
+    }
+    return table;
+}
+
+/// R + digit·P, for P's odd multiples `table` and a width-5 NAF digit (0 leaves R).
+fn p384AddDigit(r: P384Point, table: borrow [P384Point; 8], digit: i32) -> P384Point {
+    if (digit == 0) {
+        return r;
+    }
+    if (digit > 0) {
+        return p384Add(r, table[truncate<usize>(digit / 2)]);
+    }
+    let t = table[truncate<usize>((-digit) / 2)];
+    return p384Add(r, P384Point { x: t.x, y: p384FpSub([0u64; 6], t.y), z: t.z });
+}
+
 /// Verifies (r, s) over a digest: r and s from 1 to n - 1, then R = (e·w)·G + (r·w)·Q with w = s^-1, and x(R)
-/// mod n = r. Everything here is public.
-fn p384EcdsaVerify(q: P384Point, digest: Slice<u8>, r: [u64; 6], s: [u64; 6]) -> bool {
+/// mod n = r. Every input is public, so this is variable time (ADR 0005 §2.1), as P-256's `ecdsaVerifyPublic`:
+/// width-5 NAF, shared doublings, and x(R) compared in projective form.
+fn p384EcdsaVerifyPublic(q: P384Point, digest: Slice<u8>, r: [u64; 6], s: [u64; 6]) -> bool {
     let inRange = lessMask6(r, P384_N) & ~isZero6(r) & lessMask6(s, P384_N) & ~isZero6(s);
     if (inRange == 0) {
         return false;
     }
     let e = p384DigestToScalar(digest);
     let w = p384FnInvert(p384FnToMont(s));
-    let u1 = p384FnFromMont(p384FnMul(p384FnToMont(e), w));
-    let u2 = p384FnFromMont(p384FnMul(p384FnToMont(r), w));
-    let point = p384Add(p384ScalarMul(u1, P384Point.generator()), p384ScalarMul(u2, q));
-    let (x, y, infinity) = p384ToAffine(point);
-    if (infinity != 0) {
+    let u1 = wnaf5Public(p384FnFromMont(p384FnMul(p384FnToMont(e), w))[..]);
+    let u2 = wnaf5Public(p384FnFromMont(p384FnMul(p384FnToMont(r), w))[..]);
+    let gTable = p384OddMultiples(P384Point.generator());
+    let qTable = p384OddMultiples(q);
+    var point = P384Point.infinity();
+    var started = false;
+    var i = WNAF_DIGITS;
+    while (i > 0) {
+        i -= 1;
+        if (started) {
+            point = p384Double(point);
+        }
+        if (u1[i] != 0 || u2[i] != 0) {
+            point = p384AddDigit(p384AddDigit(point, gTable, u1[i]), qTable, u2[i]);
+            started = true;
+        }
+    }
+    if (isZero6(point.z) != 0) {
         return false;
     }
-    return equal6(p384FnReduce(p384FpFromMont(x)), r) != 0;
+    // x(R) is below p, so x(R) mod n = r when x(R) is r, or r + n if that is below p.
+    if (p384FpMul(p384FpToMont(r), point.z) == point.x) {
+        return true;
+    }
+    var rn = [0u64; 6];
+    var carry: u64 = 0;
+    for (j in 0..6usize) {
+        let (sum, c) = adc(r[j], P384_N[j], carry);
+        rn[j] = sum;
+        carry = c;
+    }
+    return carry == 0 && lessMask6(rn, P384_P) != 0 && p384FpMul(p384FpToMont(rn), point.z) == point.x;
 }
 
 // ---- Keys ----
@@ -497,7 +544,12 @@ public struct P384PublicKey {
         if (signature.length != 96) {
             return false;
         }
-        return p384EcdsaVerify(this.point(), digest, limbs6FromBytes(signature, 0), limbs6FromBytes(signature, 48));
+        return p384EcdsaVerifyPublic(
+            this.point(),
+            digest,
+            limbs6FromBytes(signature, 0),
+            limbs6FromBytes(signature, 48),
+        );
     }
 
     /// Whether `der`, a DER `ECDSA-Sig-Value`, is this key's signature over `digest`. The encoding must be DER

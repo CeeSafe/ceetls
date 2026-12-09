@@ -402,7 +402,7 @@ public struct P256PublicKey {
         if (signature.length != 64) {
             return false;
         }
-        return ecdsaVerify(this.point(), digest, limbsFromBytes(signature, 0), limbsFromBytes(signature, 32));
+        return ecdsaVerifyPublic(this.point(), digest, limbsFromBytes(signature, 0), limbsFromBytes(signature, 32));
     }
 
     /// Whether `der`, a DER `ECDSA-Sig-Value` (SEQUENCE of two INTEGERs), is this key's signature over `digest`.

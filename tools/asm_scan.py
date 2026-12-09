@@ -76,6 +76,11 @@ DEFAULT = [
     # search is lastNonZero (ADR 0005 §2.2, step 1), whose branches are its loops' bounds over the record's length.
     "ceeM_16RecordProtection_open",
     "ceeF_lastNonZero",
+    # Variable time on purpose (ADR 0005 §2.1): ECDSA verification, whose every input is public, branches on the
+    # NAF digits of its scalars. Listed so that a reader sees it; it must never be given a secret.
+    "ceeF_ecdsaVerifyPublic",
+    "ceeF_p384EcdsaVerifyPublic",
+    "ceeF_wnaf5Public",
 ]
 
 # Conditional branches (arm64, x86-64): what ADR 0001 §4 rules out on secrets.
