@@ -21,6 +21,18 @@ async fn handshake_and_echo() -> Result<void, TestFailure> {
 }
 
 @test
+async fn tls13_only_without_tickets() -> Result<void, TestFailure> {
+    var s = setup();
+    s.tls13Only = true;
+    s.message = 1000;
+    let o = await run(s)?;
+    Check.isTrue(isNone(o.server) && isNone(o.client), "no errors")?;
+    Check.isTrue(o.echoed, "1000 bytes came back")?;
+    Check.equalU64(0x0304, o.version as u64)?;
+    return Ok();
+}
+
+@test
 async fn alpn_is_the_servers_choice() -> Result<void, TestFailure> {
     var s = setup();
     s.serverAlpn = [Alpn.Http2, Alpn.Http11];

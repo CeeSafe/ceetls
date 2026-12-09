@@ -85,6 +85,8 @@ struct Setup {
     serverDeadlineMs: u64;
     /// A client that does not speak TLS.
     raw: Raw;
+    /// Both sides with TLS 1.2 off, and the server with no session tickets (`setTls12`, `setSessionTickets`).
+    tls13Only: bool;
 }
 
 fn setup() -> Setup => Setup {
@@ -96,6 +98,7 @@ fn setup() -> Setup => Setup {
     message: 0,
     serverDeadlineMs: 5000,
     raw: Raw.No,
+    tls13Only: false,
 };
 
 /// What each side saw.
@@ -120,6 +123,11 @@ async fn run(s: borrow Setup) -> Result<Outcome, TestFailure> {
     var clientConfig = setupOk(TlsConfig.client())?;
     setupDone(clientConfig.trustPem(trustOf(s.trust).bytes()))?;
     setupDone(clientConfig.setAlpn(s.clientAlpn[..]))?;
+    if (s.tls13Only) {
+        setupDone(serverConfig.setTls12(false))?;
+        setupDone(serverConfig.setSessionTickets(false))?;
+        setupDone(clientConfig.setTls12(false))?;
+    }
     let listener = net(Listener.bind("127.0.0.1", 0))?;
     let port = net(listener.port())?;
     var out = Outcome {
