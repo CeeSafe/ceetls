@@ -367,3 +367,15 @@ compilers, and in step 7, if the C compiler does not vectorize.
     - The timing test passes: p384-sign, p384-ecdh and p256-sign all have |t| at most 3.3, and the control's leak
       is found.
 
+- 2026-12-09: step 5, measured first and deferred (§2.2):
+  - **The experiment.** A dedicated Montgomery squaring for P-256's field (`montSquare`: cross products once and
+    doubled, then reduction) made no measurable difference: P-256 signing and verification were within noise of
+    the comb's build. With four limbs a square saves 6 of 32 multiply-accumulates, and the separate reduction adds
+    loads and stores.
+  - **Why the step waits.** Each multiply-accumulate's time is mostly its two bit-formula carries (step 2's
+    finding). A Solinas reduction would replace the multiplications by p with shifts and additions, but keep as
+    many carries, and it would change the field's representation everywhere: every constant, both generated
+    tables, and the point formulas.
+  - **What it waits on.** The owner's decision on the carries: CeeSafe's value barrier (its ADR 0324) or a
+    carrying add built in. With either, the field multiplication itself gets about 1.85× faster before any of
+    this step. The experiment was reverted. Steps 6 and 7 do not depend on it and go first.
