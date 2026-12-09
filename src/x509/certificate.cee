@@ -92,6 +92,8 @@ const NAME_DNS: u8 = 0x82;
 const NAME_IP: u8 = 0x87;
 const NAME_EMAIL: u8 = 0x81;
 const NAME_URI: u8 = 0x86;
+/// directoryName, [4]: explicit, so constructed.
+const NAME_DIRECTORY: u8 = 0xa4;
 
 /// A hash's AlgorithmIdentifier within `e` (a SEQUENCE): SHA-256, SHA-384 or SHA-512, with NULL parameters or none.
 fn readHashAlgorithm(der: Slice<u8>, e: borrow DerElement) -> RsaHash? {

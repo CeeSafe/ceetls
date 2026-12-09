@@ -99,9 +99,12 @@ fn resumptionServer() -> Arc<ServerConfig> {
         ageAdd: nst.view().readBE<u32>(8),
         issuedMillis: 1800000000000,
         lifetime: nst.view().readBE<u32>(4),
+        authMillis: 1800000000000,
+        peerValidUntil: 0,
         alpn: Vector<u8>.create(),
         serverName: name,
         peerCertificate: Vector<u8>.create(),
+        clientAuthId: copyBytes([0u8; 32][..])!,
         earlyData: false,
         context: Vector<u8>.create(),
     };

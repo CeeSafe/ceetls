@@ -97,6 +97,8 @@ public struct ServerConnection {
     recordLimit: usize; // the most plaintext in one record this server sends
     ticketsSent: u16;
     pskAccepted: bool;    // the handshake resumed a session
+    authMillis: u64;      // a resumed session's full handshake, carried into its tickets
+    peerValidUntil: i64;  // a resumed session's client certificate's notAfter
     signatureScheme: u16; // the CertificateVerify's, in a full handshake
     skipEarlyData: bool;  // the client offered early data, which is skipped (§4.2.10)
     sawChangeCipherSpec: bool;
@@ -163,6 +165,8 @@ public struct ServerConnection {
             recordLimit: RECORD_PLAINTEXT_MAX,
             ticketsSent: 0,
             pskAccepted: false,
+            authMillis: 0,
+            peerValidUntil: 0,
             signatureScheme: 0,
             skipEarlyData: false,
             sawChangeCipherSpec: false,
@@ -546,7 +550,11 @@ public struct ServerConnection {
             return this.processPlaintext(contentType, record.view()[RECORD_HEADER..]);
         }
         if (contentType == CONTENT_ALERT && !this.isHandshakeDone()) {
-            // A client that failed on the server's flight may report it in the clear.
+            // A client that failed on the server's flight may report it in the clear. Unprotected, it can only end
+            // the handshake as a failure: a close_notify here is not taken as the client's clean close.
+            if (plainCloseNotify(record.view()[RECORD_HEADER..])) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
             return this.processPlaintext(contentType, record.view()[RECORD_HEADER..]);
         }
         if (contentType != CONTENT_APPLICATION_DATA) {
@@ -620,7 +628,13 @@ public struct ServerConnection {
                 return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
             }
             memory(this.handshake.extend(body))?;
-            return this.processHandshake();
+            this.processHandshake()?;
+            // After the handshake the budget bounds each post-handshake message, not their sum: KeyUpdates may
+            // come for as long as the connection lasts.
+            if (this.isHandshakeDone() && this.handshake.length == 0) {
+                this.handshakeTotal = 0;
+            }
+            return Ok();
         }
         if (contentType == CONTENT_ALERT) {
             if (body.length == 0) {
@@ -868,9 +882,7 @@ public struct ServerConnection {
                 let state = memory(ticketOf(c, ch.pskIdentities[i].identity.view()))?;
                 match (state) {
                     Some(t) => {
-                        // A ticket from an anonymous connection does not resume where a certificate is required.
-                        let identified = c.clientAuth != CLIENT_AUTH_REQUIRE || t.peerCertificate.length > 0;
-                        if (identified && ticketUsable(t, suite, ch.serverName.view(), now) &&
+                        if (ticketAuthorized(t, c, now) && ticketUsable(t, suite, ch.serverName.view(), now) &&
                             binderMatches(
                                 t.psk.view(), this.retryPrefix.view(), message[..ch.bindersAt],
                                 ch.binders[i].view(),
@@ -886,6 +898,8 @@ public struct ServerConnection {
                                 memory(earlyAlpn.extend(t.alpn.view()))?;
                                 memory(earlyNonce.extend(identity[..12]))?;
                             }
+                            this.authMillis = t.authMillis;
+                            this.peerValidUntil = t.peerValidUntil;
                             this.clientChain.clear();
                             if (t.peerCertificate.length > 0) {
                                 memory(this.clientChain.push(memory(copyBytes(t.peerCertificate.view()))?))?;
@@ -1320,10 +1334,15 @@ public struct ServerConnection {
                     ageAdd: ageAdd,
                     issuedMillis: c.now(),
                     lifetime: c.ticketLifetime,
+                    authMillis: if (this.pskAccepted) this.authMillis else c.now(),
+                    peerValidUntil: if (this.pskAccepted) this.peerValidUntil
+                        else if (this.clientChain.length > 0) notAfterOf(this.clientChain[0].view())
+                        else 0,
                     alpn: alpn,
                     serverName: name,
                     peerCertificate: if (this.clientChain.length > 0) memory(copyBytes(this.clientChain[0].view()))?
                         else Vector<u8>.create(),
+                    clientAuthId: memory(copyBytes(c.clientAuthId[..]))?,
                     earlyData: early,
                     context: if (early) memory(copyBytes(hashOf(false, this.earlyContext.view()).view()))?
                         else Vector<u8>.create(),

@@ -10,18 +10,30 @@
 const RSA_MAX_LIMBS: usize = 128;
 /// The most bytes of a modulus.
 const RSA_MAX_BYTES: usize = 1024;
-/// The fewest bytes of a modulus: 2048 bits.
-const RSA_MIN_BYTES: usize = 256;
+/// The fewest bits of a modulus.
+const RSA_MIN_BITS: usize = 2048;
+/// The most bytes of an exponent: 32 bits, as BoringSSL and Go take. A wider one buys nothing and makes each
+/// verification dearer: 2^64 - 1 costs eight times 65537's, a price a peer's certificate could set.
+const RSA_MAX_EXPONENT_BYTES: usize = 4;
 
-/// The exponent, when the modulus is odd and of `minBytes` to RSA_MAX_BYTES bytes, and the exponent odd, at least 3
-/// and at most 64 bits; else null.
-fn rsaExponentOf(modulus: Slice<u8>, exponent: Slice<u8>, minBytes: usize) -> u64? {
+/// The exponent, when the modulus is odd and of `minBits` bits to RSA_MAX_BYTES bytes, and the exponent odd, at
+/// least 3 and at most 32 bits; else null.
+fn rsaExponentOf(modulus: Slice<u8>, exponent: Slice<u8>, minBits: usize) -> u64? {
     let m = withoutLeadingZeros(modulus);
     let x = withoutLeadingZeros(exponent);
-    if (m.length < minBytes || m.length > RSA_MAX_BYTES || (m[m.length - 1] & 1) == 0) {
+    if (m.length == 0 || m.length > RSA_MAX_BYTES || (m[m.length - 1] & 1) == 0) {
         return null;
     }
-    if (x.length == 0 || x.length > 8 || (x[x.length - 1] & 1) == 0) {
+    var bits = 8 * m.length;
+    var top = m[0];
+    while (top < 0x80) {
+        top = top << 1;
+        bits -= 1;
+    }
+    if (bits < minBits) {
+        return null;
+    }
+    if (x.length == 0 || x.length > RSA_MAX_EXPONENT_BYTES || (x[x.length - 1] & 1) == 0) {
         return null;
     }
     var e: u64 = 0;
@@ -183,18 +195,18 @@ public struct RsaPublicKey {
     e: u64;
 
     /// The key of a modulus and an exponent, big-endian with or without leading zeros. Null unless the modulus is
-    /// odd and of 2048 to 8192 bits, and the exponent odd, at least 3 and at most 64 bits.
+    /// odd and of 2048 to 8192 bits, and the exponent odd, at least 3 and at most 32 bits.
     public fn fromComponents(modulus: Slice<u8>, exponent: Slice<u8>) -> RsaPublicKey? =>
-        RsaPublicKey.fromComponentsAtLeast(modulus, exponent, RSA_MIN_BYTES);
+        RsaPublicKey.fromComponentsAtLeast(modulus, exponent, RSA_MIN_BITS);
 
     /// Whether `fromComponents` would take the modulus and exponent, without its work: for a certificate's key,
     /// which is only made when a signature is verified.
     fn componentsTaken(modulus: Slice<u8>, exponent: Slice<u8>) -> bool =>
-        rsaExponentOf(modulus, exponent, RSA_MIN_BYTES).isSome();
+        rsaExponentOf(modulus, exponent, RSA_MIN_BITS).isSome();
 
-    /// As `fromComponents`, with a modulus of at least `minBytes`: for RFC 8448's 1024-bit key, in the trace tests.
-    fn fromComponentsAtLeast(modulus: Slice<u8>, exponent: Slice<u8>, minBytes: usize) -> RsaPublicKey? {
-        let e = rsaExponentOf(modulus, exponent, minBytes) ?? { return null; };
+    /// As `fromComponents`, with a modulus of at least `minBits`: for RFC 8448's 1024-bit key, in the trace tests.
+    fn fromComponentsAtLeast(modulus: Slice<u8>, exponent: Slice<u8>, minBits: usize) -> RsaPublicKey? {
+        let e = rsaExponentOf(modulus, exponent, minBits) ?? { return null; };
         let m = withoutLeadingZeros(modulus);
         var bits = 8 * m.length;
         var top = m[0];

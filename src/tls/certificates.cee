@@ -68,7 +68,7 @@ fn checkCertificateVerify(
     let signature = message[sig.at..sig.end];
     var good = false;
     if (replayKey.length == 2) {
-        let key = RsaPublicKey.fromComponentsAtLeast(replayKey[0].view(), replayKey[1].view(), 128) ?? {
+        let key = RsaPublicKey.fromComponentsAtLeast(replayKey[0].view(), replayKey[1].view(), 1024) ?? {
             return Err(TlsError.Alert(AlertDescription.InternalError));
         };
         var digest = [0u8; 64];

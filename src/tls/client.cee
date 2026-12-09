@@ -939,6 +939,10 @@ public struct ClientConnection {
                 (this.reading.isSome() && contentType != CONTENT_ALERT)) {
                 return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
             }
+            // Under the server's keys, an alert in the clear can only end the handshake as a failure.
+            if (this.reading.isSome() && plainCloseNotify(record.view()[RECORD_HEADER..])) {
+                return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
+            }
             return this.processPlaintext(contentType, record.view()[RECORD_HEADER..]);
         }
         if (contentType != CONTENT_APPLICATION_DATA) {
@@ -1312,7 +1316,10 @@ public struct ClientConnection {
                 if (s.tls12Suite != 0) {
                     return this.finishHello(w, exts, bodyAt, 0);
                 }
-                let age = truncate<u32>(c.now() - s.receivedMillis).wrappingAdd(s.ageAdd); // §4.2.11.1
+                // §4.2.11.1; 0 when the clock has gone back since the ticket came, rather than underflow.
+                let now = c.now();
+                let elapsed = if (now > s.receivedMillis) now - s.receivedMillis else 0;
+                let age = truncate<u32>(elapsed).wrappingAdd(s.ageAdd);
                 memory(w.u16(EXT_PRE_SHARED_KEY))?;
                 let psk = memory(w.open(2))?;
                 let identities = memory(w.open(2))?;

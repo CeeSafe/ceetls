@@ -156,11 +156,8 @@ fn handleClientHello12(
         match (state) {
             Some(t) => {
                 let now = c.now();
-                let fresh = if (now < t.issuedMillis) t.issuedMillis - now <= TICKET_CLOCK_SKEW
-                    else now - t.issuedMillis <= (t.lifetime as u64) * 1000;
-                // A ticket from an anonymous connection does not resume where a certificate is required.
-                let identified = c.clientAuth != CLIENT_AUTH_REQUIRE || t.peerCertificate.length > 0;
-                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && fresh && identified &&
+                let fresh = withinLifetime(t.issuedMillis, t.lifetime, now);
+                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && fresh && ticketAuthorized(t, c, now) &&
                     t.serverName.view() == ch.serverName.view()) {
                     resumed = t;
                 }
@@ -267,6 +264,8 @@ fn handleClientHello12(
             // The abbreviated handshake: the session's master secret, the server's Finished first.
             s.master12[..].copyFrom(t.psk.view());
             s.pskAccepted = true;
+            s.authMillis = t.authMillis;
+            s.peerValidUntil = t.peerValidUntil;
             s.certificateRequested = false;
             s.clientChain.clear();
             if (t.peerCertificate.length > 0) {
@@ -595,10 +594,15 @@ fn sendServerFinished12(s: borrow mut ServerConnection) -> Result<void, TlsError
             ageAdd: 0,
             issuedMillis: c.now(),
             lifetime: c.ticketLifetime,
+            authMillis: if (s.pskAccepted) s.authMillis else c.now(),
+            peerValidUntil: if (s.pskAccepted) s.peerValidUntil
+                else if (s.clientChain.length > 0) notAfterOf(s.clientChain[0].view())
+                else 0,
             alpn: alpn,
             serverName: name,
             peerCertificate: if (s.clientChain.length > 0) memory(copyBytes(s.clientChain[0].view()))?
                 else Vector<u8>.create(),
+            clientAuthId: memory(copyBytes(c.clientAuthId[..]))?,
             earlyData: false,
             context: Vector<u8>.create(),
         };
