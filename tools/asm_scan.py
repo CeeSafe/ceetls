@@ -107,6 +107,11 @@ BRANCH_FREE = [
     "ceeF_polyBlock",
     "ceeF_feMul",
     "ceeF_feSwap",
+    # X25519's squaring, its product by a24, and their shared carry (ADR 0005 §2.2, step 7).
+    "ceeF_feSquare",
+    "ceeF_feMulA24",
+    "ceeF_feCarry",
+    "ceeF_productParts",
     "ceeF_feToBytes",
     "ceeF_mac",
     "ceeF_adc",

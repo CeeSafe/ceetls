@@ -156,8 +156,100 @@ fn feMul(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
     return [c0, c1, c2, c3, c4];
 }
 
-/// a², as a · a.
-fn feSquare(a: [u64; 5]) -> [u64; 5] => feMul(a, a);
+/// x · y split at bit 51: its low 51 bits, and its bits from 51 on (below 2^64 when the product is below 2^115).
+fn productParts(x: u64, y: u64) -> (u64, u64) {
+    let low = x.wrappingMul(y);
+    return (low & LIMB_MASK, (low >> 51) | (x.mulHigh(y) << 13));
+}
+
+/// Limbs c0 to c4 and c5, the weight of 2^255, carried once and c5 folded back as 19: as the end of `feMul`.
+fn feCarry(l: [u64; 5], h: [u64; 5]) -> [u64; 5] {
+    var c0 = l[0];
+    var c1 = l[1].wrappingAdd(h[0]);
+    var c2 = l[2].wrappingAdd(h[1]);
+    var c3 = l[3].wrappingAdd(h[2]);
+    var c4 = l[4].wrappingAdd(h[3]);
+    var c5 = h[4];
+    c1 = c1.wrappingAdd(c0 >> 51);
+    c0 = c0 & LIMB_MASK;
+    c2 = c2.wrappingAdd(c1 >> 51);
+    c1 = c1 & LIMB_MASK;
+    c3 = c3.wrappingAdd(c2 >> 51);
+    c2 = c2 & LIMB_MASK;
+    c4 = c4.wrappingAdd(c3 >> 51);
+    c3 = c3 & LIMB_MASK;
+    c5 = c5.wrappingAdd(c4 >> 51);
+    c4 = c4 & LIMB_MASK;
+    c0 = c0.wrappingAdd((c5 & LIMB_MASK).wrappingMul(19));
+    c1 = c1.wrappingAdd((c5 >> 51).wrappingMul(19));
+    c1 = c1.wrappingAdd(c0 >> 51);
+    c0 = c0 & LIMB_MASK;
+    return [c0, c1, c2, c3, c4];
+}
+
+/// a², carried: as `feMul(a, a)`, with 15 products instead of 25 (ADR 0005 §2.2, step 7). Limbs below 2^54 in,
+/// below 2^52 out.
+///
+/// Limb k is the sum of a_i·a_j over i + j = k, plus 19 times those over i + j = k + 5, each pair i < j twice. The
+/// doubling and the 19 go into one factor: 2a_j below 2^55, 19a_j below 2^58.3, 38a_j below 2^59.3. The largest
+/// product, a_i·38a_j, is below 2^113.3, its high part below 2^62.3; at most three products make a limb, and the
+/// largest sum of high parts, limb 0's (2^57 + 2·2^62.3), is below 2^63.4. Every sum fits in 64 bits, as in
+/// `feMul`.
+fn feSquare(a: [u64; 5]) -> [u64; 5] {
+    let d0 = a[0].wrappingMul(2);
+    let d1 = a[1].wrappingMul(2);
+    let n3 = a[3].wrappingMul(19);
+    let n4 = a[4].wrappingMul(19);
+    let m3 = a[3].wrappingMul(38);
+    let m4 = a[4].wrappingMul(38);
+    // limb 0: a0² + 38(a1a4 + a2a3)
+    let (l00, h00) = productParts(a[0], a[0]);
+    let (l01, h01) = productParts(a[1], m4);
+    let (l02, h02) = productParts(a[2], m3);
+    // limb 1: 2a0a1 + 38a2a4 + 19a3²
+    let (l10, h10) = productParts(d0, a[1]);
+    let (l11, h11) = productParts(a[2], m4);
+    let (l12, h12) = productParts(a[3], n3);
+    // limb 2: 2a0a2 + a1² + 38a3a4
+    let (l20, h20) = productParts(d0, a[2]);
+    let (l21, h21) = productParts(a[1], a[1]);
+    let (l22, h22) = productParts(a[3], m4);
+    // limb 3: 2a0a3 + 2a1a2 + 19a4²
+    let (l30, h30) = productParts(d0, a[3]);
+    let (l31, h31) = productParts(d1, a[2]);
+    let (l32, h32) = productParts(a[4], n4);
+    // limb 4: 2a0a4 + 2a1a3 + a2²
+    let (l40, h40) = productParts(d0, a[4]);
+    let (l41, h41) = productParts(d1, a[3]);
+    let (l42, h42) = productParts(a[2], a[2]);
+    return feCarry(
+        [
+            l00.wrappingAdd(l01).wrappingAdd(l02),
+            l10.wrappingAdd(l11).wrappingAdd(l12),
+            l20.wrappingAdd(l21).wrappingAdd(l22),
+            l30.wrappingAdd(l31).wrappingAdd(l32),
+            l40.wrappingAdd(l41).wrappingAdd(l42),
+        ],
+        [
+            h00.wrappingAdd(h01).wrappingAdd(h02),
+            h10.wrappingAdd(h11).wrappingAdd(h12),
+            h20.wrappingAdd(h21).wrappingAdd(h22),
+            h30.wrappingAdd(h31).wrappingAdd(h32),
+            h40.wrappingAdd(h41).wrappingAdd(h42),
+        ],
+    );
+}
+
+/// a · 121665 (the ladder's a24), carried: five products, each split at bit 51. Limbs below 2^54 in (products below
+/// 2^71), below 2^52 out.
+fn feMulA24(a: [u64; 5]) -> [u64; 5] {
+    let (l0, h0) = productParts(a[0], 121665);
+    let (l1, h1) = productParts(a[1], 121665);
+    let (l2, h2) = productParts(a[2], 121665);
+    let (l3, h3) = productParts(a[3], 121665);
+    let (l4, h4) = productParts(a[4], 121665);
+    return feCarry([l0, l1, l2, l3, l4], [h0, h1, h2, h3, h4]);
+}
 
 /// a^(2^n): n squarings.
 fn feSquareTimes(a: [u64; 5], n: i32) -> [u64; 5] {
@@ -281,7 +373,6 @@ fn x25519Ladder(scalar: Slice<u8>, point: Slice<u8>) -> [u8; 32] {
     var z2: [u64; 5] = [0, 0, 0, 0, 0];
     var x3 = x1;
     var z3: [u64; 5] = [1, 0, 0, 0, 0];
-    let a24: [u64; 5] = [121665, 0, 0, 0, 0];
     var swap: u64 = 0;
     var t: usize = 255;
     while (t > 0) {
@@ -303,7 +394,7 @@ fn x25519Ladder(scalar: Slice<u8>, point: Slice<u8>) -> [u8; 32] {
         x3 = feSquare(feAdd(da, cb));
         z3 = feMul(x1, feSquare(feSub(da, cb)));
         x2 = feMul(aa, bb);
-        z2 = feMul(e, feAdd(aa, feMul(a24, e)));
+        z2 = feMul(e, feAdd(aa, feMulA24(e)));
     }
     feSwap(swap, mut x2, mut x3);
     feSwap(swap, mut z2, mut z3);

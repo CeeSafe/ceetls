@@ -379,3 +379,21 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - **What it waits on.** The owner's decision on the carries: CeeSafe's value barrier (its ADR 0324) or a
     carrying add built in. With either, the field multiplication itself gets about 1.85× faster before any of
     this step. The experiment was reverted. Steps 6 and 7 do not depend on it and go first.
+- 2026-12-09: step 6, resumption profiled; step 7, X25519's part (§2.2):
+  - **The profile.** In the resumption run, X25519's field multiplication takes 70% of the samples and SHA-256's
+    compression 25%; the TLS code itself does not show. So resumption's fix is X25519 (step 7). SHA-256 is lib/std's,
+    whose hardware instructions are CeeSafe's to add. The key schedule's HMACs could keep each secret's inner and
+    outer states between expansions, but that is at most a few percent of a handshake.
+  - **The change.** `feSquare` is a squaring with 15 products instead of 25. The doubling and the 19 are folded
+    into one factor, under the same bounds argument as `feMul`, written beside it. `feMulA24` multiplies by 121665
+    with five products, where the ladder did a full multiplication by `[121665, 0, 0, 0, 0]`. Both end in
+    `feCarry`, the same carry as the end of `feMul`.
+  - **Measured.** A/B against step 5's commit:
+    - X25519 ×1.25 (about 15,900 to 19,900 a second);
+    - resumption ×1.18 on each side;
+    - P-256 handshakes on the server ×1.11.
+  - **Tests.** `x25519SquareMatchesMultiply` compares `feSquare` with `feMul(a, a)`, and `feMulA24` with `feMul`
+    by a24, through `feToBytes`. It uses 10,000 random elements with limbs below 2^51 to 2^54, and every limb at
+    2^54 - 1. RFC 7748's and Wycheproof's vectors pass.
+  - **Constant time.** `feSquare`, `feMulA24`, `feCarry` and `productParts` join BRANCH_FREE, with no branch on
+    clang or gcc-16. The timing test's x25519 target passes (|t| at most 2.0), and the control's leak is found.
