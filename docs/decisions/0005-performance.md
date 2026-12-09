@@ -444,3 +444,21 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - **What stands in the way.** The first two wait on the carries (steps 2 and 5's finding). ChaCha20 waits on
     vector instructions, Poly1305 on the carries too. ADR 0005's "done when" is not met: the rest needs the owner's
     decision on the carries, and a way to vectorize ChaCha20.
+- 2026-12-09: the rsa-sign timing target, after CI flagged it:
+  - **What CI saw.** The timing job on f7fcf33 gave rsa-sign |t| = 10.86, over the 4.5 threshold. Since c0ac722 the
+    target signed with key A for class 0 and key B for class 1, each where it lies.
+  - **Measured on an x86-64 Linux machine**, 30,000 samples a run, the three builds alternating:
+
+    | Build | Four runs, max \|t\| |
+    |---|---|
+    | f7fcf33, keys A and B | 3.86, 15.06, 11.59, 4.58 |
+    | f7fcf33, key A in both objects | 9.13, 3.24, 10.49, 7.02 |
+    | 18115be (step 2b) with the same target, keys A and B | 1.68, 2.55, 2.01, 2.86 |
+    | f7fcf33, a copy of the class's key in one place | 1.83, 1.58, 2.54, 2.52 |
+
+  - **What it means.** The key's value is not what the test saw: with the same key in both objects, nothing secret
+    differs between the classes, and |t| was as large. It measured the two objects' places in memory, which the
+    later steps' code and tables moved (18115be, with the same target, is clean). The signing code is unchanged.
+  - **The fix.** The target signs with a copy of the class's key, made in the same place for every sample, as
+    before c0ac722. The copy's first signature, unmeasured, makes its blinding pair; the second, measured, takes it
+    from the key, as a server's signatures do.

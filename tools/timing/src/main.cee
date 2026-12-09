@@ -159,12 +159,15 @@ fn main() -> i32 {
                 sink = fold(sink, s[..]);
             }
         } else if (target == "rsa-sign") {
-            // The key is the secret: two keys of the same size, the digest fixed. A key keeps its blinding pair (ADR
-            // 0005 §2.2, step 2), so it is not copied: each class calls its own; the choice costs nanoseconds of a
-            // signature's milliseconds.
+            // The key is the secret: two keys of the same size, the digest fixed. Each sample signs with a copy of
+            // the class's key in the same place, so that the two classes differ in the key's value only: signing
+            // with each key where it lies made |t| depend on the two keys' addresses, with the same key in both
+            // (ADR 0005 §6). The copy's first signature makes its blinding pair (ADR 0005 §2.2, step 2), unmeasured;
+            // the second, measured, takes the pair from the key, as a server's signatures do.
+            let key = if (class == 0) rsaA.duplicate() else rsaB.duplicate();
+            let _ = key.signPkcs1(RsaHash.Sha256, digest[..], mut signature[..]);
             start = Clock.monotonicNanos();
-            let ok = if (class == 0) rsaA.signPkcs1(RsaHash.Sha256, digest[..], mut signature[..])
-                else rsaB.signPkcs1(RsaHash.Sha256, digest[..], mut signature[..]);
+            let ok = key.signPkcs1(RsaHash.Sha256, digest[..], mut signature[..]);
             end = Clock.monotonicNanos();
             sink = fold(sink, signature[..]) ^ (if (ok) 1 else 0);
         } else if (target == "rsa-sign-message") {
