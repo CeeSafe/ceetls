@@ -135,7 +135,7 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool) -> [u8; 64] {
             nonces.reject();
             continue;
         }
-        let (rx, ry, infinity) = toAffine(scalarMul(k, ProjectivePoint.generator()));
+        let (rx, ry, infinity) = toAffine(baseMul(k));
         let r = fnReduce(fpFromMont(rx));
         // r and s are the signature: testing them for 0 reveals nothing more.
         if (isZero4(r) != 0) {
@@ -159,24 +159,119 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool) -> [u8; 64] {
     return out;
 }
 
+/// The most digits of a width-5 NAF here: a 384-bit scalar's, and one more for the carry out of the top.
+const WNAF_DIGITS: usize = 386;
+
+/// The width-5 non-adjacent form of k, of at most six limbs: k = Σ digits[i]·2^i, each digit 0 or odd from -15 to
+/// 15, and of any five digits in a row at most one not 0. Variable time: for public scalars only (P-256's and
+/// P-384's verification).
+fn wnaf5Public(k: Slice<u64>) -> [i32; 386] {
+    var v = [0u64; 7];
+    for (j in 0..k.length) {
+        v[j] = k[j];
+    }
+    var digits = [0i32; 386];
+    var i: usize = 0;
+    while ((v[0] | v[1] | v[2] | v[3] | v[4] | v[5] | v[6]) != 0) {
+        if (v[0] & 1 == 1) {
+            var d = truncate<i32>(v[0] & 31);
+            if (d >= 16) {
+                d -= 32;
+            }
+            if (d > 0) {
+                // v's low five bits are d: no borrow.
+                v[0] -= truncate<u64>(d);
+            } else {
+                var carry = truncate<u64>(-d);
+                for (j in 0..7usize) {
+                    let (sum, c) = adc(v[j], carry, 0);
+                    v[j] = sum;
+                    carry = c;
+                }
+            }
+            digits[i] = d;
+        }
+        for (j in 0..6usize) {
+            v[j] = (v[j] >> 1) | (v[j + 1] << 63);
+        }
+        v[6] = v[6] >> 1;
+        i += 1;
+    }
+    return digits;
+}
+
+/// P, 3P, 5P, …, 15P: the odd multiples a width-5 NAF digit selects.
+fn oddMultiples(p: ProjectivePoint) -> [ProjectivePoint; 8] {
+    var table = [p; 8];
+    let twice = pointDouble(p);
+    for (i in 1..8usize) {
+        table[i] = pointAdd(table[i - 1], twice);
+    }
+    return table;
+}
+
+/// R + digit·P, for P's odd multiples `table` and a width-5 NAF digit (0 leaves R).
+fn addDigit(r: ProjectivePoint, table: borrow [ProjectivePoint; 8], digit: i32) -> ProjectivePoint {
+    if (digit == 0) {
+        return r;
+    }
+    if (digit > 0) {
+        return pointAdd(r, table[truncate<usize>(digit / 2)]);
+    }
+    let t = table[truncate<usize>((-digit) / 2)];
+    return pointAdd(r, ProjectivePoint { x: t.x, y: fpSub([0u64; 4], t.y), z: t.z });
+}
+
 /// Verifies (r, s) over a digest: r and s from 1 to n - 1, then R = (e·w)·G + (r·w)·Q with w = s^-1, and x(R)
-/// mod n = r. Everything here is public; the constant-time arithmetic is reused as it is.
-fn ecdsaVerify(q: ProjectivePoint, digest: Slice<u8>, r: [u64; 4], s: [u64; 4]) -> bool {
+/// mod n = r. Every input is public, so this is variable time (ADR 0005 §2.1): both scalars in width-5 NAF, the
+/// doublings shared (Shamir's trick), and x(R) compared in projective form, X = r·Z or (r + n)·Z, with no inversion.
+fn ecdsaVerifyPublic(q: ProjectivePoint, digest: Slice<u8>, r: [u64; 4], s: [u64; 4]) -> bool {
     let inRange = lessMask(r, P256_N) & ~isZero4(r) & lessMask(s, P256_N) & ~isZero4(s);
     if (inRange == 0) {
         return false;
     }
     let e = digestToScalar(digest);
     let w = fnInvert(fnToMont(s));
-    let u1 = fnFromMont(fnMul(fnToMont(e), w));
-    let u2 = fnFromMont(fnMul(fnToMont(r), w));
-    let point = pointAdd(scalarMul(u1, ProjectivePoint.generator()), scalarMul(u2, q));
-    let (x, y, infinity) = toAffine(point);
-    if (infinity != 0) {
+    let u1 = wnaf5Public(fnFromMont(fnMul(fnToMont(e), w))[..]);
+    let u2 = wnaf5Public(fnFromMont(fnMul(fnToMont(r), w))[..]);
+    // G's odd multiples are the comb table's first row: entries 0, 2, …, 14 are G, 3G, …, 15G.
+    var gTable = [ProjectivePoint.generator(); 8];
+    for (j in 0..8usize) {
+        gTable[j] = ProjectivePoint {
+            x: tableEntry(P256_G_TABLE_X, 2 * j),
+            y: tableEntry(P256_G_TABLE_Y, 2 * j),
+            z: P256_ONE_P,
+        };
+    }
+    let qTable = oddMultiples(q);
+    var point = ProjectivePoint.infinity();
+    var started = false;
+    var i = WNAF_DIGITS;
+    while (i > 0) {
+        i -= 1;
+        if (started) {
+            point = pointDouble(point);
+        }
+        if (u1[i] != 0 || u2[i] != 0) {
+            point = addDigit(addDigit(point, gTable, u1[i]), qTable, u2[i]);
+            started = true;
+        }
+    }
+    if (isZero4(point.z) != 0) {
         return false;
     }
-    let v = fnReduce(fpFromMont(x));
-    return isZero4([v[0] ^ r[0], v[1] ^ r[1], v[2] ^ r[2], v[3] ^ r[3]]) != 0;
+    // x(R) is below p, so x(R) mod n = r when x(R) is r, or r + n if that is below p.
+    if (fpMul(fpToMont(r), point.z) == point.x) {
+        return true;
+    }
+    var rn = [0u64; 4];
+    var carry: u64 = 0;
+    for (j in 0..4usize) {
+        let (sum, c) = adc(r[j], P256_N[j], carry);
+        rn[j] = sum;
+        carry = c;
+    }
+    return carry == 0 && lessMask(rn, P256_P) != 0 && fpMul(fpToMont(rn), point.z) == point.x;
 }
 
 /// The value of a DER INTEGER's content for ECDSA, right-aligned into `out` (its width: 32 or 48 bytes): positive,

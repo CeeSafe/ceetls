@@ -117,6 +117,56 @@ fn chachaBlock(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u8>
     Secret.wipe(mut s);
 }
 
+/// One quarter round (RFC 8439 §2.1) on words a, b, c and d of four states at once: each word is a `U32x4` whose
+/// lane l is block l's (CeeSafe ADR 0333), so each operation is one vector instruction (SSE2, NEON).
+fn quarterRound4(x: borrow mut [U32x4; 16], a: usize, b: usize, c: usize, d: usize) {
+    x[a] = x[a].wrappingAdd(x[b]);
+    x[d] = (x[d] ^ x[a]).rotateLeft(16);
+    x[c] = x[c].wrappingAdd(x[d]);
+    x[b] = (x[b] ^ x[c]).rotateLeft(12);
+    x[a] = x[a].wrappingAdd(x[b]);
+    x[d] = (x[d] ^ x[a]).rotateLeft(8);
+    x[c] = x[c].wrappingAdd(x[d]);
+    x[b] = (x[b] ^ x[c]).rotateLeft(7);
+}
+
+/// The 256 bytes of key stream for blocks `counter` to `counter` + 3 (ADR 0005 §2.2, step 7): four states side by
+/// side, word k of block l in lane l of `x[k]`, so that each quarter round works on four blocks. The caller keeps
+/// the counter from wrapping.
+fn chachaBlocks4(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u8>) {
+    var initial = [U32x4.zero(); 16];
+    for (k in 0..4usize) {
+        initial[k] = U32x4.splat(CHACHA_CONSTANTS[k]);
+    }
+    for (k in 0..8usize) {
+        initial[4 + k] = U32x4.splat(key.readLE<u32>(4 * k));
+    }
+    initial[12] = U32x4.splat(counter).wrappingAdd(U32x4.of([0, 1, 2, 3]));
+    for (k in 0..3usize) {
+        initial[13 + k] = U32x4.splat(nonce.readLE<u32>(4 * k));
+    }
+    var x = initial;
+    for (round in 0..10) {
+        quarterRound4(mut x, 0, 4, 8, 12);
+        quarterRound4(mut x, 1, 5, 9, 13);
+        quarterRound4(mut x, 2, 6, 10, 14);
+        quarterRound4(mut x, 3, 7, 11, 15);
+        quarterRound4(mut x, 0, 5, 10, 15);
+        quarterRound4(mut x, 1, 6, 11, 12);
+        quarterRound4(mut x, 2, 7, 8, 13);
+        quarterRound4(mut x, 3, 4, 9, 14);
+    }
+    for (k in 0..16usize) {
+        var words = x[k].wrappingAdd(initial[k]).lanes();
+        for (l in 0..4usize) {
+            out.writeLE(64 * l + 4 * k, words[l]);
+        }
+        Secret.wipe(mut words);
+    }
+    Secret.wipe(mut initial);
+    Secret.wipe(mut x);
+}
+
 /// XORs `data` with the key stream from block `counter` on (RFC 8439 §2.4). Panics if the blocks it needs run past
 /// counter 2^32 - 1: the stream would repeat.
 fn chachaXor(key: Slice<u8>, nonce: Slice<u8>, counter: u32, data: SliceMut<u8>) {
@@ -124,9 +174,23 @@ fn chachaXor(key: Slice<u8>, nonce: Slice<u8>, counter: u32, data: SliceMut<u8>)
     if (blocks > 0 && (counter as u64) + blocks - 1 > 0xFFFFFFFF) {
         panic("ChaCha20's 32-bit block counter would wrap");
     }
-    var stream = [0u8; 64];
     var at: usize = 0;
     var block = counter;
+    // Four blocks at a time while there are 256 bytes; the check above keeps block + 3 from wrapping.
+    var stream4 = [0u8; 256];
+    while (data.length - at >= 256) {
+        chachaBlocks4(key, nonce, block, mut stream4[..]);
+        for (k in 0..32usize) {
+            let x = data.readLE<u64>(at + 8 * k) ^ stream4[..].readLE<u64>(8 * k);
+            data.writeLE(at + 8 * k, x);
+        }
+        at += 256;
+        if (at < data.length) {
+            block += 4;
+        }
+    }
+    Secret.wipe(mut stream4);
+    var stream = [0u8; 64];
     while (at < data.length) {
         chachaBlock(key, nonce, block, mut stream[..]);
         let n: usize = if (data.length - at < 64) data.length - at else 64;

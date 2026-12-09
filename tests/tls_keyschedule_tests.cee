@@ -239,3 +239,42 @@ fn otherSuitesRoundTrip() -> Result<void, TestFailure> {
     Check.isTrue(suiteOf(0x1302).isSome(), "0x1302 is a suite")?;
     return Check.isTrue(suiteOf(0x1304).isNull(), "0x1304 (CCM) is not one of ours");
 }
+
+/// The content type's search as it was, a byte at a time: the reference for `lastNonZero` (ADR 0005 §3).
+fn lastNonZeroByBytes(bytes: Slice<u8>) -> usize {
+    var last: usize = 0;
+    for (i in 0..bytes.length) {
+        if (bytes[i] != 0) {
+            last = i;
+        }
+    }
+    return last;
+}
+
+@test
+fn paddingSearchMatchesBytewise() -> Result<void, TestFailure> {
+    // Every length up to 80 with every position of the last non-zero byte, and none; then random records of up to
+    // 16 KiB with random padding, as the word-at-a-time search reads them.
+    var buffer = [0u8; 16401];
+    for (length in 0..80usize) {
+        for (last in 0..length + 1) {
+            for (i in 0..length) {
+                buffer[i] = if (i < last) 0x17 else 0;
+            }
+            if (last > 0) {
+                buffer[last - 1] = 0x17;
+            }
+            Check.equalU64(lastNonZero(buffer[..length]) as u64, lastNonZeroByBytes(buffer[..length]) as u64)?;
+        }
+    }
+    var r = FuzzRandom.seeded(5);
+    for (n in 0..2000) {
+        let length = 1 + r.below(16400);
+        let zeros = r.below(length + 1);
+        for (i in 0..length) {
+            buffer[i] = if (i + zeros >= length) 0 else truncate<u8>(r.next());
+        }
+        Check.equalU64(lastNonZero(buffer[..length]) as u64, lastNonZeroByBytes(buffer[..length]) as u64)?;
+    }
+    return Ok();
+}

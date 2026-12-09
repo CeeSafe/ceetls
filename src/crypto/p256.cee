@@ -1,8 +1,9 @@
 // P-256 (NIST secp256r1; SEC 1, FIPS 186-5): its field, its scalars, its points, and ECDH.
 //
 // Both moduli, the field's p and the group order n, use Montgomery arithmetic on four 64-bit limbs (CIOS), with
-// `wrappingMul` and `mulHigh` for products and the full adder's bit formulas for carries and borrows: no branch on
-// a secret, and no `+`, `-` or `*` on one (the package's rule, ADR 0001 §6). Points are projective (X : Y : Z) and
+// `wrappingMul` and `mulHigh` for products, `carryingAdd` and `borrowingSub` for carries and borrows (CeeSafe ADR
+// 0332), and `Secret.barrier` on every mask made from one (ADR 0324): no branch on a secret, and no `+`, `-` or `*`
+// on one (the package's rule, ADR 0001 §6). Points are projective (X : Y : Z) and
 // use the complete formulas of Renes, Costello and Batina (2016), algorithms 4 and 6 for a = -3, which have no
 // exceptional case: the point at infinity and P + P need no branch. A scalar multiplication is 64 windows of 4
 // bits, each a table lookup that reads all 16 entries and keeps one by a mask. Nothing allocates.
@@ -38,35 +39,20 @@ const P256_N_MINUS_2: [u64; 4] = [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffff
 
 /// a + b·c + d, as (low, high): at most (2^64 - 1)^2 + 2(2^64 - 1) = 2^128 - 1, so it fits.
 fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
-    let p = b.wrappingMul(c);
-    var hi = b.mulHigh(c);
-    let s1 = p.wrappingAdd(a);
-    hi = hi.wrappingAdd(carryOut(p, a, s1));
-    let s2 = s1.wrappingAdd(d);
-    hi = hi.wrappingAdd(carryOut(s1, d, s2));
-    return (s2, hi);
+    let (s1, c1) = b.wrappingMul(c).carryingAdd(a, 0);
+    let (s2, c2) = s1.carryingAdd(d, 0);
+    return (s2, b.mulHigh(c).wrappingAdd(c1).wrappingAdd(c2));
 }
 
-/// a + b + carry (carry 0 or 1), as (sum, carry out).
-fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
-    let s1 = a.wrappingAdd(b);
-    let c1 = carryOut(a, b, s1);
-    let s2 = s1.wrappingAdd(carry);
-    let c2 = carryOut(s1, carry, s2);
-    return (s2, c1 | c2);
-}
+/// a + b + carry (carry 0 or 1), as (sum, carry out): one add-with-carry (CeeSafe ADR 0332).
+fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) => a.carryingAdd(b, carry);
 
-/// The borrow out of `a - b`, whose 64-bit difference is `d`: 0 or 1.
-fn borrowOut(a: u64, b: u64, d: u64) -> u64 => ((~a & b) | (~(a ^ b) & d)) >> 63;
+/// a - b - borrowIn (0 or 1), as (difference, borrow out): one subtract-with-borrow (CeeSafe ADR 0332).
+fn sbb(a: u64, b: u64, borrowIn: u64) -> (u64, u64) => a.borrowingSub(b, borrowIn);
 
-/// a - b - borrowIn (0 or 1), as (difference, borrow out).
-fn sbb(a: u64, b: u64, borrowIn: u64) -> (u64, u64) {
-    let d1 = a.wrappingSub(b);
-    let b1 = borrowOut(a, b, d1);
-    let d2 = d1.wrappingSub(borrowIn);
-    let b2 = borrowOut(d1, borrowIn, d2);
-    return (d2, b1 | b2);
-}
+/// All ones when `bit` is 1, 0 when it is 0, hidden from the C compiler (CeeSafe ADR 0324): it knows a carry is 0
+/// or 1, and could otherwise choose by a branch or a conditional move where a mask is written.
+fn bitMask(bit: u64) -> u64 => Secret.barrier(0u64.wrappingSub(bit));
 
 /// `a` where `mask` is all ones, `b` where it is zero.
 fn select4(mask: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] => [
@@ -77,7 +63,7 @@ fn select4(mask: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] => [
 ];
 
 /// All ones when `x` is 0, else 0.
-fn zeroMask(x: u64) -> u64 => 0u64.wrappingSub(((x | 0u64.wrappingSub(x)) >> 63) ^ 1);
+fn zeroMask(x: u64) -> u64 => 0u64.wrappingSub(ConstantTime.isZero(x));
 
 /// All ones when the four limbs are 0, else 0.
 fn isZero4(a: [u64; 4]) -> u64 => zeroMask(a[0] | a[1] | a[2] | a[3]);
@@ -89,7 +75,7 @@ fn reduceOnce(a: [u64; 4], top: u64, m: [u64; 4]) -> [u64; 4] {
     let (d2, b2) = sbb(a[2], m[2], b1);
     let (d3, b3) = sbb(a[3], m[3], b2);
     // Keep the difference when there was a bit 256 or no borrow.
-    let take = 0u64.wrappingSub(top | (b3 ^ 1));
+    let take = bitMask(top | (b3 ^ 1));
     return select4(take, [d0, d1, d2, d3], a);
 }
 
@@ -141,7 +127,7 @@ fn modSub(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
     let (d2, b2) = sbb(a[2], b[2], b1);
     let (d3, b3) = sbb(a[3], b[3], b2);
     // Add m back when it borrowed.
-    let mask = 0u64.wrappingSub(b3);
+    let mask = bitMask(b3);
     let (e0, k0) = adc(d0, m[0] & mask, 0);
     let (e1, k1) = adc(d1, m[1] & mask, k0);
     let (e2, k2) = adc(d2, m[2] & mask, k1);
@@ -174,7 +160,7 @@ fn lessMask(a: [u64; 4], m: [u64; 4]) -> u64 {
     let (d1, b1) = sbb(a[1], m[1], b0);
     let (d2, b2) = sbb(a[2], m[2], b1);
     let (d3, b3) = sbb(a[3], m[3], b2);
-    return 0u64.wrappingSub(b3);
+    return bitMask(b3);
 }
 
 /// The 32 big-endian bytes at `at` of `s`, as limbs.
@@ -343,6 +329,82 @@ fn scalarMul(k: [u64; 4], p: ProjectivePoint) -> ProjectivePoint {
     return r;
 }
 
+/// P + Q for an affine Q = (qx, qy), not the point at infinity: Renes, Costello and Batina (2016), algorithm 5
+/// (complete mixed addition, a = -3), step by step. Algorithm 4 with Q's Z at 1, a quarter fewer multiplications.
+fn pointAddAffine(p: ProjectivePoint, qx: [u64; 4], qy: [u64; 4]) -> ProjectivePoint {
+    var t0 = fpMul(p.x, qx);
+    var t1 = fpMul(p.y, qy);
+    var t3 = fpAdd(qx, qy);
+    var t4 = fpAdd(p.x, p.y);
+    t3 = fpMul(t3, t4);
+    t4 = fpAdd(t0, t1);
+    t3 = fpSub(t3, t4);
+    t4 = fpMul(qy, p.z);
+    t4 = fpAdd(t4, p.y);
+    var y3 = fpMul(qx, p.z);
+    y3 = fpAdd(y3, p.x);
+    var z3 = fpMul(P256_B, p.z);
+    var x3 = fpSub(y3, z3);
+    z3 = fpAdd(x3, x3);
+    x3 = fpAdd(x3, z3);
+    z3 = fpSub(t1, x3);
+    x3 = fpAdd(t1, x3);
+    y3 = fpMul(P256_B, y3);
+    t1 = fpAdd(p.z, p.z);
+    var t2 = fpAdd(t1, p.z);
+    y3 = fpSub(y3, t2);
+    y3 = fpSub(y3, t0);
+    t1 = fpAdd(y3, y3);
+    y3 = fpAdd(t1, y3);
+    t1 = fpAdd(t0, t0);
+    t0 = fpAdd(t1, t0);
+    t0 = fpSub(t0, t2);
+    t1 = fpMul(t4, y3);
+    t2 = fpMul(t0, y3);
+    y3 = fpMul(x3, z3);
+    y3 = fpAdd(y3, t2);
+    x3 = fpMul(t3, x3);
+    x3 = fpSub(x3, t1);
+    z3 = fpMul(t4, z3);
+    t1 = fpMul(t3, t0);
+    z3 = fpAdd(z3, t1);
+    return ProjectivePoint { x: x3, y: y3, z: z3 };
+}
+
+/// k·G for a scalar of four limbs (any value below 2^256), by the comb over P256_G_TABLE (ADR 0005 §2.2, step 4):
+/// for each of k's 64 4-bit windows, the table's row for that window is read whole and the entry for the digit kept
+/// by a mask, then added (mixed addition); a digit of 0 keeps the sum as it was, by a mask. No doubling, and nothing
+/// that depends on k decides a branch or an index.
+fn baseMul(k: [u64; 4]) -> ProjectivePoint {
+    var x = [0u64; 4];
+    var y = [0u64; 4];
+    var r = ProjectivePoint.infinity();
+    for (window in 0..64usize) {
+        let digit = (k[window / 16] >> ((window % 16) * 4) as u64) & 15;
+        for (j in 0..15usize) {
+            let mask = zeroMask(digit ^ ((j + 1) as u64));
+            x = select4(mask, tableEntry(P256_G_TABLE_X, 15 * window + j), x);
+            y = select4(mask, tableEntry(P256_G_TABLE_Y, 15 * window + j), y);
+        }
+        let sum = pointAddAffine(r, x, y);
+        let keep = zeroMask(digit);
+        r.x = select4(keep, r.x, sum.x);
+        r.y = select4(keep, r.y, sum.y);
+        r.z = select4(keep, r.z, sum.z);
+    }
+    Secret.wipe(mut x);
+    Secret.wipe(mut y);
+    return r;
+}
+
+/// Entry `e` of a flat G table: its limbs 4·e to 4·e + 3.
+fn tableEntry(table: borrow [u64; 3840], e: usize) -> [u64; 4] => [
+    table[4 * e],
+    table[4 * e + 1],
+    table[4 * e + 2],
+    table[4 * e + 3],
+];
+
 /// The affine coordinates (Montgomery form) of `p`, and all ones when it is the point at infinity (then they are
 /// 0 and 0).
 fn toAffine(p: ProjectivePoint) -> ([u64; 4], [u64; 4], u64) {
@@ -402,7 +464,7 @@ public struct P256PublicKey {
         if (signature.length != 64) {
             return false;
         }
-        return ecdsaVerify(this.point(), digest, limbsFromBytes(signature, 0), limbsFromBytes(signature, 32));
+        return ecdsaVerifyPublic(this.point(), digest, limbsFromBytes(signature, 0), limbsFromBytes(signature, 32));
     }
 
     /// Whether `der`, a DER `ECDSA-Sig-Value` (SEQUENCE of two INTEGERs), is this key's signature over `digest`.
@@ -458,7 +520,7 @@ public struct P256PrivateKey {
 
     /// The public key: d·G.
     public fn publicKey(borrow this) -> P256PublicKey {
-        let (x, y, infinity) = toAffine(scalarMul(this.d, ProjectivePoint.generator()));
+        let (x, y, infinity) = toAffine(baseMul(this.d));
         return P256PublicKey { x: x, y: y };
     }
 

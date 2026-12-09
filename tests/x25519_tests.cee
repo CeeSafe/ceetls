@@ -89,3 +89,24 @@ fn x25519GeneratedKeysAgree() -> Result<void, TestFailure> {
     let k2 = b.sharedSecret(pa[..]) ?? { return Check.fail("b refused a's key"); };
     return Check.equalBytes(k1[..], k2[..]);
 }
+
+/// A random field element in loose form: each limb below 2^bits.
+fn randomLoose(r: borrow mut FuzzRandom, bits: u64) -> [u64; 5] {
+    let mask = (1u64 << bits) - 1;
+    return [r.next() & mask, r.next() & mask, r.next() & mask, r.next() & mask, r.next() & mask];
+}
+
+@test
+fn x25519SquareMatchesMultiply() -> Result<void, TestFailure> {
+    // ADR 0005 §3: feSquare against feMul(a, a), and feMulA24 against feMul by [121665, 0, 0, 0, 0], on 10,000 random
+    // elements with limbs below 2^51 to 2^54 (the bound both take), and on every limb at its largest, 2^54 - 1.
+    var r = FuzzRandom.seeded(11);
+    let a24: [u64; 5] = [121665, 0, 0, 0, 0];
+    let top: u64 = (1u64 << 54) - 1;
+    for (n in 0..10001) {
+        let a = if (n == 10000) [top, top, top, top, top] else randomLoose(mut r, 51 + truncate<u64>(n % 4));
+        Check.equalBytes(feToBytes(feSquare(a))[..], feToBytes(feMul(a, a))[..])?;
+        Check.equalBytes(feToBytes(feMulA24(a))[..], feToBytes(feMul(a24, a))[..])?;
+    }
+    return Ok();
+}

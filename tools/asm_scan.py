@@ -25,12 +25,17 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 DEFAULT = [
-    "ceeF_carryOut",
+    # The carries and masks of CeeSafe ADRs 0332 and 0324: one add-with-carry, and a barrier on each mask.
+    "ceeF_bitMask",
+    "ceeF_zeroMask",
     "ceeF_polyBlock",
     "ceeM_8Poly1305_update",
     "ceeM_8Poly1305_finish",
     "ceeF_chachaBlock",
     "ceeF_chachaXor",
+    # Four blocks at a time (ADR 0005 §2.2, step 7): their loops' counters only.
+    "ceeF_chachaBlocks4",
+    "ceeF_quarterRound4",
     "ceeF_aeadTag",
     "ceeM_12ConstantTime_equal",
     "ceeF_feMul",
@@ -47,6 +52,9 @@ DEFAULT = [
     "ceeF_pointAdd",
     "ceeF_pointDouble",
     "ceeF_scalarMul",
+    # k·G by the comb over the generated table, and its mixed addition (ADR 0005 §2.2, step 4).
+    "ceeF_baseMul",
+    "ceeF_pointAddAffine",
     "ceeF_toAffine",
     "ceeF_ecdsaSign",
     # P-384 (ADR 0003 §2.4): the same arithmetic on six limbs.
@@ -54,7 +62,11 @@ DEFAULT = [
     "ceeF_montMul6",
     "ceeF_modAdd6",
     "ceeF_modSub6",
+    "ceeF_lessMask6",
     "ceeF_p384Add",
+    # P-384's comb and mixed addition (ADR 0005 §2.2, step 4).
+    "ceeF_p384BaseMul",
+    "ceeF_p384AddAffine",
     "ceeF_p384Double",
     "ceeF_p384ScalarMul",
     "ceeF_p384ToAffine",
@@ -66,10 +78,21 @@ DEFAULT = [
     "ceeM_9CtModulus_mul",
     "ceeM_9CtModulus_reduceWide",
     "ceeM_9CtModulus_power",
+    "ceeM_9CtModulus_square",
     "ceeM_13RsaPrivateKey_half",
     "ceeM_13RsaPrivateKey_privateOperation",
-    # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes.
+    # The CRT recombination (ADR 0005 §2.2, step 2). The blinding pair's freshBlinding and takeBlinding are inlined
+    # into privateOperation; their own branches test the pair's use count, the lock and the randomness's result.
+    "ceeM_13RsaPrivateKey_combine",
+    # ADR 0002 §3.4: the record's open, whose padding search must select, not branch, on the plaintext's bytes; the
+    # search is lastNonZero (ADR 0005 §2.2, step 1), whose branches are its loops' bounds over the record's length.
     "ceeM_16RecordProtection_open",
+    "ceeF_lastNonZero",
+    # Variable time on purpose (ADR 0005 §2.1): ECDSA verification, whose every input is public, branches on the
+    # NAF digits of its scalars. Listed so that a reader sees it; it must never be given a secret.
+    "ceeF_ecdsaVerifyPublic",
+    "ceeF_p384EcdsaVerifyPublic",
+    "ceeF_wnaf5Public",
 ]
 
 # Conditional branches (arm64, x86-64): what ADR 0001 §4 rules out on secrets.
@@ -86,10 +109,18 @@ CALL = re.compile(r"\s+(bl|call\w*)\b")
 # constants, so any branch would be on a secret. The others branch on lengths, loop counters and public checks,
 # which a reader tells apart.
 BRANCH_FREE = [
-    "ceeF_carryOut",
+    # The carries are `carryingAdd` and `borrowingSub` (CeeSafe ADR 0332), inlined into adc, sbb and mac; each mask
+    # made from a carry goes through `Secret.barrier` (ADR 0324), here and in P-384 and RSA.
+    "ceeF_bitMask",
+    "ceeF_zeroMask",
     "ceeF_polyBlock",
     "ceeF_feMul",
     "ceeF_feSwap",
+    # X25519's squaring, its product by a24, and their shared carry (ADR 0005 §2.2, step 7).
+    "ceeF_feSquare",
+    "ceeF_feMulA24",
+    "ceeF_feCarry",
+    "ceeF_productParts",
     "ceeF_feToBytes",
     "ceeF_mac",
     "ceeF_adc",
@@ -97,6 +128,8 @@ BRANCH_FREE = [
     "ceeF_reduceOnce",
     "ceeF_modAdd",
     "ceeF_modSub",
+    # The record's content type, found behind its padding in constant time (ADR 0005 §2.2, step 1).
+    "ceeF_nonZeroMask",
 ]
 
 
@@ -150,11 +183,12 @@ def main():
                         failures.append("%s on %s: not found" % (name, cc))
                     continue
                 # Each branch with the instructions before it, so a reader sees what it tests. A stack
-                # protector's check (the canary compared before the return) is public, and kept apart.
+                # protector's check (the canary compared before the return) is public, and kept apart: the guard
+                # is loaded up to eight lines before the branch (arm64 clang puts the frame's reload between).
                 branches, guards = [], []
                 for k, l in enumerate(body):
                     if BRANCH.match(l):
-                        before = [b.strip() for b in body[max(0, k - 4):k] if b.strip() and not b.strip().startswith(".")]
+                        before = [b.strip() for b in body[max(0, k - 8):k] if b.strip() and not b.strip().startswith(".")]
                         entry = (l.strip(), before[-3:])
                         (guards if any(STACK_GUARD.search(b) for b in before) else branches).append(entry)
                 selects = [l.strip() for l in body if SELECT.match(l)]

@@ -8,14 +8,30 @@
 //   - Montgomery multiplication (CIOS) with its final subtraction masked;
 //   - exponentiation by a fixed 4-bit window: every window squared four times and multiplied by the table entry
 //     that a scan of the whole table selects, over every limb of the exponent;
-//   - CRT, with the base blinded by r^e for a random r, and unblinded modulo each prime by r^(p - 2) (Fermat), so
-//     that no inverse needs a gcd that branches;
+//   - CRT, with the base blinded by r^e for a random r, and unblinded modulo each prime by r^-1. A fresh r's
+//     inverse is r^(p - 2) and r^(q - 2) (Fermat), so that no inverse needs a gcd that branches; the key keeps the
+//     pair (r^e, r^-1) and squares it for the next signature, so that only one signature in BLINDING_USES pays
+//     for those two exponentiations (Kocher, 1996; ADR 0005 §2.2, step 2);
 //   - the signature checked against the public key before it is given out: a fault in one half of the CRT would
 //     otherwise give out a factor of n (Boneh, DeMillo and Lipton, 1997).
 // Loading a key compares its parts with branches; that happens once, at setup.
 
 /// The most limbs of a prime: half of an 8192-bit modulus.
 const RSA_MAX_PRIME_LIMBS: usize = 64;
+
+/// How many signatures one random r serves, squared from one to the next, before a fresh one is drawn.
+const BLINDING_USES: u32 = 32;
+
+/// A blinding pair (Kocher, 1996): r^e mod n in Montgomery form, and r^-1 mod n, for a random r. Squaring both gives
+/// the pair of r², so a signature after the first updates the pair with three multiplications modulo n instead of
+/// two exponentiations modulo the primes.
+struct Blinding {
+    rE: [u64; 128];
+    rInverse: [u64; 128];
+    uses: u32; // signatures made with this r and its squares; 0 when there is no pair yet
+
+    fn empty() -> Blinding => Blinding { rE: [0u64; 128], rInverse: [0u64; 128], uses: 0 };
+}
 
 /// x - m when `carry` is 1 or x ≥ m, else x, on the first `size` limbs: masked, without a branch on either.
 fn ctReduceOnce(x: borrow mut [u64; 128], m: borrow [u64; 128], size: usize, carry: u64) {
@@ -26,7 +42,7 @@ fn ctReduceOnce(x: borrow mut [u64; 128], m: borrow [u64; 128], size: usize, car
         d[i] = v;
         owing = b;
     }
-    let keep = 0u64.wrappingSub(carry | (owing ^ 1));
+    let keep = bitMask(carry | (owing ^ 1));
     for (i in 0..size) {
         x[i] = (d[i] & keep) | (x[i] & ~keep);
     }
@@ -114,6 +130,59 @@ struct CtModulus {
         return r;
     }
 
+    /// a² · R^-1 mod m, for a below m: as `mul(a, a)`, with each cross product a[i]·a[j] computed once and doubled
+    /// (separated operand scanning: the square, then Montgomery reduction), about three quarters of the work.
+    fn square(borrow this, a: borrow [u64; 128]) -> [u64; 128] {
+        let size = this.size;
+        var t = [0u64; 256];
+        // The products a[i]·a[j] for i < j.
+        for (i in 0..size) {
+            var c: u64 = 0;
+            for (j in i + 1..size) {
+                let (lo, hi) = mac(t[i + j], a[i], a[j], c);
+                t[i + j] = lo;
+                c = hi;
+            }
+            t[i + size] = c;
+        }
+        // Doubled, then the squares a[i]² added on the diagonal. a² < R², so nothing carries out of the top limb.
+        var top: u64 = 0;
+        for (k in 0..2 * size) {
+            let v = t[k];
+            t[k] = (v << 1) | top;
+            top = v >> 63;
+        }
+        var carry: u64 = 0;
+        for (i in 0..size) {
+            let (lo, c1) = adc(t[2 * i], a[i].wrappingMul(a[i]), carry);
+            let (hi, c2) = adc(t[2 * i + 1], a[i].mulHigh(a[i]), c1);
+            t[2 * i] = lo;
+            t[2 * i + 1] = hi;
+            carry = c2;
+        }
+        // Montgomery reduction: the carry out of limb i + size goes into limb i + 1 + size, with the next row.
+        var over: u64 = 0;
+        for (i in 0..size) {
+            let q = t[i].wrappingMul(this.m0);
+            var c: u64 = 0;
+            for (j in 0..size) {
+                let (lo, hi) = mac(t[i + j], q, this.m[j], c);
+                t[i + j] = lo;
+                c = hi;
+            }
+            let (v, o) = adc(t[i + size], c, over);
+            t[i + size] = v;
+            over = o;
+        }
+        var r = [0u64; 128];
+        for (i in 0..size) {
+            r[i] = t[size + i];
+        }
+        ctReduceOnce(mut r, this.m, size, over);
+        Secret.wipe(mut t);
+        return r;
+    }
+
     /// x·R mod m, for x below R.
     fn toMontgomery(borrow this, x: borrow [u64; 128]) -> [u64; 128] => this.mul(x, this.r2);
 
@@ -159,27 +228,35 @@ struct CtModulus {
     }
 
     /// base^exponent in Montgomery form, for `base` in Montgomery form and an exponent of `limbs` limbs: a fixed
-    /// 4-bit window over every bit of those limbs.
+    /// 5-bit window over every bit of those limbs (the top window takes the bits past the last limb as 0).
     fn power(borrow this, base: borrow [u64; 128], exponent: borrow [u64; 128], limbs: usize) -> [u64; 128] {
         let size = this.size;
         var one = [0u64; 128];
         one[0] = 1;
-        var table = [[0u64; 128]; 16];
+        var table = [[0u64; 128]; 32];
         table[0] = this.toMontgomery(one);
         table[1] = base;
-        for (i in 2..16usize) {
-            table[i] = this.mul(table[i - 1], base);
+        for (i in 2..32usize) {
+            table[i] = if (i % 2 == 0) this.square(table[i / 2]) else this.mul(table[i - 1], base);
         }
         var acc = table[0];
-        var window = 16 * limbs;
+        let bits = 64 * limbs;
+        var window = (bits + 4) / 5;
         while (window > 0) {
             window -= 1;
-            for (k in 0..4) {
-                acc = this.mul(acc, acc);
+            for (k in 0..5) {
+                acc = this.square(acc);
             }
-            let digit = (exponent[window / 16] >> ((window % 16) * 4) as u64) & 15;
+            // The window's five bits, from bit 5·window up; the positions are public, the bits are not.
+            var digit: u64 = 0;
+            for (k in 0..5usize) {
+                let at = 5 * window + k;
+                if (at < bits) {
+                    digit = digit | (((exponent[at / 64] >> (at % 64) as u64) & 1) << k as u64);
+                }
+            }
             var chosen = [0u64; 128];
-            for (i in 0..16usize) {
+            for (i in 0..32usize) {
                 let mask = zeroMask(digit ^ (i as u64));
                 for (j in 0..size) {
                     chosen[j] = chosen[j] | (table[i][j] & mask);
@@ -210,6 +287,18 @@ struct CtModulus {
     }
 }
 
+/// A key's blinding mutex, or null when it could not be made: the key then draws a fresh pair for every signature.
+fn newBlinding() -> Mutex<Box<Blinding>>? {
+    let pair = match (Box.create(Blinding.empty())) {
+        Ok(b) => b,
+        Err(_) => { return null; },
+    };
+    return match (Mutex.create(pair)) {
+        Ok(lock) => Some(lock),
+        Err(_) => null,
+    };
+}
+
 /// A component of a private key as limbs, if it is at most `limbs` limbs long.
 fn rsaPart(bytes: Slice<u8>, limbs: usize) -> [u64; 128]? {
     let b = withoutLeadingZeros(bytes);
@@ -230,6 +319,10 @@ public struct RsaPrivateKey {
     qInverse: [u64; 128];
     pMinus2: [u64; 128];
     qMinus2: [u64; 128];
+    /// The next signature's blinding pair, shared by the threads that sign with the key and taken with `tryLock`:
+    /// a signature that finds it held draws a fresh pair of its own. Null when the mutex could not be made. Boxed,
+    /// so that a key, and the configurations that hold keys, stay small on the stack.
+    blinding: Mutex<Box<Blinding>>?;
 
     /// The key of RFC 8017's RSAPrivateKey parts, big-endian, with or without leading zeros (d itself is not
     /// needed). Null unless the public key is one `RsaPublicKey.fromComponents` takes, p and q are odd and multiply
@@ -288,6 +381,7 @@ public struct RsaPrivateKey {
             qInverse: qInverse,
             pMinus2: pMinus2,
             qMinus2: qMinus2,
+            blinding: newBlinding(),
         };
         // A signature of 2 must verify: dP, dQ and qInv belong to p, q and e. (Unblinded: 2 is no secret.)
         var em = [0u8; 1024];
@@ -314,6 +408,7 @@ public struct RsaPrivateKey {
         qInverse: this.qInverse,
         pMinus2: this.pMinus2,
         qMinus2: this.qMinus2,
+        blinding: newBlinding(),
     };
 
     /// The public key.
@@ -323,55 +418,32 @@ public struct RsaPrivateKey {
     public fn modulusLength(borrow this) -> usize => this.verifier.length;
 
     /// One half of the CRT: (x·r^e)^d · r^-1 mod the prime `c`, out of Montgomery form, for x·r^e as `blinded`
-    /// (below n) and the blinding r; without blinding, x^d.
+    /// (below n) and r^-1 mod n as `rInverse`; without blinding, x^d.
     fn half(
         borrow this,
         c: borrow CtModulus,
         blinded: borrow [u64; 128],
-        r: borrow [u64; 128],
+        rInverse: borrow [u64; 128],
         exponent: borrow [u64; 128],
-        minus2: borrow [u64; 128],
         blind: bool,
     ) -> [u64; 128] {
         let x = c.reduceWide(blinded);
         var s = c.power(x, exponent, c.size);
         if (blind) {
-            let rm = c.reduceWide(r);
-            let inverse = c.power(rm, minus2, c.size);
+            var inverse = c.reduceWide(rInverse);
             s = c.mul(s, inverse);
+            Secret.wipe(mut inverse);
         }
         return c.fromMontgomery(s);
     }
 
-    /// RSASP1 (§5.2.1) on `em`, k bytes below n, into `out` (k bytes): false when the system's randomness fails or
-    /// the result does not verify (then `out` is zeros). Every signature is blinded; only the key's own check, at
-    /// loading, is not.
-    fn privateOperation(borrow this, em: Slice<u8>, out: SliceMut<u8>, blind: bool) -> bool {
-        let k = this.verifier.length;
-        let x = bigFromBytes(em);
-        // r below n: k - 1 random bytes.
-        var r = [0u64; 128];
-        var blinded = x;
-        if (blind) {
-            var rBytes = [0u8; 1024];
-            if (Random.fill(mut rBytes[..k - 1]).isErr()) {
-                return false;
-            }
-            r = bigFromBytes(rBytes[..k - 1]);
-            Secret.wipe(mut rBytes);
-            // x·r^e mod n
-            let rE = this.n.powerPublic(this.n.toMontgomery(r), this.verifier.e);
-            blinded = this.n.fromMontgomery(this.n.mul(this.n.toMontgomery(x), rE));
-        }
-        var s1 = this.half(this.p, blinded, r, this.dp, this.pMinus2, blind);
-        var s2 = this.half(this.q, blinded, r, this.dq, this.qMinus2, blind);
-        Secret.wipe(mut blinded);
-        Secret.wipe(mut r);
-        // h = (s1 - s2)·qInv mod p, then s = s2 + h·q.
+    /// x mod n from x mod p (`s1`) and x mod q (`s2`), both out of Montgomery form (Garner): h = (s1 - s2)·qInv mod
+    /// p, then x = s2 + h·q, on 2·half limbs.
+    fn combine(borrow this, s1: borrow [u64; 128], s2: borrow [u64; 128]) -> [u64; 128] {
         let p = this.p;
         let half = p.size;
-        let a = p.toMontgomery(s1);
-        let b = p.toMontgomery(s2);
+        var a = p.toMontgomery(s1);
+        var b = p.toMontgomery(s2);
         var difference = [0u64; 128];
         var owing: u64 = 0;
         for (i in 0..half) {
@@ -379,7 +451,7 @@ public struct RsaPrivateKey {
             difference[i] = v;
             owing = o;
         }
-        let mask = 0u64.wrappingSub(owing);
+        let mask = bitMask(owing);
         var carry: u64 = 0;
         for (i in 0..half) {
             let (v, c) = adc(difference[i], p.m[i] & mask, carry);
@@ -394,10 +466,84 @@ public struct RsaPrivateKey {
             s[i] = v;
             carry = c;
         }
-        Secret.wipe(mut s1);
-        Secret.wipe(mut s2);
+        Secret.wipe(mut a);
+        Secret.wipe(mut b);
         Secret.wipe(mut difference);
         Secret.wipe(mut h);
+        return s;
+    }
+
+    /// A fresh blinding pair for a random r below n: r^e, and r^-1 as r^(p - 2) and r^(q - 2) combined. Null when the
+    /// system's randomness fails.
+    fn freshBlinding(borrow this) -> Blinding? {
+        let k = this.verifier.length;
+        var rBytes = [0u8; 1024];
+        if (Random.fill(mut rBytes[..k - 1]).isErr()) {
+            return null;
+        }
+        var r = bigFromBytes(rBytes[..k - 1]);
+        Secret.wipe(mut rBytes);
+        let rE = this.n.powerPublic(this.n.toMontgomery(r), this.verifier.e);
+        var inverseP = this.p.fromMontgomery(this.p.power(this.p.reduceWide(r), this.pMinus2, this.p.size));
+        var inverseQ = this.q.fromMontgomery(this.q.power(this.q.reduceWide(r), this.qMinus2, this.q.size));
+        let rInverse = this.combine(inverseP, inverseQ);
+        Secret.wipe(mut r);
+        Secret.wipe(mut inverseP);
+        Secret.wipe(mut inverseQ);
+        return Blinding { rE: rE, rInverse: rInverse, uses: 1 };
+    }
+
+    /// This signature's blinding pair: the key's, if no other thread holds it, with the key's then squared for the
+    /// next; or a fresh one, which the key keeps (squared) when its own is used up. Null when the randomness fails.
+    fn takeBlinding(borrow this) -> Blinding? {
+        let shared = match (borrow this.blinding) {
+            Some(m) => m.tryLock(),
+            null => null,
+        };
+        let held = shared ?? { return this.freshBlinding(); };
+        var guard = held;
+        let kept = guard.data();
+        var now = Blinding.empty();
+        if (kept.uses > 0 && kept.uses < BLINDING_USES) {
+            now.rE = kept.rE;
+            now.rInverse = kept.rInverse;
+            now.uses = kept.uses;
+        } else {
+            now = this.freshBlinding() ?? { return null; };
+        }
+        // The next signature's pair: r²'s, by squaring both modulo n.
+        let n = this.n;
+        kept.rE = n.mul(now.rE, now.rE);
+        var inverse = n.toMontgomery(now.rInverse);
+        var squared = n.mul(inverse, inverse);
+        kept.rInverse = n.fromMontgomery(squared);
+        kept.uses = now.uses + 1;
+        Secret.wipe(mut inverse);
+        Secret.wipe(mut squared);
+        return now;
+    }
+
+    /// RSASP1 (§5.2.1) on `em`, k bytes below n, into `out` (k bytes): false when the system's randomness fails or
+    /// the result does not verify (then `out` is zeros). Every signature is blinded; only the key's own check, at
+    /// loading, is not.
+    fn privateOperation(borrow this, em: Slice<u8>, out: SliceMut<u8>, blind: bool) -> bool {
+        let k = this.verifier.length;
+        let x = bigFromBytes(em);
+        var blinded = x;
+        var pair = Blinding.empty();
+        if (blind) {
+            pair = this.takeBlinding() ?? { return false; };
+            // x·r^e mod n
+            blinded = this.n.fromMontgomery(this.n.mul(this.n.toMontgomery(x), pair.rE));
+        }
+        var s1 = this.half(this.p, blinded, pair.rInverse, this.dp, blind);
+        var s2 = this.half(this.q, blinded, pair.rInverse, this.dq, blind);
+        Secret.wipe(mut blinded);
+        Secret.wipe(mut pair.rE);
+        Secret.wipe(mut pair.rInverse);
+        var s = this.combine(s1, s2);
+        Secret.wipe(mut s1);
+        Secret.wipe(mut s2);
         for (i in 0..k) {
             out[k - 1 - i] = truncate<u8>(s[i / 8] >> (8 * (i % 8)) as u64);
         }

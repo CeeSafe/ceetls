@@ -2,7 +2,7 @@
 name = "ceetls_web"
 version = "0.1.0"
 kind = "library"
-ceesafec = ">=0.95.59"
+ceesafec = ">=0.95.71"
 
 [dependencies]
 ceetls = { path = ".." }

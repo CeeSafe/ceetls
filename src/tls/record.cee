@@ -138,16 +138,9 @@ struct RecordProtection {
             return null;
         }
         this.sequence += 1;
-        // The content type is the last byte that is not zero. Every byte is read, whatever the padding, so the
-        // time depends on the record's length only (§5.4).
-        var last: u64 = 0;
-        for (i in 0..split) {
-            let nonZero = (((body[i] as u64) | 0u64.wrappingSub(body[i] as u64)) >> 63);
-            let mask = 0u64.wrappingSub(nonZero);
-            last = (last & ~mask) | ((i as u64) & mask);
-        }
-        // All padding: content type 0, which no record has, so the caller sends unexpected_message (§5.4).
-        let at = last as usize;
+        // The content type is the last byte that is not zero. All padding: content type 0, which no record has, so
+        // the caller sends unexpected_message (§5.4).
+        let at = lastNonZero(body[..split]);
         return (body[at], at);
     }
 
@@ -302,4 +295,34 @@ struct RecordProtection {
     drop {
         Secret.wipe(mut this.iv);
     }
+}
+
+/// All ones when `x` is not 0, else 0.
+fn nonZeroMask(x: u64) -> u64 => 0u64.wrappingSub((x | 0u64.wrappingSub(x)) >> 63);
+
+/// The index of the last byte of `bytes` that is not zero, or 0 when every byte is. Every byte is read whatever
+/// they hold, so the time depends on the length only (§5.4): eight bytes at a time, keeping the last word that is
+/// not zero by a mask, then that word's bytes and the bytes after the last whole word one by one (ADR 0005 §2.2,
+/// step 1: a byte at a time, this was most of the cost of receiving).
+fn lastNonZero(bytes: Slice<u8>) -> usize {
+    let words = bytes.length / 8;
+    var lastWord: u64 = 0;
+    var lastValue: u64 = 0;
+    for (k in 0..words) {
+        let w = bytes.readLE<u64>(8 * k);
+        let mask = nonZeroMask(w);
+        lastWord = (lastWord & ~mask) | ((k as u64) & mask);
+        lastValue = (lastValue & ~mask) | (w & mask);
+    }
+    var last: u64 = 0;
+    for (j in 0..8u64) {
+        let mask = nonZeroMask((lastValue >> (8 * j)) & 0xFF);
+        last = (last & ~mask) | ((8 * lastWord + j) & mask);
+    }
+    for (i in 8 * words..bytes.length) {
+        let mask = nonZeroMask(bytes[i] as u64);
+        last = (last & ~mask) | ((i as u64) & mask);
+    }
+    Secret.wipe(mut lastValue);
+    return last as usize;
 }
