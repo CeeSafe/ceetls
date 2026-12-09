@@ -1,5 +1,5 @@
-// Fixes from the outside review of fcb76fa: the server's handshake budget after the handshake, and an unprotected
-// close_notify under handshake keys.
+// Fixes from the outside review of fcb76fa: the server's handshake budget after the handshake, an unprotected
+// close_notify under handshake keys, and TLS 1.2 AES-GCM's record limit.
 
 /// The server's 64 KiB handshake budget bounds each post-handshake message, not their sum: a connection takes more
 /// KeyUpdates than would fit in it (each is 5 bytes; 13,108 fill 64 KiB).
@@ -35,4 +35,22 @@ fn serverRefusesPlaintextCloseNotifyUnderHandshakeKeys() -> Result<void, TestFai
         Check.isTrue(!closed, "PeerClosed from an unprotected record")?;
     }
     return Ok();
+}
+
+/// TLS 1.2's AES-GCM protects at most 2^24.5 records under one key (RFC 8446 §5.5's limit), as it cannot change
+/// it; ChaCha20-Poly1305 goes on.
+@test
+fn tls12AesGcmStopsAtItsRecordLimit() -> Result<void, TestFailure> {
+    let key = [7u8; 16];
+    let iv = [9u8; 4];
+    var gcm = RecordProtection.create12(CipherSuite.Aes128GcmSha256, key[..], iv[..]);
+    gcm.sequence = TLS12_AES_GCM_RECORDS_MAX - 1;
+    Check.isTrue(!gcm.exhausted(), "the last record under the limit")?;
+    gcm.sequence = TLS12_AES_GCM_RECORDS_MAX;
+    Check.isTrue(gcm.exhausted(), "AES-GCM past 2^24.5 records")?;
+    let chachaKey = [7u8; 32];
+    let chachaIv = [9u8; 12];
+    var chacha = RecordProtection.create12(CipherSuite.ChaCha20Poly1305Sha256, chachaKey[..], chachaIv[..]);
+    chacha.sequence = TLS12_AES_GCM_RECORDS_MAX;
+    return Check.isTrue(!chacha.exhausted(), "ChaCha20-Poly1305 stopped at AES-GCM's limit");
 }
