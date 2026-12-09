@@ -117,37 +117,33 @@ fn chachaBlock(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u8>
     Secret.wipe(mut s);
 }
 
-/// One quarter round (RFC 8439 §2.1) on words a, b, c and d of four states at once, lane by lane: a loop over the
-/// lanes, which a C compiler makes vector instructions of.
-fn quarterRound4(x: borrow mut [[u32; 4]; 16], a: usize, b: usize, c: usize, d: usize) {
-    for (l in 0..4usize) {
-        x[a][l] = x[a][l].wrappingAdd(x[b][l]);
-        x[d][l] = (x[d][l] ^ x[a][l]).rotateLeft(16);
-        x[c][l] = x[c][l].wrappingAdd(x[d][l]);
-        x[b][l] = (x[b][l] ^ x[c][l]).rotateLeft(12);
-        x[a][l] = x[a][l].wrappingAdd(x[b][l]);
-        x[d][l] = (x[d][l] ^ x[a][l]).rotateLeft(8);
-        x[c][l] = x[c][l].wrappingAdd(x[d][l]);
-        x[b][l] = (x[b][l] ^ x[c][l]).rotateLeft(7);
-    }
+/// One quarter round (RFC 8439 §2.1) on words a, b, c and d of four states at once: each word is a `U32x4` whose
+/// lane l is block l's (CeeSafe ADR 0333), so each operation is one vector instruction (SSE2, NEON).
+fn quarterRound4(x: borrow mut [U32x4; 16], a: usize, b: usize, c: usize, d: usize) {
+    x[a] = x[a].wrappingAdd(x[b]);
+    x[d] = (x[d] ^ x[a]).rotateLeft(16);
+    x[c] = x[c].wrappingAdd(x[d]);
+    x[b] = (x[b] ^ x[c]).rotateLeft(12);
+    x[a] = x[a].wrappingAdd(x[b]);
+    x[d] = (x[d] ^ x[a]).rotateLeft(8);
+    x[c] = x[c].wrappingAdd(x[d]);
+    x[b] = (x[b] ^ x[c]).rotateLeft(7);
 }
 
 /// The 256 bytes of key stream for blocks `counter` to `counter` + 3 (ADR 0005 §2.2, step 7): four states side by
 /// side, word k of block l in lane l of `x[k]`, so that each quarter round works on four blocks. The caller keeps
 /// the counter from wrapping.
 fn chachaBlocks4(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u8>) {
-    var initial = [[0u32; 4]; 16];
-    for (l in 0..4usize) {
-        for (k in 0..4usize) {
-            initial[k][l] = CHACHA_CONSTANTS[k];
-        }
-        for (k in 0..8usize) {
-            initial[4 + k][l] = key.readLE<u32>(4 * k);
-        }
-        initial[12][l] = counter.wrappingAdd(truncate<u32>(l));
-        for (k in 0..3usize) {
-            initial[13 + k][l] = nonce.readLE<u32>(4 * k);
-        }
+    var initial = [U32x4.zero(); 16];
+    for (k in 0..4usize) {
+        initial[k] = U32x4.splat(CHACHA_CONSTANTS[k]);
+    }
+    for (k in 0..8usize) {
+        initial[4 + k] = U32x4.splat(key.readLE<u32>(4 * k));
+    }
+    initial[12] = U32x4.splat(counter).wrappingAdd(U32x4.of([0, 1, 2, 3]));
+    for (k in 0..3usize) {
+        initial[13 + k] = U32x4.splat(nonce.readLE<u32>(4 * k));
     }
     var x = initial;
     for (round in 0..10) {
@@ -160,10 +156,12 @@ fn chachaBlocks4(key: Slice<u8>, nonce: Slice<u8>, counter: u32, out: SliceMut<u
         quarterRound4(mut x, 2, 7, 8, 13);
         quarterRound4(mut x, 3, 4, 9, 14);
     }
-    for (l in 0..4usize) {
-        for (k in 0..16usize) {
-            out.writeLE(64 * l + 4 * k, x[k][l].wrappingAdd(initial[k][l]));
+    for (k in 0..16usize) {
+        var words = x[k].wrappingAdd(initial[k]).lanes();
+        for (l in 0..4usize) {
+            out.writeLE(64 * l + 4 * k, words[l]);
         }
+        Secret.wipe(mut words);
     }
     Secret.wipe(mut initial);
     Secret.wipe(mut x);

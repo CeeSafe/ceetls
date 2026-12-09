@@ -509,3 +509,17 @@ compilers, and in step 7, if the C compiler does not vectorize.
   - **Tests.** 824 compiled; the allocation sweep (46,968 runs, 0 failures); web, dtls and quic; the core crypto
     files' 40 tests interpreted.
   - **Requires** ceesafec 0.95.71, in every package's manifest and in CI. Step 7's ChaCha20 on `U32x4` comes next.
+- 2026-12-09: step 7, ChaCha20 on `U32x4` (§2.2; CeeSafe ADR 0333, in ceesafec 0.95.71):
+  - **The change.** `chachaBlocks4` keeps its state as 16 `U32x4`s, word k of block l in lane l. `quarterRound4`
+    is the eight vector operations of a quarter round, with no loop over the lanes.
+  - **The code.** On x86-64, gcc 12 and clang 14 compile the rounds to `paddd`, `pxor`, `pslld`, `psrld` and `por`
+    (SSE2). Their branches are as before: `quarterRound4`'s bounds checks on its constant word indices, and
+    `chachaBlocks4`'s loop counters and output length. The branch-free list still passes.
+  - **Measured on x86-64** (hanan, the same A/B as the carries, against the carries' build): ChaCha20-Poly1305 ×1.55
+    on the client and ×1.51 on the server (214 to 332 MB/s, 201 to 302 MB/s). Every other row is within 1%.
+  - **Tests.** 824 compiled; the ChaCha20 tests swept and interpreted; web, dtls and quic.
+  - **The timing test** at CI's 100,000 samples, on x86-64 with the carries and this step: every target ok.
+    - The largest |t| is 3.04 (hkdf384).
+    - aead-seal 1.25, aead-open-tag 1.56, poly1305 1.72.
+    - rsa-sign 1.98, p256-sign 1.32, p384-sign 1.51, x25519 1.87.
+    - The control finds its leak (|t| 520).
