@@ -225,3 +225,18 @@ About 3 weeks, half of it in CeeSafe.
   - **Constant time.** gcc-16 (arm64) leaves no branch in `chachaBlocks4` and one length check in `xorBytes`. On
     clang the branches are the key's and nonce's length checks, the loops' bounds, and the vectorizer's checks that
     `xorBytes`'s two slices do not overlap. `xorBytes` joins the scan's reviewed list, and `quarterRound4` leaves it.
+- 2026-12-09: step 2, P-256's field multiplication written out (§2.2):
+  - **The change.**
+    - `fpMontMul` is `montMul` for p, with its sixteen products and four reductions written out.
+    - p's words are constants: q is each row's low limb, the term for limb 0 is q·2^64 with no multiplication, and
+      the term for the zero limb is only its carry.
+    - `fpMul`, `fpSquare`, `fpToMont`, `fpFromMont` and `fpInvert` use it. The generic `montMul` stays for n.
+  - **Measured on hanan**, A/B against step 1's build: P-256 handshakes ×1.30 / ×1.09 (1,080 to 1,405, 3,370 to
+    3,677). `fpMontMul` is now 27% of the client's run; `feMul` and `feSquare` (X25519) 19%; `montMul` (n) 9%;
+    `reduceOnce` 7%.
+  - **Tests.** `p256FieldMultiplicationMatchesMontMul` checks every pair of eleven edge values (0, 1, 2, p - 1, p -
+    2, 2^255 - 1, R² and others), then 10,000 random pairs and squares below p. 825 compiled.
+  - **Constant time.** `fpMontMul` joins BRANCH_FREE: no conditional branch on Apple clang, gcc-16, gcc 12 and
+    clang 14.
+  - **Still to do.** The P-256 client is at 1,405 against the target of 1,487; C2 (one multiplication per product)
+    is expected to close it. P-384 gets the same treatment after C2.
