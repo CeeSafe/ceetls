@@ -114,3 +114,26 @@ fn resumptionRefusedAfterClientCertificateExpires13() -> Result<void, TestFailur
 
 @test
 fn resumptionRefusedAfterClientCertificateExpires12() -> Result<void, TestFailure> => expiredCertificateRefused(true);
+
+/// A resumption does not verify the server again: a client's session is offered only under roots with the
+/// identity of those that verified the server. A copy of the configuration keeps it; another root added does not.
+@test
+fn sessionBoundToClientRoots() -> Result<void, TestFailure> {
+    let server = webServer(webServerPem(), webServerKey())!;
+    let original = webClientConfig()!;
+    let same = Arc.create(original.copy()!)!;
+    var widened = original.copy()!;
+    rootsTaken(widened.trustPem(webStrangerPem().bytes()))!;
+    let client = Arc.create(original)!;
+    let more = Arc.create(widened)!;
+    var first = pairOf(client, "localhost", null, server.clone())!;
+    Check.isTrue(pumped(mut first), "full handshake")?;
+    exchange(mut first)?;
+    let s0 = first.client.takeSession() ?? { return Check.fail("no first ticket"); };
+    let s1 = s0.copy()!;
+    var copied = pairOf(same, "localhost", s0, server.clone())!;
+    Check.isTrue(pumped(mut copied) && copied.server.resumed(), "a copy of the configuration resumes")?;
+    var other = pairOf(more, "localhost", s1, server)!;
+    Check.isTrue(pumped(mut other), "a full handshake under the new roots")?;
+    return Check.isTrue(!other.server.resumed(), "a session offered under other roots");
+}

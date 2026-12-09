@@ -1,5 +1,5 @@
-// Fixes from the outside review of fcb76fa: the server's handshake budget after the handshake, and an unprotected
-// close_notify under handshake keys.
+// Fixes from the outside review of fcb76fa: the server's handshake budget after the handshake, an unprotected
+// close_notify under handshake keys, and TLS 1.2 AES-GCM's record limit.
 
 /// The server's 64 KiB handshake budget bounds each post-handshake message, not their sum: a connection takes more
 /// KeyUpdates than would fit in it (each is 5 bytes; 13,108 fill 64 KiB).
@@ -35,4 +35,72 @@ fn serverRefusesPlaintextCloseNotifyUnderHandshakeKeys() -> Result<void, TestFai
         Check.isTrue(!closed, "PeerClosed from an unprotected record")?;
     }
     return Ok();
+}
+
+/// TLS 1.2's AES-GCM protects at most 2^24.5 records under one key (RFC 8446 §5.5's limit), as it cannot change
+/// it; ChaCha20-Poly1305 goes on.
+@test
+fn tls12AesGcmStopsAtItsRecordLimit() -> Result<void, TestFailure> {
+    let key = [7u8; 16];
+    let iv = [9u8; 4];
+    var gcm = RecordProtection.create12(CipherSuite.Aes128GcmSha256, key[..], iv[..]);
+    gcm.sequence = TLS12_AES_GCM_RECORDS_MAX - 1;
+    Check.isTrue(!gcm.exhausted(), "the last record under the limit")?;
+    gcm.sequence = TLS12_AES_GCM_RECORDS_MAX;
+    Check.isTrue(gcm.exhausted(), "AES-GCM past 2^24.5 records")?;
+    let chachaKey = [7u8; 32];
+    let chachaIv = [9u8; 12];
+    var chacha = RecordProtection.create12(CipherSuite.ChaCha20Poly1305Sha256, chachaKey[..], chachaIv[..]);
+    chacha.sequence = TLS12_AES_GCM_RECORDS_MAX;
+    return Check.isTrue(!chacha.exhausted(), "ChaCha20-Poly1305 stopped at AES-GCM's limit");
+}
+
+/// Between the fragments of one handshake message only the rest of it may come (RFC 8446 §5.1): an alert there is
+/// refused, not taken.
+@test
+fn serverRefusesAnAlertBetweenHandshakeFragments() -> Result<void, TestFailure> {
+    let server = webServer(webServerPem(), webServerKey())!;
+    var p = pairOf(Arc.create(webClientConfig()!)!, "localhost", null, server)!;
+    var buffer = [0u8; 8192];
+    let n = p.client.takeOutput(mut buffer[..]);
+    Check.isTrue(n > 5 + 10 && buffer[0] == 22, "a ClientHello record")?;
+    // The ClientHello's first 10 bytes in a record of their own, then a warning alert, then the rest.
+    var first = [22u8, 3, 1, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    first[5..15].copyFrom(buffer[5..15]);
+    Check.isTrue(p.server.feed(first[..]).isOk(), "the first fragment")?;
+    let alert = [21u8, 3, 3, 0, 2, 1, 0]; // close_notify, which would otherwise be a clean close
+    Check.isTrue(p.server.feed(alert[..]).isErr(), "an alert between fragments is taken")?;
+    return Ok();
+}
+
+@test
+fn extensionsRepeatedAreFound() -> Result<void, TestFailure> {
+    var seen = Vector<u16>.create();
+    Check.isTrue(!extensionRepeated(mut seen, 42)!, "the first early_data")?;
+    Check.isTrue(!extensionRepeated(mut seen, 13)!, "signature_algorithms")?;
+    return Check.isTrue(extensionRepeated(mut seen, 42)!, "a second early_data");
+}
+
+/// The TLS 1.2 suite `suites` (the server's setCipherSuites13 setting) gives a client of TLS 1.2 alone.
+fn suite12Under(suites: StringView) -> Result<CipherSuite, TestFailure> {
+    var config = taken(ServerConfig.create(webServerPem().bytes(), webServerKey().bytes()))!;
+    Check.isTrue(config.setCipherSuites13(suites)!, "the suites")?;
+    var client = webClientConfig()!;
+    client.offer13 = false;
+    var p = pairOf(Arc.create(client)!, "localhost", null, Arc.create(config)!)!;
+    Check.isTrue(pumped(mut p), "a TLS 1.2 handshake")?;
+    return Ok(p.server.cipherSuite());
+}
+
+/// The server's suite setting holds for TLS 1.2 too: the client offers all six suites, the server takes the first
+/// of its own.
+@test
+fn server12FollowsItsSuites() -> Result<void, TestFailure> {
+    let only256 = suite12Under("TLS_AES_256_GCM_SHA384")?;
+    Check.isTrue(suiteCode(only256) == suiteCode(CipherSuite.Aes256GcmSha384), "AES-256-GCM alone")?;
+    let chachaFirst = suite12Under("TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256")?;
+    return Check.isTrue(
+        suiteCode(chachaFirst) == suiteCode(CipherSuite.ChaCha20Poly1305Sha256),
+        "ChaCha20-Poly1305 first",
+    );
 }

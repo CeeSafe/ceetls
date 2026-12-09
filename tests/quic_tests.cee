@@ -429,7 +429,7 @@ fn quicSessionBytes() -> Result<void, TestFailure> {
     Check.isTrue(TlsSession.decode([][..])!.isNull(), "empty")?;
     Check.isTrue(TlsSession.decode(bytes.view()[..bytes.length - 1])!.isNull(), "cut")?;
     var other = copyBytes(bytes.view())!;
-    other[0] = 2;
+    other[0] = 1; // the encoding before sessions were bound to the client's roots
     Check.isTrue(TlsSession.decode(other.view())!.isNull(), "another version")?;
     var longer = copyBytes(bytes.view())!;
     longer.push(0)!;

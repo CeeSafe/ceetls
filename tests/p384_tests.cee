@@ -25,7 +25,7 @@ fn p384Rfc6979PublicKey() -> Result<void, TestFailure> {
 fn p384SignsAs(message: StringView, hex: StringView) -> Result<void, TestFailure> {
     let key = p384Rfc6979Key();
     let digest = Sha384.of(message.bytes());
-    var signature = key.signSha384(digest);
+    var signature = key.signRfc6979(digest[..]);
     expectHex(signature[..], hex)?;
     let pub = key.publicKey();
     if (!pub.verify(digest[..], signature[..])) {

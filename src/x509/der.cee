@@ -157,7 +157,8 @@ fn isLeapYear(year: i64) -> bool => (year % 4 == 0 && year % 100 != 0) || year %
 
 /// A time of RFC 5280 §4.1.2.5, as seconds since 1970-01-01 UTC: UTCTime `YYMMDDHHMMSSZ` (years 1950 to 2049) or
 /// GeneralizedTime `YYYYMMDDHHMMSSZ`, with seconds and `Z` and no fraction, as DER requires. Null for anything else,
-/// or a date that does not exist.
+/// or a date that does not exist. A GeneralizedTime before 2050, where RFC 5280 asks for UTCTime, is taken: CAs issue
+/// them (Mozilla's Certum Trusted Network CA 2 has 2011 and 2046), and the time is not in doubt.
 fn derTime(der: Slice<u8>, e: borrow DerElement) -> i64? {
     let n = e.end - e.start;
     var at = e.start;

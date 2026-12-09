@@ -528,19 +528,37 @@ public struct P256PrivateKey {
     /// when it was made and d is from 1 to n - 1, so on this curve of prime order the product is never the point
     /// at infinity.
     public fn sharedSecret(borrow this, peer: borrow P256PublicKey) -> [u8; 32] {
-        let (x, y, infinity) = toAffine(scalarMul(this.d, peer.point()));
+        let (var x, var y, infinity) = toAffine(scalarMul(this.d, peer.point()));
         var out = [0u8; 32];
-        limbsToBytes(fpFromMont(x), mut out[..], 0);
+        var plain = fpFromMont(x);
+        limbsToBytes(plain, mut out[..], 0);
+        // d·Q is the secret: its coordinates are wiped.
+        Secret.wipe(mut x);
+        Secret.wipe(mut y);
+        Secret.wipe(mut plain);
         return out;
     }
 
     /// ECDSA with SHA-256 (`ecdsa_secp256r1_sha256`): the signature of a SHA-256 digest, as r ‖ s, with RFC 6979's
-    /// deterministic nonce under HMAC-SHA-256.
-    public fn signSha256(borrow this, digest: [u8; 32]) -> [u8; 64] => ecdsaSign(this.d, digest[..], false);
+    /// nonce under HMAC-SHA-256, hedged with random bytes (`ecdsaHedge`).
+    public fn signSha256(borrow this, digest: [u8; 32]) -> [u8; 64] {
+        var extra = [0u8; 32];
+        let n = ecdsaHedge(mut extra[..]);
+        return ecdsaSign(this.d, digest[..], false, extra[..n]);
+    }
 
     /// ECDSA with SHA-384 on P-256: the signature of a SHA-384 digest (its leftmost 256 bits), as r ‖ s, with RFC
-    /// 6979's nonce under HMAC-SHA-384.
-    public fn signSha384(borrow this, digest: [u8; 48]) -> [u8; 64] => ecdsaSign(this.d, digest[..], true);
+    /// 6979's nonce under HMAC-SHA-384, hedged.
+    public fn signSha384(borrow this, digest: [u8; 48]) -> [u8; 64] {
+        var extra = [0u8; 32];
+        let n = ecdsaHedge(mut extra[..]);
+        return ecdsaSign(this.d, digest[..], true, extra[..n]);
+    }
+
+    /// As `signSha256` (`sha384` false) and `signSha384`, with RFC 6979's nonce unhedged: the same signature for the
+    /// same digest, for test vectors and comparisons with other implementations.
+    public fn signRfc6979(borrow this, digest: Slice<u8>, sha384: bool) -> [u8; 64] =>
+        ecdsaSign(this.d, digest, sha384, []);
 
     drop {
         Secret.wipe(mut this.d);

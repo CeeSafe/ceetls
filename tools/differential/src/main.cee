@@ -125,15 +125,8 @@ fn perform(fields: Slice<StringView>) {
         let key = privateKey(fields[1]) ?? { Console.writeLine("refused"); return; };
         let h = unhex(fields[2]);
         var der = [0u8; 72];
-        let raw = if (op == "p256sign256") {
-            var d = [0u8; 32];
-            d[..].copyFrom(h.view());
-            key.signSha256(d)
-        } else {
-            var d = [0u8; 48];
-            d[..].copyFrom(h.view());
-            key.signSha384(d)
-        };
+        // RFC 6979's nonce, unhedged, to compare with pyca's deterministic signing.
+        let raw = key.signRfc6979(h.view(), op == "p256sign384");
         let n = P256.signatureToDer(raw[..], mut der[..]) ?? { panic("der"); };
         writeHex(der[..n]);
     } else if (op == "p256verify") {

@@ -531,8 +531,9 @@ public struct ServerConnection {
                 ServerState.Closed => false,
                 _ => true,
             };
+            // Not between the fragments of a handshake message (§5.1).
             if (!waiting || this.sawChangeCipherSpec || record.length != RECORD_HEADER + 1 ||
-                record[RECORD_HEADER] != 1) {
+                record[RECORD_HEADER] != 1 || this.handshake.length > 0) {
                 return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
             }
             this.sawChangeCipherSpec = true; // one is all a client in compatibility mode sends (§D.4)
@@ -635,6 +636,10 @@ public struct ServerConnection {
                 this.handshakeTotal = 0;
             }
             return Ok();
+        }
+        if (contentType == CONTENT_ALERT && this.handshake.length > 0) {
+            // Between the fragments of a handshake message, only the rest of it may come (§5.1).
+            return Err(TlsError.Alert(AlertDescription.UnexpectedMessage));
         }
         if (contentType == CONTENT_ALERT) {
             if (body.length == 0) {
@@ -819,6 +824,10 @@ public struct ServerConnection {
         }
         if (retried && ch.earlyData) {
             return Err(TlsError.Alert(AlertDescription.IllegalParameter)); // §4.2.10
+        }
+        // Early data comes only with a PSK to protect it (§4.2.10): early_data without pre_shared_key is malformed.
+        if (ch.earlyData && ch.pskIdentities.length == 0) {
+            return Err(TlsError.Alert(AlertDescription.IllegalParameter));
         }
         // Early data is skipped up to the second ClientHello; after it, a record that does not open is an error.
         // QUIC's early data is not TLS's: it comes in 0-RTT packets.
@@ -1155,7 +1164,14 @@ public struct ServerConnection {
 
         if (!this.pskAccepted) {
             writeCertificateMessage(mut flight, mut this.transcript, certified.chain.view())?;
-            writeCertificateVerify(mut flight, mut this.transcript, certified, true, this.signatureScheme)?;
+            writeCertificateVerify(
+                mut flight,
+                mut this.transcript,
+                certified,
+                true,
+                this.signatureScheme,
+                this.entropy.replaying,
+            )?;
         }
         let finishedAt = flight.bytes.length;
 
@@ -1405,5 +1421,12 @@ public struct ServerConnection {
         this.serverTrafficSecret = nextTrafficSecret(this.sha384, this.serverTrafficSecret.view());
         this.writing = RecordProtection.create(this.suite, this.serverTrafficSecret.view());
         return Ok();
+    }
+
+    /// The TLS 1.2 secrets that no type of their own wipes: the master secret and the ECDHE key, which a handshake
+    /// that ends before the ClientKeyExchange leaves in place.
+    drop {
+        Secret.wipe(mut this.master12);
+        Secret.wipe(mut this.ephemeral);
     }
 }

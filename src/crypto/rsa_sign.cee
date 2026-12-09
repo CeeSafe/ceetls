@@ -6,7 +6,7 @@
 // The private operation is constant time for a given key size (ADR 0001 §4): its loops run over the limb counts,
 // which are public, and nothing else decides a branch or an index.
 //   - Montgomery multiplication (CIOS) with its final subtraction masked;
-//   - exponentiation by a fixed 4-bit window: every window squared four times and multiplied by the table entry
+//   - exponentiation by a fixed 5-bit window: every window squared five times and multiplied by the table entry
 //     that a scan of the whole table selects, over every limb of the exponent;
 //   - CRT, with the base blinded by r^e for a random r, and unblinded modulo each prime by r^-1. A fresh r's
 //     inverse is r^(p - 2) and r^(q - 2) (Fermat), so that no inverse needs a gcd that branches; the key keeps the
@@ -31,6 +31,11 @@ struct Blinding {
     uses: u32; // signatures made with this r and its squares; 0 when there is no pair yet
 
     fn empty() -> Blinding => Blinding { rE: [0u64; 128], rInverse: [0u64; 128], uses: 0 };
+
+    drop {
+        Secret.wipe(mut this.rE);
+        Secret.wipe(mut this.rInverse);
+    }
 }
 
 /// x - m when `carry` is 1 or x ≥ m, else x, on the first `size` limbs: masked, without a branch on either.
@@ -432,20 +437,26 @@ public struct RsaPrivateKey {
         exponent: borrow [u64; 128],
         blind: bool,
     ) -> [u64; 128] {
-        let x = c.reduceWide(blinded);
+        var x = c.reduceWide(blinded);
         var s = c.power(x, exponent, c.size);
+        Secret.wipe(mut x);
         if (blind) {
             var inverse = c.reduceWide(rInverse);
-            s = c.mul(s, inverse);
+            var unblinded = c.mul(s, inverse);
+            Secret.wipe(mut s);
+            s = unblinded;
+            Secret.wipe(mut unblinded);
             Secret.wipe(mut inverse);
         }
-        return c.fromMontgomery(s);
+        let out = c.fromMontgomery(s);
+        Secret.wipe(mut s);
+        return out;
     }
 
     /// x mod n from x mod p (`s1`) and x mod q (`s2`), both out of Montgomery form (Garner): h = (s1 - s2)·qInv mod
     /// p, then x = s2 + h·q, on 2·half limbs.
     fn combine(borrow this, s1: borrow [u64; 128], s2: borrow [u64; 128]) -> [u64; 128] {
-        let p = this.p;
+        let p = borrow this.p;
         let half = p.size;
         var a = p.toMontgomery(s1);
         var b = p.toMontgomery(s2);
@@ -619,5 +630,19 @@ public struct RsaPrivateKey {
         m[db..db + hashLength].copyFrom(h[..hashLength]);
         m[k - 1] = 0xbc;
         return this.privateOperation(m[..k], out, true);
+    }
+
+    /// The secret parts, wiped: the primes (and their Montgomery constants), the CRT exponents and coefficient, and
+    /// p - 2 and q - 2. The blinding pair wipes itself.
+    drop {
+        Secret.wipe(mut this.p.m);
+        Secret.wipe(mut this.p.r2);
+        Secret.wipe(mut this.q.m);
+        Secret.wipe(mut this.q.r2);
+        Secret.wipe(mut this.dp);
+        Secret.wipe(mut this.dq);
+        Secret.wipe(mut this.qInverse);
+        Secret.wipe(mut this.pMinus2);
+        Secret.wipe(mut this.qMinus2);
     }
 }

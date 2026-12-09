@@ -161,9 +161,13 @@ struct Writer {
         return Ok(at);
     }
 
-    /// Writes the length of the vector opened at `at` with `lengthBytes` bytes of length.
+    /// Writes the length of the vector opened at `at` with `lengthBytes` bytes of length. A length that does not fit
+    /// is a bug in the caller, which bounds what it writes: it stops the program rather than write a wrong message.
     fn close(borrow mut this, at: usize, lengthBytes: usize) {
         let length = this.bytes.length - at - lengthBytes;
+        if (lengthBytes < 8 && (length >> (8 * lengthBytes)) != 0) {
+            panic("a vector too long for its length field");
+        }
         let view = this.bytes.viewMut();
         for (i in 0..lengthBytes) {
             view[at + i] = truncate<u8>(length >> (8 * (lengthBytes - 1 - i)));
@@ -180,4 +184,15 @@ fn removePrefix(v: borrow mut Vector<u8>, count: usize) {
     }
     v.viewMut().copyWithin(count, 0, length - count);
     v.truncate(length - count);
+}
+
+/// Whether `kind` is in `seen`, adding it when it is not: to find an extension that a message repeats.
+fn extensionRepeated(seen: borrow mut Vector<u16>, kind: u16) -> Result<bool, AllocError> {
+    for (k in seen.view()) {
+        if (k == kind) {
+            return Ok(true);
+        }
+    }
+    seen.push(kind)?;
+    return Ok(false);
 }

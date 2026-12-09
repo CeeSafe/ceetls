@@ -1,4 +1,5 @@
-// ECDSA on P-256 (FIPS 186-5 §6.4, SEC 1 §4.1): signing with RFC 6979's deterministic nonces, verifying, and the
+// ECDSA on P-256 (FIPS 186-5 §6.4, SEC 1 §4.1): signing with RFC 6979's nonces, hedged with 32 random bytes as
+// §3.6 allows (`ecdsaHedge`), verifying, and the
 // two signature encodings: the raw r ‖ s of IEEE P1363 (64 bytes) and the DER `ECDSA-Sig-Value` of X.509 and
 // TLS (RFC 5480, RFC 8446 §4.2.3). The nonce generator and the DER encoding serve P-384 too (p384.cee). Nothing
 // allocates.
@@ -117,15 +118,29 @@ struct NonceGenerator {
     }
 }
 
-/// Signs: (r, s) as 64 bytes r ‖ s, with RFC 6979's nonce under HMAC-SHA-384 when `sha384`, else HMAC-SHA-256.
-fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool) -> [u8; 64] {
+/// The bytes of RFC 6979 §3.6's additional data k': 32 random bytes, or none when the system has none to give (the
+/// nonce is then RFC 6979's own, as safe, only not hedged). A deterministic nonce is the same for the same key and
+/// digest, so a fault in one of two such signatures could give the key away (Ambrose et al., 2017; Poddebniak et
+/// al., 2018); fresh bytes make each nonce new, while RFC 6979 still protects against a weak random source.
+fn ecdsaHedge(out: SliceMut<u8>) -> usize {
+    if (Random.fill(mut out[..32]).isErr()) {
+        return 0;
+    }
+    return 32;
+}
+
+/// Signs: (r, s) as 64 bytes r ‖ s, with RFC 6979's nonce under HMAC-SHA-384 when `sha384`, else HMAC-SHA-256,
+/// with `extra` as §3.6's k' (empty for RFC 6979's own nonce, as its test vectors have).
+fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool, extra: Slice<u8>) -> [u8; 64] {
     let e = digestToScalar(digest);
     var x = [0u8; 32];
     limbsToBytes(d, mut x[..], 0);
-    var h1 = [0u8; 32];
+    // bits2octets(h1) ‖ k': the generator's seed takes them as one part.
+    var h1 = [0u8; 64];
     limbsToBytes(e, mut h1[..], 0);
-    var nonces = NonceGenerator.create(sha384, x[..], h1[..]);
-    let dMont = fnToMont(d);
+    h1[32..32 + extra.length].copyFrom(extra);
+    var nonces = NonceGenerator.create(sha384, x[..], h1[..32 + extra.length]);
+    var dMont = fnToMont(d);
     let eMont = fnToMont(e);
     var out = [0u8; 64];
     while (true) {
@@ -143,10 +158,12 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool) -> [u8; 64] {
             continue;
         }
         // s = k^-1 (e + r d) mod n
-        let kInverse = fnInvert(fnToMont(k));
-        let rd = fnMul(fnToMont(r), dMont);
+        var kInverse = fnInvert(fnToMont(k));
+        var rd = fnMul(fnToMont(r), dMont);
         let s = fnFromMont(fnMul(kInverse, fnAdd(eMont, rd)));
         Secret.wipe(mut k);
+        Secret.wipe(mut kInverse);
+        Secret.wipe(mut rd);
         if (isZero4(s) != 0) {
             nonces.reject();
             continue;
@@ -156,6 +173,8 @@ fn ecdsaSign(d: [u64; 4], digest: Slice<u8>, sha384: bool) -> [u8; 64] {
         break;
     }
     Secret.wipe(mut x);
+    Secret.wipe(mut h1);
+    Secret.wipe(mut dMont);
     return out;
 }
 

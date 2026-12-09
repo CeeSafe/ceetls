@@ -65,12 +65,14 @@ fn schemeHash12(scheme: u16) -> RsaHash {
     return if (code == 4) RsaHash.Sha256 else if (code == 5) RsaHash.Sha384 else RsaHash.Sha512;
 }
 
-/// Appends `certified`'s signature of `content` under `scheme` to `w`, with its 2-byte length.
+/// Appends `certified`'s signature of `content` under `scheme` to `w`, with its 2-byte length. ECDSA's nonce is
+/// hedged unless `deterministic` (a connection replaying recorded randomness, in the tests).
 fn writeSignature12(
     w: borrow mut Writer,
     certified: borrow CertifiedKey,
     scheme: u16,
     content: Slice<u8>,
+    deterministic: bool,
 ) -> Result<void, TlsError> {
     let hash = schemeHash12(scheme);
     var digest = [0u8; 64];
@@ -84,12 +86,12 @@ fn writeSignature12(
                 RsaHash.Sha256 => {
                     var d = [0u8; 32];
                     d[..].copyFrom(digest[..32]);
-                    key.signSha256(d)
+                    if (deterministic) key.signRfc6979(d[..], false) else key.signSha256(d)
                 }
                 _ => {
                     var d = [0u8; 48];
                     d[..].copyFrom(digest[..48]);
-                    key.signSha384(d)
+                    if (deterministic) key.signRfc6979(d[..], true) else key.signSha384(d)
                 }
             };
             var der = [0u8; 72];
@@ -157,8 +159,8 @@ fn handleClientHello12(
             Some(t) => {
                 let now = c.now();
                 let fresh = withinLifetime(t.issuedMillis, t.lifetime, now);
-                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && fresh && ticketAuthorized(t, c, now) &&
-                    t.serverName.view() == ch.serverName.view()) {
+                if (t.tls12Suite != 0 && ch.offersSuite(t.tls12Suite) && suite12Allowed(c, t.tls12Suite) && fresh &&
+                    ticketAuthorized(t, c, now) && t.serverName.view() == ch.serverName.view()) {
                     resumed = t;
                 }
             }
@@ -166,15 +168,21 @@ fn handleClientHello12(
         }
     }
 
-    // The suite: the server's order, AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, for its certificate's key.
+    // The suite: the first of the server's suites (`setCipherSuites13`'s order, which TLS 1.2 follows too) whose
+    // TLS 1.2 form for its certificate's key the client offers.
     var code: u16 = 0;
     match (borrow resumed) {
         Some(t) => { code = t.tls12Suite; }
         null => {
-            for (offered12 in SUITES12) {
-                let suite = suite12Of(offered12) ?? { return Err(TlsError.Alert(AlertDescription.InternalError)); };
-                if (code == 0 && suite.rsa == rsa && ch.offersSuite(offered12)) {
-                    code = offered12;
+            for (preferred in c.suites.view()) {
+                for (offered12 in SUITES12) {
+                    let suite = suite12Of(offered12) ?? {
+                        return Err(TlsError.Alert(AlertDescription.InternalError));
+                    };
+                    if (code == 0 && suiteCode(suite.aead) == suiteCode(preferred) && suite.rsa == rsa &&
+                        ch.offersSuite(offered12)) {
+                        code = offered12;
+                    }
                 }
             }
         }
@@ -351,7 +359,7 @@ fn handleClientHello12(
     memory(signed.extend(s.serverRandom[..]))?;
     memory(signed.extend(w.bytes.view()[paramsAt..]))?;
     memory(w.u16(scheme))?;
-    writeSignature12(mut w, certified, scheme, signed.view())?;
+    writeSignature12(mut w, certified, scheme, signed.view(), s.entropy.replaying)?;
     w.close(skeAt, 3);
     if (s.certificateRequested) {
         // CertificateRequest (RFC 5246 §7.4.4): ECDSA or RSA keys, the schemes the server verifies, any CA.
@@ -676,4 +684,15 @@ fn processRecord12(s: borrow mut ServerConnection, record: borrow mut Vector<u8>
     var copy = memory(Vector<u8>.withCapacity(length))?;
     memory(copy.extend(record.view()[RECORD_HEADER + at..RECORD_HEADER + at + length]))?;
     return s.processPlaintext(contentType, copy.view());
+}
+
+/// Whether the TLS 1.2 suite `code` uses one of `c`'s suites' AEAD and hash.
+fn suite12Allowed(c: borrow ServerConfig, code: u16) -> bool {
+    let suite = suite12Of(code) ?? { return false; };
+    for (s in c.suites.view()) {
+        if (suiteCode(s) == suiteCode(suite.aead)) {
+            return true;
+        }
+    }
+    return false;
 }

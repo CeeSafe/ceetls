@@ -49,7 +49,8 @@ public fn selfSignedP256(
 
     var body = Vector<u8>.create();
     derWrap(mut body, DER_SEQUENCE, tbs.view())?;
-    let raw = key.signSha256(Sha256.of(body.view()));
+    // RFC 6979's nonce, unhedged: one key and one set of fields give one certificate.
+    let raw = key.signRfc6979(Sha256.of(body.view())[..], false);
     var signature = [0u8; 72];
     let length = P256.signatureToDer(raw[..], mut signature[..]) ?? { panic("an ECDSA signature is 64 bytes"); };
     body.extend(ECDSA_WITH_SHA256_ID[..])?;

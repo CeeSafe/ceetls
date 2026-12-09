@@ -93,6 +93,14 @@ DEFAULT = [
     "ceeF_ecdsaVerifyPublic",
     "ceeF_p384EcdsaVerifyPublic",
     "ceeF_wnaf5Public",
+    # P-384's 6-limb steps: no branch with clang; with GCC on x86-64, only their loops' counters (against 6, or 48
+    # bytes).
+    "ceeF_select6",
+    "ceeF_lessMask6",
+    "ceeF_equal6",
+    "ceeF_reduceOnce6",
+    "ceeF_modAdd6",
+    "ceeF_modSub6",
 ]
 
 # Conditional branches (arm64, x86-64): what ADR 0001 §4 rules out on secrets.
@@ -128,6 +136,13 @@ BRANCH_FREE = [
     "ceeF_reduceOnce",
     "ceeF_modAdd",
     "ceeF_modSub",
+    # P-256's and P-384's masks and selects on secret coordinates and scalars. P-384's 6-limb select, equality, mask
+    # and field steps are not here: GCC on x86-64 keeps their 6-step loops, whose only branches are on the counter
+    # (DEFAULT lists them, for a reader).
+    "ceeF_select4",
+    "ceeF_isZero4",
+    "ceeF_lessMask",
+    "ceeF_isZero6",
     # The record's content type, found behind its padding in constant time (ADR 0005 §2.2, step 1).
     "ceeF_nonZeroMask",
 ]

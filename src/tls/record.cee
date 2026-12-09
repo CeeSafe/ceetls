@@ -23,6 +23,11 @@ enum RecordAead {
 }
 
 /// One direction's protection: its AEAD, IV and next sequence number.
+/// The most records one TLS 1.2 AES-GCM key protects in each direction: RFC 8446 §5.5's limit for AES-GCM,
+/// 2^24.5 full-size records, which keeps the chance of telling the ciphertext from random below 2^-57. TLS 1.3
+/// changes its keys well before (KEY_UPDATE_AFTER); TLS 1.2 cannot.
+const TLS12_AES_GCM_RECORDS_MAX: u64 = 23726566;
+
 struct RecordProtection {
     aead: RecordAead;
     iv: [u8; 12]; // in TLS 1.2's AES-GCM, the salt and 8 zero bytes: then `nonce` is the salt and the sequence
@@ -77,8 +82,11 @@ struct RecordProtection {
         return n;
     }
 
-    /// Whether another record may be protected: the sequence number must not wrap (§5.3).
-    fn exhausted(borrow this) -> bool => this.sequence == 0xFFFFFFFFFFFFFFFF;
+    /// Whether another record may be protected or opened: the sequence number must not wrap (§5.3), and TLS 1.2's
+    /// AES-GCM, which has no KeyUpdate, ends at TLS12_AES_GCM_RECORDS_MAX. The connection then closes; the
+    /// application connects again, with new keys.
+    fn exhausted(borrow this) -> bool =>
+        this.sequence == 0xFFFFFFFFFFFFFFFF || (this.explicitNonce && this.sequence >= TLS12_AES_GCM_RECORDS_MAX);
 
     /// Appends one record to `out`: header, then `data`, the content type and `padding` zero bytes, sealed. The
     /// caller keeps `data` to at most RECORD_PLAINTEXT_MAX bytes, and data, type and padding to at most

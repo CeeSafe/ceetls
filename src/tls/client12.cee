@@ -2,7 +2,8 @@
 // ServerHello has no supported_versions. The ClientHello offered TLS 1.2's suites beside TLS 1.3's, with the
 // extended master secret (required here, RFC 7627), a ticket (RFC 5077) and an empty renegotiation_info. The server's
 // random must not carry the downgrade sentinel (RFC 8446 §4.1.3): this client offered TLS 1.3. A server's
-// CertificateRequest is answered with no certificate; renegotiation, with a no_renegotiation warning.
+// CertificateRequest is answered with the configured certificate and a CertificateVerify, or with none when there is
+// none; renegotiation, with a no_renegotiation warning.
 
 /// A TLS 1.2 server's random when the client's TLS 1.3 offer was taken away: "DOWNGRD" and 00 for TLS 1.1 and below.
 const DOWNGRADE_TLS11: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00];
@@ -463,7 +464,7 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
                 memory(flight.u8(HANDSHAKE_CERTIFICATE_VERIFY))?;
                 let cvAt = memory(flight.open(3))?;
                 memory(flight.u16(scheme))?;
-                writeSignature12(mut flight, k, scheme, c.messages12.view())?;
+                writeSignature12(mut flight, k, scheme, c.messages12.view(), c.entropy.replaying)?;
                 flight.close(cvAt, 3);
                 clientHash12(c, flight.bytes.view()[verifyAt..])?;
                 c.certificateSent = true;
@@ -538,6 +539,7 @@ fn handleTicket12(c: borrow mut ClientConnection, message: Slice<u8>) -> Result<
         protocol: memory(copyBytes(c.chosenAlpn.view()))?,
         maxEarlyData: 0,
         quicParameters: Vector<u8>.create(),
+        rootsId: config.get().roots.identity,
     };
     return memory(c.sessions.push(session));
 }

@@ -126,13 +126,14 @@ fn writeCertificateMessage(
 
 /// Appends the CertificateVerify of `certified` (the server's when `server`) to `flight` and to `transcript`, under
 /// `scheme` (`signingScheme`'s choice): ECDSA P-256 with SHA-256, RSA-PSS, or the recorded signature in the trace
-/// tests.
+/// tests. ECDSA's nonce is hedged unless `deterministic` (a connection replaying recorded randomness, in the tests).
 fn writeCertificateVerify(
     flight: borrow mut Writer,
     transcript: borrow mut Transcript,
     certified: borrow CertifiedKey,
     server: bool,
     scheme: u16,
+    deterministic: bool,
 ) -> Result<void, TlsError> {
     let start = flight.bytes.length;
     let content = memory(verifyContent(server, transcript.current().view()))?;
@@ -142,7 +143,8 @@ fn writeCertificateVerify(
     let sig = memory(flight.open(2))?;
     match (borrow certified.key) {
         Some(SigningKey.P256(key)) => {
-            let raw = key.signSha256(Sha256.of(content.view()));
+            let digest = Sha256.of(content.view());
+            let raw = if (deterministic) key.signRfc6979(digest[..], false) else key.signSha256(digest);
             var der = [0u8; 72];
             let n = P256.signatureToDer(raw[..], mut der[..]) ?? {
                 return Err(TlsError.Alert(AlertDescription.InternalError));

@@ -65,9 +65,12 @@ const CHAIN_MAX_PEER: usize = 64;
 /// Trust anchors: the roots a chain must end at.
 public struct TrustStore {
     roots: Vector<Certificate>;
+    /// SHA-256 chained over each anchor's SHA-256, in the order they were added: two stores with the same anchors,
+    /// added in the same order (a `copy`), have the same identity. A client's session is bound to it.
+    identity: [u8; 32];
 
     /// No anchors yet.
-    public fn create() -> TrustStore => TrustStore { roots: Vector<Certificate>.create() };
+    public fn create() -> TrustStore => TrustStore { roots: Vector<Certificate>.create(), identity: [0u8; 32] };
 
     /// How many anchors there are.
     public fn length(borrow this) -> usize => this.roots.length;
@@ -92,6 +95,10 @@ public struct TrustStore {
         if (this.roots.push(c).isErr()) {
             return Err(CertificateError.OutOfMemory);
         }
+        var h = Sha256.create();
+        h.update(this.identity[..]);
+        h.update(Sha256.of(der)[..]);
+        this.identity = h.finish();
         return Ok();
     }
 
@@ -575,6 +582,11 @@ fn subtreesMatch(der: Slice<u8>, span: Span, tag: u8, value: Slice<u8>, excluded
         if (base.next != subtree.end) {
             return SUBTREES_BAD;
         }
+        // An iPAddress constraint is an address and a mask of the same length (RFC 5280 §4.2.1.10): IPv4's or
+        // IPv6's, the mask's ones first. Any other makes the CA's constraints malformed, excluded ones included.
+        if (base.tag == NAME_IP && !ipConstraintWellFormed(der[base.start..base.end])) {
+            return SUBTREES_BAD;
+        }
         if (base.tag == tag) {
             if (result == SUBTREES_NONE) {
                 result = SUBTREES_NO_MATCH;
@@ -619,6 +631,29 @@ fn dnsWithin(name: Slice<u8>, constraint: Slice<u8>) -> bool {
 
 /// Whether IP address `address` (4 or 16 bytes) is within the iPAddress constraint `constraint`: an address and a
 /// mask of the same family (8 or 32 bytes).
+/// Whether an iPAddress constraint is an IPv4 or IPv6 address and a mask of its length, the mask's ones first.
+fn ipConstraintWellFormed(constraint: Slice<u8>) -> bool {
+    if (constraint.length != 8 && constraint.length != 32) {
+        return false;
+    }
+    var zeros = false;
+    for (i in constraint.length / 2..constraint.length) {
+        let m = constraint[i];
+        if (zeros && m != 0) {
+            return false;
+        }
+        if (m != 0xff) {
+            // The first byte that is not all ones: ones then zeros (its complement is 2^k - 1); zeros after it.
+            let inverse = (~m) as u16;
+            if ((inverse & (inverse + 1)) != 0) {
+                return false;
+            }
+            zeros = true;
+        }
+    }
+    return true;
+}
+
 fn ipWithin(address: Slice<u8>, constraint: Slice<u8>) -> bool {
     if (constraint.length != 2 * address.length) {
         return false;
