@@ -292,6 +292,25 @@ About 3 weeks, half of it in CeeSafe.
     entry above.
   - **Tests.** 826 compiled; web 23, dtls 2, quic 31; every package CI checks passes `ceesafec check`.
   - **Constant time.** BRANCH_FREE's 19 functions have no conditional branch on Apple clang and gcc-16.
+- 2026-12-10: the full run (§3), on ceetls main c43bb4d with ceesafec 0.95.74, on both machines; recorded in
+  `docs/benchmark.md`, "The latest run". hanan's raw results are in `/root/ceetls-ci/bench/run-x86-074.json`.
+  - **Against §2.5's targets (OpenSSL 3.6.4 ÷ 2), on x86-64:**
+
+    | Row | Before | Target | Now | Met |
+    |---|---|---|---|---|
+    | P-256 client | 1,076 | 1,476 | 1,501 | yes, just (1.97×) |
+    | RSA-2048 server | 347 | 728 | 617 | **no** (2.36×) |
+    | Resumed | 5,643 / 5,572 | met | 5,618 / 5,536 | yes (1.14× / 1.09×) |
+    | AES-128-GCM | 1,372 / 956 | 1,686 / 1,732 | 2,723 / 2,329 | yes (1.24× / 1.49×) |
+    | ChaCha20-Poly1305 | 335 / 305 | 905 / 917 | 521 / 504 | **no** (3.47× / 3.64×) |
+
+  - **On the M1**, every row is within 2× except the RSA-2048 server (2.11×) and ChaCha20-Poly1305 (2.59× /
+    2.70×). Against ADR 0005's last run (§6 there; 1-second rounds), every row is faster except resumption:
+    6,507 / 6,463 against 6,617 / 6,560, 1.7% / 1.5% lower. That is inside the M1's run-to-run spread (under 10%
+    in most rows of the first run), and that run used 1-second rounds against 2-second rounds here. It is not
+    shown to be a loss, nor shown not to be; an A/B of the two builds would settle it.
+  - **So §2.5's "done when" is not met:** the two rows at risk in §2.5 are the two that miss. As §2.5 says, RSA's
+    next lever is MULX and ADX (two carry chains), and ChaCha20's is C5 (eight lanes). Both are CeeSafe proposals.
 - 2026-12-10: C3 and C1's second half released in ceesafec 0.95.75 (CeeSafe 6b10fb6c, tag v0.95.75), on 0.95.74;
   ceetls's CI moves to it. Neither needs a change here: both are in the runtime.
   - **C3, CeeSafe ADR 0337.** `Sha256` compresses on the SHA extensions (x86-64) and SHA2 (AArch64) where the CPU
