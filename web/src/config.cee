@@ -244,6 +244,27 @@ public struct TlsConfig {
         return Ok();
     }
 
+    /// A server's: whether a TLS 1.2 client must offer the extended master secret (RFC 7627). On at first, and
+    /// unlike OpenSSL, which takes such clients: one without it is refused with handshake_failure. Off, it connects
+    /// with RFC 5246's master secret and is never resumed (ADR 0003 §2.8, amendment 1); for clients that cannot send
+    /// it, such as LibreSSL before 3.6 (macOS's curl and Python). `Internal` on a client's configuration. Not in
+    /// web_tls.
+    public fn setRequireExtendedMasterSecret(borrow mut this, on: bool) -> Result<void, TlsSetupError> {
+        if (this.serving.isNull()) {
+            return Err(TlsSetupError.Internal);
+        }
+        let m = this.serverLock()?;
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            next.setRequireExtendedMasterSecret(on);
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
     /// Whether TLS 1.2 is taken beside TLS 1.3: by a server, from a client that offers no TLS 1.3; by a client,
     /// offered in its ClientHello. On at first, as in web_tls. Off, only TLS 1.3 is spoken: for two ends that both
     /// have it, which leaves TLS 1.2's code out of reach. Not in web_tls.

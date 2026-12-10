@@ -1,6 +1,6 @@
 # ADR 0003 — Stage 3: parity with `web_tls`
 
-**Status:** accepted 2026-12-07 (the owner: "I accept ADR as written"): §4's five answers as recommended. Proposed the same day. **Builds on:** ADR 0001 (the plan; stage 1's cryptography, merged in #1) and ADR
+**Status:** accepted 2026-12-07 (the owner: "I accept ADR as written"): §4's five answers as recommended. Proposed the same day. Amended 2026-12-10 (§7): the extended master secret may be made optional by a server. **Builds on:** ADR 0001 (the plan; stage 1's cryptography, merged in #1) and ADR
 0002 (stage 2's TLS 1.3 server and `ceetls_web`, merged in #2). **Scope:** this repository. CeeSafe.Web does not
 change in this stage (§2.1).
 
@@ -208,7 +208,7 @@ list is generated into a `.cee` file by a tool, and its date is recorded.
 - **The suites:** ECDHE-ECDSA and ECDHE-RSA, with AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 (RFC 5289,
   RFC 7905).
 - **The rest:**
-  - extended master secret required (RFC 7627);
+  - extended master secret required (RFC 7627), unless a server turns that off (§7);
   - no renegotiation;
   - session tickets (RFC 5077) under the same ticket keys as 1.3;
   - SNI and ALPN.
@@ -523,3 +523,25 @@ signing carry the risk.
       client's.
     - tlsfuzzer's TLS 1.2 scripts, run by hand: three faults found and fixed (ec_point_formats in the ServerHello,
       server names that are not DNS names, an empty extensions list); the run is in `docs/tlsfuzzer.md`.
+
+## 7. Amendment 1: the extended master secret, optional on a server's word (2026-12-10)
+
+The owner, 2026-12-10, on the switch recommended here: "Yes, add the switch as recommended."
+
+- **Why.** §2.8 requires the extended master secret (RFC 7627) of every TLS 1.2 peer. OpenSSL's server does not:
+  it takes a client without it. cee-proxy's trial on `ceetls_web` found clients that do not send it, all refused
+  with handshake_failure: macOS's LibreSSL 2.8.3 and 3.3.6 (its curl and Python), and so old TLS 1.2-only stacks
+  generally. A reverse proxy moving from OpenSSL to ceetls would lock them out.
+- **Decision.** `ServerConfig.setRequireExtendedMasterSecret(on)`, and `TlsConfig`'s in `ceetls_web`, **on by
+  default**, so §2.8 holds unless a server turns it off. Off, a client without it connects with RFC 5246 §8.1's
+  master secret, and the ServerHello does not carry the extension.
+- **What stays closed.** The triple handshake (the attack RFC 7627 answers) needs renegotiation or resumption
+  across connections. Renegotiation is refused already (§2.8). A session without the extended master secret is
+  never resumed: it gets no ticket and no session ID, and a ticket offered with a ClientHello that lacks the
+  extension is not taken (a full handshake follows, as RFC 7627 §5.3 asks). Sessions with it resume as before.
+- **The client** still requires it of servers: no server ceetls has met lacks it, and nothing asks for a switch.
+- **Tests.** A unit test (the first flight without the extension and without a ticket, when optional), and
+  `tools/interop.sh` (where OpenSSL has `-no_ems`): three suites without it, SHA-256 and SHA-384 PRFs, nothing to
+  resume. By hand: macOS's LibreSSL curl gets 200 with it off and is refused with it on.
+- **Found on the way.** interop.sh's existing no-EMS check exited the script under `set -e` (s_client's failure
+  is the substitution's status), unseen because CI's OpenSSL 3.0 skips it; it now takes the status.

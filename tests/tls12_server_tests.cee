@@ -133,6 +133,30 @@ fn server12FirstFlight() -> Result<void, TestFailure> {
     return Check.equalBytes(formats.view(), [1u8, 0][..]);
 }
 
+/// With the extended master secret optional (ADR 0003 §2.8, amendment 1), a client without it is answered, with
+/// neither the extension nor a ticket: its session is never resumed.
+@test
+fn server12WithoutEmsWhenAllowed() -> Result<void, TestFailure> {
+    var config = testConfig();
+    config.setRequireExtendedMasterSecret(false);
+    var noEms = hello12();
+    noEms.ems = false;
+    let out = answer12(config, noEms).ok() ?? { return Check.fail("the server refused a client without EMS"); };
+    Check.equalU64(out[5] as u64, 2)?;
+    let extsLength = out.view().readBE<u16>(47) as usize;
+    let exts = out.view()[49..49 + extsLength];
+    Check.isTrue(extensionOf(exts, EXT_EXTENDED_MASTER_SECRET).isNull(), "no extended_master_secret")?;
+    Check.isTrue(extensionOf(exts, EXT_SESSION_TICKET).isNull(), "no session_ticket")?;
+    // A client with it still gets both.
+    var both = testConfig();
+    both.setRequireExtendedMasterSecret(false);
+    let full = answer12(both, hello12()).ok() ?? { return Check.fail("the server took the ClientHello"); };
+    let length = full.view().readBE<u16>(47) as usize;
+    let fullExts = full.view()[49..49 + length];
+    Check.isTrue(extensionOf(fullExts, EXT_EXTENDED_MASTER_SECRET).isSome(), "extended_master_secret")?;
+    return Check.isTrue(extensionOf(fullExts, EXT_SESSION_TICKET).isSome(), "session_ticket");
+}
+
 @test
 fn server12Refusals() -> Result<void, TestFailure> {
     var noEms = hello12();
