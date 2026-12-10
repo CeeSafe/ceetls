@@ -309,14 +309,50 @@ struct RecordProtection {
 fn nonZeroMask(x: u64) -> u64 => 0u64.wrappingSub((x | 0u64.wrappingSub(x)) >> 63);
 
 /// The index of the last byte of `bytes` that is not zero, or 0 when every byte is. Every byte is read whatever
-/// they hold, so the time depends on the length only (§5.4): eight bytes at a time, keeping the last word that is
-/// not zero by a mask, then that word's bytes and the bytes after the last whole word one by one (ADR 0005 §2.2,
-/// step 1: a byte at a time, this was most of the cost of receiving).
+/// they hold, so the time depends on the length only (§5.4). It goes 32 bytes at a time, keeping the last group that
+/// is not zero by a mask, then finds the last word in that group, then the last byte in that word, and then looks at
+/// the at most three words and seven bytes after the last whole group one at a time (ADR 0005 §2.2, step 1; ADR
+/// 0006 §2.2, step 4).
 fn lastNonZero(bytes: Slice<u8>) -> usize {
-    let words = bytes.length / 8;
+    let groups = bytes.length / 32;
+    var lastGroup: u64 = 0;
+    var g0: u64 = 0;
+    var g1: u64 = 0;
+    var g2: u64 = 0;
+    var g3: u64 = 0;
+    for (k in 0..groups) {
+        // The four words, read in the loop itself: `readLE` is a call per word, which gcc does not inline.
+        let chunk = bytes[32 * k..32 * k + 32];
+        var w = [0u64; 4];
+        for (j in 0..4usize) {
+            let b = chunk[8 * j..8 * j + 8];
+            w[j] = (b[0] as u64) | ((b[1] as u64) << 8) | ((b[2] as u64) << 16) | ((b[3] as u64) << 24) |
+                ((b[4] as u64) << 32) | ((b[5] as u64) << 40) | ((b[6] as u64) << 48) | ((b[7] as u64) << 56);
+        }
+        let mask = nonZeroMask(w[0] | w[1] | w[2] | w[3]);
+        lastGroup = (lastGroup & ~mask) | ((k as u64) & mask);
+        g0 = (g0 & ~mask) | (w[0] & mask);
+        g1 = (g1 & ~mask) | (w[1] & mask);
+        g2 = (g2 & ~mask) | (w[2] & mask);
+        g3 = (g3 & ~mask) | (w[3] & mask);
+    }
     var lastWord: u64 = 0;
     var lastValue: u64 = 0;
-    for (k in 0..words) {
+    var group = [g0, g1, g2, g3];
+    for (j in 0..4usize) {
+        let mask = nonZeroMask(group[j]);
+        // Wrapping here and below, so that no overflow check branches on a position found in the data (each is
+        // far below the limit).
+        lastWord = (lastWord & ~mask) | (lastGroup.wrappingMul(4).wrappingAdd(j as u64) & mask);
+        lastValue = (lastValue & ~mask) | (group[j] & mask);
+    }
+    Secret.wipe(mut group);
+    Secret.wipe(mut g0);
+    Secret.wipe(mut g1);
+    Secret.wipe(mut g2);
+    Secret.wipe(mut g3);
+    let words = bytes.length / 8;
+    for (k in 4 * groups..words) {
         let w = bytes.readLE<u64>(8 * k);
         let mask = nonZeroMask(w);
         lastWord = (lastWord & ~mask) | ((k as u64) & mask);
@@ -325,7 +361,7 @@ fn lastNonZero(bytes: Slice<u8>) -> usize {
     var last: u64 = 0;
     for (j in 0..8u64) {
         let mask = nonZeroMask((lastValue >> (8 * j)) & 0xFF);
-        last = (last & ~mask) | ((8 * lastWord + j) & mask);
+        last = (last & ~mask) | (lastWord.wrappingMul(8).wrappingAdd(j) & mask);
     }
     for (i in 8 * words..bytes.length) {
         let mask = nonZeroMask(bytes[i] as u64);

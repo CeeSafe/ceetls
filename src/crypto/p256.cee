@@ -1,7 +1,7 @@
 // P-256 (NIST secp256r1; SEC 1, FIPS 186-5): its field, its scalars, its points, and ECDH.
 //
 // Both moduli, the field's p and the group order n, use Montgomery arithmetic on four 64-bit limbs (CIOS), with
-// `wrappingMul` and `mulHigh` for products, `carryingAdd` and `borrowingSub` for carries and borrows (CeeSafe ADR
+// `carryingMulAdd` for products (CeeSafe ADR 0336), `carryingAdd` and `borrowingSub` for carries and borrows (ADR
 // 0332), and `Secret.barrier` on every mask made from one (ADR 0324): no branch on a secret, and no `+`, `-` or `*`
 // on one (the package's rule, ADR 0001 §6). Points are projective (X : Y : Z) and
 // use the complete formulas of Renes, Costello and Batina (2016), algorithms 4 and 6 for a = -3, which have no
@@ -38,11 +38,7 @@ const P256_N_MINUS_2: [u64; 4] = [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffff
 // ---- Limb arithmetic ----
 
 /// a + b·c + d, as (low, high): at most (2^64 - 1)^2 + 2(2^64 - 1) = 2^128 - 1, so it fits.
-fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
-    let (s1, c1) = b.wrappingMul(c).carryingAdd(a, 0);
-    let (s2, c2) = s1.carryingAdd(d, 0);
-    return (s2, b.mulHigh(c).wrappingAdd(c1).wrappingAdd(c2));
-}
+fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) => b.carryingMulAdd(c, a, d); // one product (CeeSafe ADR 0336)
 
 /// a + b + carry (carry 0 or 1), as (sum, carry out): one add-with-carry (CeeSafe ADR 0332).
 fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) => a.carryingAdd(b, carry);
@@ -181,14 +177,111 @@ fn limbsToBytes(a: [u64; 4], out: SliceMut<u8>, at: usize) {
 
 // ---- The field ----
 
-fn fpMul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => montMul(a, b, P256_P, P256_P0);
-fn fpSquare(a: [u64; 4]) -> [u64; 4] => montMul(a, a, P256_P, P256_P0);
+/// a · b · 2^-256 mod p, for a and b below p: `montMul` for P-256's p, written out with p's words as constants
+/// (ADR 0006 §2.2, step 2). p is 2^256 - 2^224 + 2^192 + 2^96 - 1, its limbs 2^64 - 1, 2^32 - 1, 0 and
+/// 2^64 - 2^32 + 1, so -p^-1 mod 2^64 is 1 and each row's q is its low limb t0. Then t0 + q·(2^64 - 1) is q·2^64:
+/// the row's low limb is 0 and its carry is q, with no multiplication; the limb of 0 adds only the carry.
+fn fpMontMul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let a0 = a[0];
+    let a1 = a[1];
+    let a2 = a[2];
+    let a3 = a[3];
+    var t0: u64 = 0;
+    var t1: u64 = 0;
+    var t2: u64 = 0;
+    var t3: u64 = 0;
+    var t4: u64 = 0;
+    // Row 0: t += a · b[0], then t = (t + t0 · p) / 2^64.
+    let b0 = b[0];
+    let (s0_0, c0_0) = mac(t0, a0, b0, 0);
+    let (s1_0, c1_0) = mac(t1, a1, b0, c0_0);
+    let (s2_0, c2_0) = mac(t2, a2, b0, c1_0);
+    let (s3_0, c3_0) = mac(t3, a3, b0, c2_0);
+    let (s4_0, s5_0) = adc(t4, c3_0, 0);
+    let (r1_0, d1_0) = mac(s1_0, s0_0, 0x00000000ffffffff, s0_0);
+    let (r2_0, d2_0) = adc(s2_0, d1_0, 0);
+    let (r3_0, d3_0) = mac(s3_0, s0_0, 0xffffffff00000001, d2_0);
+    let (r4_0, d4_0) = adc(s4_0, d3_0, 0);
+    t0 = r1_0;
+    t1 = r2_0;
+    t2 = r3_0;
+    t3 = r4_0;
+    t4 = s5_0.wrappingAdd(d4_0);
+    // Row 1: t += a · b[1], then t = (t + t0 · p) / 2^64.
+    let b1 = b[1];
+    let (s0_1, c0_1) = mac(t0, a0, b1, 0);
+    let (s1_1, c1_1) = mac(t1, a1, b1, c0_1);
+    let (s2_1, c2_1) = mac(t2, a2, b1, c1_1);
+    let (s3_1, c3_1) = mac(t3, a3, b1, c2_1);
+    let (s4_1, s5_1) = adc(t4, c3_1, 0);
+    let (r1_1, d1_1) = mac(s1_1, s0_1, 0x00000000ffffffff, s0_1);
+    let (r2_1, d2_1) = adc(s2_1, d1_1, 0);
+    let (r3_1, d3_1) = mac(s3_1, s0_1, 0xffffffff00000001, d2_1);
+    let (r4_1, d4_1) = adc(s4_1, d3_1, 0);
+    t0 = r1_1;
+    t1 = r2_1;
+    t2 = r3_1;
+    t3 = r4_1;
+    t4 = s5_1.wrappingAdd(d4_1);
+    // Row 2: t += a · b[2], then t = (t + t0 · p) / 2^64.
+    let b2 = b[2];
+    let (s0_2, c0_2) = mac(t0, a0, b2, 0);
+    let (s1_2, c1_2) = mac(t1, a1, b2, c0_2);
+    let (s2_2, c2_2) = mac(t2, a2, b2, c1_2);
+    let (s3_2, c3_2) = mac(t3, a3, b2, c2_2);
+    let (s4_2, s5_2) = adc(t4, c3_2, 0);
+    let (r1_2, d1_2) = mac(s1_2, s0_2, 0x00000000ffffffff, s0_2);
+    let (r2_2, d2_2) = adc(s2_2, d1_2, 0);
+    let (r3_2, d3_2) = mac(s3_2, s0_2, 0xffffffff00000001, d2_2);
+    let (r4_2, d4_2) = adc(s4_2, d3_2, 0);
+    t0 = r1_2;
+    t1 = r2_2;
+    t2 = r3_2;
+    t3 = r4_2;
+    t4 = s5_2.wrappingAdd(d4_2);
+    // Row 3: t += a · b[3], then t = (t + t0 · p) / 2^64.
+    let b3 = b[3];
+    let (s0_3, c0_3) = mac(t0, a0, b3, 0);
+    let (s1_3, c1_3) = mac(t1, a1, b3, c0_3);
+    let (s2_3, c2_3) = mac(t2, a2, b3, c1_3);
+    let (s3_3, c3_3) = mac(t3, a3, b3, c2_3);
+    let (s4_3, s5_3) = adc(t4, c3_3, 0);
+    let (r1_3, d1_3) = mac(s1_3, s0_3, 0x00000000ffffffff, s0_3);
+    let (r2_3, d2_3) = adc(s2_3, d1_3, 0);
+    let (r3_3, d3_3) = mac(s3_3, s0_3, 0xffffffff00000001, d2_3);
+    let (r4_3, d4_3) = adc(s4_3, d3_3, 0);
+    t0 = r1_3;
+    t1 = r2_3;
+    t2 = r3_3;
+    t3 = r4_3;
+    t4 = s5_3.wrappingAdd(d4_3);
+    return reduceOnce([t0, t1, t2, t3], t4, P256_P);
+}
+
+fn fpMul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => fpMontMul(a, b);
+fn fpSquare(a: [u64; 4]) -> [u64; 4] => fpMontMul(a, a);
 fn fpAdd(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => modAdd(a, b, P256_P);
 fn fpSub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] => modSub(a, b, P256_P);
-fn fpToMont(a: [u64; 4]) -> [u64; 4] => montMul(a, P256_R2P, P256_P, P256_P0);
-fn fpFromMont(a: [u64; 4]) -> [u64; 4] => montMul(a, [1, 0, 0, 0], P256_P, P256_P0);
+fn fpToMont(a: [u64; 4]) -> [u64; 4] => fpMontMul(a, P256_R2P);
+fn fpFromMont(a: [u64; 4]) -> [u64; 4] => fpMontMul(a, [1, 0, 0, 0]);
 /// 1 / a (0 for 0), by Fermat.
-fn fpInvert(a: [u64; 4]) -> [u64; 4] => montPow(a, P256_P_MINUS_2, P256_P, P256_P0, P256_ONE_P);
+fn fpInvert(a: [u64; 4]) -> [u64; 4] {
+    // `montPow` on `fpMontMul` (ADR 0006 §2.2, step 2). The exponent, p - 2, is public: its bits may choose.
+    var r = P256_ONE_P;
+    var limb: usize = 4;
+    while (limb > 0) {
+        limb -= 1;
+        var bit: u64 = 64;
+        while (bit > 0) {
+            bit -= 1;
+            r = fpMontMul(r, r);
+            if (((P256_P_MINUS_2[limb] >> bit) & 1) == 1) {
+                r = fpMontMul(r, a);
+            }
+        }
+    }
+    return r;
+}
 
 // ---- The scalars, modulo n ----
 

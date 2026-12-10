@@ -161,3 +161,50 @@ fn p256DerRefusals() -> Result<void, TestFailure> {
     let trailing = unhex("300602010102010100");
     return Check.isTrue(P256.signatureFromDer(trailing.view()).isNull(), "a trailing byte was taken");
 }
+
+/// A random element below p: four random limbs, drawn again until they are below p (p is above 2^256 - 2^224).
+fn randomBelowP(r: borrow mut FuzzRandom) -> [u64; 4] {
+    while (true) {
+        let x = [r.next(), r.next(), r.next(), r.next()];
+        if (lessMask(x, P256_P) != 0) {
+            return x;
+        }
+    }
+    return [0u64; 4];
+}
+
+@test
+fn p256FieldMultiplicationMatchesMontMul() -> Result<void, TestFailure> {
+    // fpMontMul, P-256's p written out (ADR 0006 §2.2, step 2), against the generic Montgomery multiplication:
+    // every pair of the edge values, then 10,000 random pairs and squares below p.
+    let pMinus1 = [0xfffffffffffffffeu64, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001];
+    let edges = [
+        [0u64, 0, 0, 0],
+        [1u64, 0, 0, 0],
+        [2u64, 0, 0, 0],
+        pMinus1,
+        [0xfffffffffffffffdu64, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001],
+        [0xffffffffffffffffu64, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff],
+        [0xffffffffffffffffu64, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffff00000000],
+        [0u64, 0, 0, 0xffffffff00000001],
+        [0xffffffffffffffffu64, 0x00000000ffffffff, 0, 0],
+        P256_R2P,
+        P256_ONE_P,
+    ];
+    for (i in 0..edges.length) {
+        for (j in 0..edges.length) {
+            Check.isTrue(
+                fpMontMul(edges[i], edges[j]) == montMul(edges[i], edges[j], P256_P, P256_P0),
+                "an edge pair",
+            )?;
+        }
+    }
+    var r = FuzzRandom.seeded(256);
+    for (n in 0..10000) {
+        let a = randomBelowP(mut r);
+        let b = randomBelowP(mut r);
+        Check.isTrue(fpMontMul(a, b) == montMul(a, b, P256_P, P256_P0), "a random pair")?;
+        Check.isTrue(fpMontMul(a, a) == montMul(a, a, P256_P, P256_P0), "a random square")?;
+    }
+    return Ok();
+}

@@ -35,7 +35,7 @@ DEFAULT = [
     "ceeF_chachaXor",
     # Four blocks at a time (ADR 0005 §2.2, step 7): their loops' counters only.
     "ceeF_chachaBlocks4",
-    "ceeF_quarterRound4",
+    "ceeF_xorBytes",
     "ceeF_aeadTag",
     "ceeM_12ConstantTime_equal",
     "ceeF_feMul",
@@ -79,6 +79,8 @@ DEFAULT = [
     "ceeM_9CtModulus_reduceWide",
     "ceeM_9CtModulus_power",
     "ceeM_9CtModulus_square",
+    "ceeM_9CtModulus_mulInto",
+    "ceeM_9CtModulus_squareInto",
     "ceeM_13RsaPrivateKey_half",
     "ceeM_13RsaPrivateKey_privateOperation",
     # The CRT recombination (ADR 0005 §2.2, step 2). The blinding pair's freshBlinding and takeBlinding are inlined
@@ -133,6 +135,10 @@ BRANCH_FREE = [
     "ceeF_mac",
     "ceeF_adc",
     "ceeF_sbb",
+    # P-256's field multiplication written out (ADR 0006 §2.2, step 2).
+    "ceeF_fpMontMul",
+    # P-384's field multiplication written out (ADR 0006 §2.2, step 2).
+    "ceeF_p384FpMontMul",
     "ceeF_reduceOnce",
     "ceeF_modAdd",
     "ceeF_modSub",
