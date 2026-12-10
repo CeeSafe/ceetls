@@ -106,114 +106,29 @@ struct CtModulus {
     /// a · b · R^-1 mod m, for a below R and b below m.
     fn mul(borrow this, a: borrow [u64; 128], b: borrow [u64; 128]) -> [u64; 128] {
         var out = [0u64; 128];
-        var t = [0u64; 256];
-        this.mulInto(a, b, mut out, mut t);
-        Secret.wipe(mut t);
+        this.mulInto(a, b, mut out);
         return out;
     }
 
-    /// `mul` into `out`'s first `size` limbs (the others are left as they are), with `t` as its working space: only
-    /// the limbs in use are zeroed, and nothing is wiped, so that an exponentiation wipes `t` once (ADR 0006 §2.2,
-    /// step 3). `out` may not be `a` or `b`.
-    fn mulInto(
-        borrow this,
-        a: borrow [u64; 128],
-        b: borrow [u64; 128],
-        out: borrow mut [u64; 128],
-        t: borrow mut [u64; 256],
-    ) {
+    /// `mul` into `out`'s first `size` limbs; the others are left as they are. lib/std's `Montgomery` (CeeSafe ADR
+    /// 0340): MULX and ADX on x86-64 where the CPU has them, columns on AArch64, its own code elsewhere. It wipes its
+    /// own working space.
+    fn mulInto(borrow this, a: borrow [u64; 128], b: borrow [u64; 128], out: borrow mut [u64; 128]) {
         let size = this.size;
-        for (k in 0..size + 2) {
-            t[k] = 0;
-        }
-        for (i in 0..size) {
-            var c: u64 = 0;
-            for (j in 0..size) {
-                let (lo, hi) = mac(t[j], a[j], b[i], c);
-                t[j] = lo;
-                c = hi;
-            }
-            let (s, c1) = adc(t[size], c, 0);
-            t[size] = s;
-            t[size + 1] = c1;
-            let q = t[0].wrappingMul(this.m0);
-            let (zero, h0) = mac(t[0], q, this.m[0], 0);
-            c = h0;
-            for (j in 1..size) {
-                let (lo, hi) = mac(t[j], q, this.m[j], c);
-                t[j - 1] = lo;
-                c = hi;
-            }
-            let (s2, c2) = adc(t[size], c, 0);
-            t[size - 1] = s2;
-            t[size] = t[size + 1].wrappingAdd(c2);
-        }
-        for (i in 0..size) {
-            out[i] = t[i];
-        }
-        ctReduceOnce(mut out, this.m, size, t[size]);
+        Montgomery.multiply(mut out[..size], a[..size], b[..size], this.m[..size], this.m0);
     }
 
-    /// a² · R^-1 mod m, for a below m: as `mul(a, a)`, with each cross product a[i]·a[j] computed once and doubled
-    /// (separated operand scanning: the square, then Montgomery reduction), about three quarters of the work.
+    /// a² · R^-1 mod m, for a below m.
     fn square(borrow this, a: borrow [u64; 128]) -> [u64; 128] {
         var out = [0u64; 128];
-        var t = [0u64; 256];
-        this.squareInto(a, mut out, mut t);
-        Secret.wipe(mut t);
+        this.squareInto(a, mut out);
         return out;
     }
 
-    /// `square` into `out`, with `t` as its working space, as `mulInto`. `out` may not be `a`.
-    fn squareInto(borrow this, a: borrow [u64; 128], out: borrow mut [u64; 128], t: borrow mut [u64; 256]) {
+    /// `square` into `out`, as `mulInto`.
+    fn squareInto(borrow this, a: borrow [u64; 128], out: borrow mut [u64; 128]) {
         let size = this.size;
-        for (k in 0..2 * size) {
-            t[k] = 0;
-        }
-        // The products a[i]·a[j] for i < j.
-        for (i in 0..size) {
-            var c: u64 = 0;
-            for (j in i + 1..size) {
-                let (lo, hi) = mac(t[i + j], a[i], a[j], c);
-                t[i + j] = lo;
-                c = hi;
-            }
-            t[i + size] = c;
-        }
-        // Doubled, then the squares a[i]² added on the diagonal. a² < R², so nothing carries out of the top limb.
-        var top: u64 = 0;
-        for (k in 0..2 * size) {
-            let v = t[k];
-            t[k] = (v << 1) | top;
-            top = v >> 63;
-        }
-        var carry: u64 = 0;
-        for (i in 0..size) {
-            let (square, squareHigh) = a[i].wideningMul(a[i]);
-            let (lo, c1) = adc(t[2 * i], square, carry);
-            let (hi, c2) = adc(t[2 * i + 1], squareHigh, c1);
-            t[2 * i] = lo;
-            t[2 * i + 1] = hi;
-            carry = c2;
-        }
-        // Montgomery reduction: the carry out of limb i + size goes into limb i + 1 + size, with the next row.
-        var over: u64 = 0;
-        for (i in 0..size) {
-            let q = t[i].wrappingMul(this.m0);
-            var c: u64 = 0;
-            for (j in 0..size) {
-                let (lo, hi) = mac(t[i + j], q, this.m[j], c);
-                t[i + j] = lo;
-                c = hi;
-            }
-            let (v, o) = adc(t[i + size], c, over);
-            t[i + size] = v;
-            over = o;
-        }
-        for (i in 0..size) {
-            out[i] = t[size + i];
-        }
-        ctReduceOnce(mut out, this.m, size, over);
+        Montgomery.square(mut out[..size], a[..size], this.m[..size], this.m0);
     }
 
     /// x·R mod m, for x below R.
@@ -273,20 +188,19 @@ struct CtModulus {
             table[i] = if (i % 2 == 0) this.square(table[i / 2]) else this.mul(table[i - 1], base);
         }
         // Five squarings from `acc` into `other` and back, ending in `other`; the multiplication takes it back to
-        // `acc`. One working space for all of them, wiped at the end (ADR 0006 §2.2, step 3).
+        // `acc`.
         var acc = table[0];
         var other = [0u64; 128];
-        var t = [0u64; 256];
         var chosen = [0u64; 128];
         let bits = 64 * limbs;
         var window = (bits + 4) / 5;
         while (window > 0) {
             window -= 1;
-            this.squareInto(acc, mut other, mut t);
-            this.squareInto(other, mut acc, mut t);
-            this.squareInto(acc, mut other, mut t);
-            this.squareInto(other, mut acc, mut t);
-            this.squareInto(acc, mut other, mut t);
+            this.squareInto(acc, mut other);
+            this.squareInto(other, mut acc);
+            this.squareInto(acc, mut other);
+            this.squareInto(other, mut acc);
+            this.squareInto(acc, mut other);
             // The window's five bits, from bit 5·window up; the positions are public, the bits are not.
             var digit: u64 = 0;
             for (k in 0..5usize) {
@@ -304,11 +218,10 @@ struct CtModulus {
                     chosen[j] = chosen[j] | (table[i][j] & mask);
                 }
             }
-            this.mulInto(other, chosen, mut acc, mut t);
+            this.mulInto(other, chosen, mut acc);
         }
         Secret.wipe(mut chosen);
         Secret.wipe(mut other);
-        Secret.wipe(mut t);
         Secret.wipe(mut table);
         return acc;
     }

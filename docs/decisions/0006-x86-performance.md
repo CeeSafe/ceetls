@@ -339,3 +339,15 @@ About 3 weeks, half of it in CeeSafe.
     ceetls PR #19's buffer changes, goes from 1,101 / 1,193 / 1,261 to 1,525 / 2,103 / 2,162 Mbit/s (1 stream, 4,
     4 reverse), against OpenSSL 3.0's 1,375 / 1,440 / 1,876, at 10.5 CPU s/GB against 13.7.
   - **Left of §2.5:** RSA-2048's server row (MULX and ADX, a CeeSafe proposal).
+- 2026-12-10: RSA's Montgomery arithmetic from lib/std (CeeSafe ADR 0340, released in ceesafec 0.95.77); ceetls
+  requires it. Every row of §2.5 is now within 2× of OpenSSL on both machines.
+  - **CeeSafe ADR 0340.** lib/std's `Montgomery.multiply` and `square` on limb slices; the runtime runs rows of MULX
+    products on two carry chains (ADCX, ADOX) on x86-64 CPUs with BMI2 and ADX, unrolled for 16, 24, 32, 48 and 64
+    limbs, and a column of products at a time on AArch64; lib/std's own CIOS code elsewhere and in the interpreter.
+  - **In ceetls.** `CtModulus.mulInto` and `squareInto`, and `RsaPublicKey.montMul`, call it; their loops, and the
+    working space `power` threaded through them, go. `tools/asm_scan.py` lists lib/std's own Montgomery code (its
+    branches are its loops' counters and the checks of lengths and m0); the runtime's kernels are covered by
+    CeeSafe's `montgomery_check.py` against Python's integers and by ADR 0340.
+  - **Measured** with this harness, before and after on the same compiler, RSA-2048 server handshakes a second:
+    hanan 577 → 967 (×1.68), the M1 685 → 946 (×1.38), against OpenSSL 3.6.4's 1,455 and 1,416: 1.50× behind on
+    both. Client handshakes ×1.27 on hanan (3,517 → 4,473) and ×1.21 on the M1 (4,081 → 4,948).
