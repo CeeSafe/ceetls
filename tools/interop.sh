@@ -88,15 +88,30 @@ echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -fallback_scsv 2>&
     || fail "TLS_FALLBACK_SCSV gets inappropriate_fallback"
 # s_client has -no_ems from OpenSSL 3.1 on; Ubuntu 24.04's 3.0 does not, and the unit tests and tlsfuzzer cover it.
 if "$OPENSSL" s_client -help 2>&1 | grep -q -- "-no_ems"; then
-    NO_EMS=$(echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -no_ems 2>&1)
-    echo "$NO_EMS" | grep -q "alert number 40" \
+    NO_EMS=$(echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -no_ems 2>&1 || true)  # it fails: refused
+    grep -q "alert number 40" <<< "$NO_EMS" \
         || { echo "$NO_EMS" | tail -20; fail "no extended master secret gets handshake_failure"; }
+    # ADR 0003 §2.8, amendment 1: a server with the extended master secret optional takes the client, with RFC
+    # 5246's master secret, and gives it nothing to resume (no session ID, no ticket).
+    EMS_PORT=$((PORT + 3))
+    "$ROOT/web/examples/https/out/https" "$CA" "$ROOT/tests/vectors/pem/a.pkcs8.key" "$EMS_PORT" --ems-optional \
+        >/dev/null &
+    EMS_SERVER=$!
+    sleep 2
+    for cipher in ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-ECDSA-AES256-GCM-SHA384 ECDHE-ECDSA-CHACHA20-POLY1305; do
+        OPTIONAL=$( (sleep 1; echo) | "$OPENSSL" s_client -connect "127.0.0.1:$EMS_PORT" -servername localhost \
+            -CAfile "$CA" -verify_return_error -tls1_2 -no_ems -cipher "$cipher" -sess_out "$WORK/noems" 2>&1 || true)
+        grep -q "Extended master secret: no" <<< "$OPTIONAL" && grep -q "Cipher is $cipher" <<< "$OPTIONAL" \
+            || { echo "$OPTIONAL" | tail -20; kill $EMS_SERVER; fail "$cipher without the extended master secret, when optional"; }
+        [ ! -s "$WORK/noems" ] || { kill $EMS_SERVER; fail "a session without the extended master secret is resumable"; }
+    done
+    kill $EMS_SERVER
 else
     echo "skipped: $("$OPENSSL" version) has no -no_ems"
 fi
 (sleep 1; echo R; sleep 1) | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -msg 2>&1 \
     | grep -q "warning no_renegotiation" || fail "renegotiation gets no_renegotiation"
-echo "TLS 1.2: every suite and signature, curl, resumption, and the refusals (fallback, no EMS, renegotiation)"
+echo "TLS 1.2: every suite and signature, curl, resumption, and the refusals (fallback, no EMS, renegotiation), and no EMS when optional"
 
 # ADR 0003 §2.6: a server that requires a client certificate from web_tls's test CA, in TLS 1.3 and 1.2.
 MTLS_PORT=$((PORT + 2))

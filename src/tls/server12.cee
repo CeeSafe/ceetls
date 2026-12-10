@@ -131,9 +131,12 @@ fn handleClientHello12(
     if (ch.offersSuite(SCSV_FALLBACK)) {
         return Err(TlsError.Alert(AlertDescription.InappropriateFallback));
     }
-    if (!ch.extendedMasterSecret) {
-        return Err(TlsError.Alert(AlertDescription.HandshakeFailure)); // RFC 7627 §5.3
+    // RFC 7627 §5.3. Without it, when the configuration allows (ADR 0003 §2.8, amendment 1): RFC 5246's master
+    // secret, and no resumption either way, which is what makes a triple handshake (renegotiation is refused).
+    if (!ch.extendedMasterSecret && c.requireEms) {
+        return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
     }
+    s.ems12 = ch.extendedMasterSecret;
     if (!ch.uncompressedPoints) {
         return Err(TlsError.Alert(AlertDescription.IllegalParameter));
     }
@@ -149,11 +152,11 @@ fn handleClientHello12(
         return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
     }
     s.tls12 = true;
-    s.issueTicket12 = ch.hasSessionTicket && c.ticketCount > 0;
+    s.issueTicket12 = ch.hasSessionTicket && c.ticketCount > 0 && s.ems12;
 
     // A ticket: one that opens, is still valid, and names the SNI name and a suite the client offers.
     var resumed: TicketState? = null;
-    if (ch.hasSessionTicket && ch.sessionTicket.length > 0) {
+    if (s.ems12 && ch.hasSessionTicket && ch.sessionTicket.length > 0) {
         let state = memory(ticketOf(c, ch.sessionTicket.view()))?;
         match (state) {
             Some(t) => {
@@ -236,8 +239,10 @@ fn handleClientHello12(
         memory(w.u16(1))?;
         memory(w.u8(0))?;
     }
-    memory(w.u16(EXT_EXTENDED_MASTER_SECRET))?;
-    memory(w.u16(0))?;
+    if (s.ems12) {
+        memory(w.u16(EXT_EXTENDED_MASTER_SECRET))?;
+        memory(w.u16(0))?;
+    }
     if (ch.hasPointFormats) {
         // The formats the server parses, when the client sent its own (RFC 8422 §5.2): uncompressed only.
         memory(w.u16(EXT_EC_POINT_FORMATS))?;
@@ -551,7 +556,12 @@ fn handleClientKeyExchange12(s: borrow mut ServerConnection, message: Slice<u8>)
     Secret.wipe(mut s.ephemeral);
     hash12(s, message)?;
     let sessionHash = s.transcript.current();
-    s.master12 = masterSecret12(s.sha384, shared[..], sessionHash.view());
+    s.master12 = if (s.ems12) {
+        masterSecret12(s.sha384, shared[..], sessionHash.view())
+    } else {
+        let (client, server) = (s.clientRandom, s.serverRandom);
+        legacyMasterSecret12(s.sha384, shared[..], client[..], server[..])
+    };
     Secret.wipe(mut shared);
     if (s.config.get().keyLogging) {
         let random = s.clientRandom;

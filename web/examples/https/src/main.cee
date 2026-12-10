@@ -101,11 +101,11 @@ async fn serve(app: App<Site>, listener: borrow Listener, config: TlsConfig) -> 
 
 fn main() {
     let certPath = Process.argument(1) ?? {
-        Console.writeLine("usage: https cert.pem key.pem [port [client-roots.pem]]");
+        Console.writeLine("usage: https cert.pem key.pem [port [client-roots.pem | --ems-optional]]");
         Process.exit(2);
     };
     let keyPath = Process.argument(2) ?? {
-        Console.writeLine("usage: https cert.pem key.pem [port [client-roots.pem]]");
+        Console.writeLine("usage: https cert.pem key.pem [port [client-roots.pem | --ems-optional]]");
         Process.exit(2);
     };
     let port: u16 = match (Process.argument(3)) {
@@ -119,8 +119,15 @@ fn main() {
             Process.exit(1);
         }
     };
-    // A fourth argument: the roots a client's required certificate must reach (mTLS).
+    // A fourth argument: the roots a client's required certificate must reach (mTLS); or --ems-optional, which takes
+    // TLS 1.2 clients without the extended master secret (ADR 0003 §2.8, amendment 1; tools/interop.sh).
     match (Process.argument(4)) {
+        Some(arg) if (arg == "--ems-optional") => {
+            if (config.setRequireExtendedMasterSecret(false).isErr()) {
+                Console.writeLine("https: --ems-optional");
+                Process.exit(1);
+            }
+        }
         Some(roots) => {
             if (config.requireClientCertificates(fileBytes(roots).view()).isErr()) {
                 Console.writeLine("https: the client roots were refused");

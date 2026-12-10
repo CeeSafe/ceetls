@@ -93,6 +93,19 @@ fn masterSecret12(sha384: bool, preMaster: Slice<u8>, sessionHash: Slice<u8>) ->
     return m;
 }
 
+/// RFC 5246 §8.1's master secret: PRF(pre-master secret, "master secret", ClientHello.random ‖ ServerHello.random).
+/// Only for a server's client that does not offer the extended master secret, when its configuration allows that.
+fn legacyMasterSecret12(
+    sha384: bool,
+    preMaster: Slice<u8>,
+    clientRandom: Slice<u8>,
+    serverRandom: Slice<u8>,
+) -> [u8; 48] {
+    var m = [0u8; 48];
+    prf12(sha384, preMaster, "master secret", clientRandom, serverRandom, mut m[..]);
+    return m;
+}
+
 /// Finished's verify_data (RFC 5246 §7.4.9): 12 bytes of PRF(master secret, "client finished" or "server finished",
 /// the transcript's hash).
 fn finished12(sha384: bool, master: Slice<u8>, client: bool, transcriptHash: Slice<u8>) -> [u8; 12] {

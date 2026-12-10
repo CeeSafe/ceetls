@@ -122,6 +122,8 @@ public struct ServerConnection {
     ephemeral: [u8; 32];
     ephemeralGroup: u16;
     issueTicket12: bool;
+    /// The TLS 1.2 client offered the extended master secret (RFC 7627); without it, RFC 5246's master secret.
+    ems12: bool;
     messages12: Vector<u8>;   // the handshake's messages, for a client's TLS 1.2 CertificateVerify
     quic: QuicState;          // QUIC's mode (quic.cee), off over TCP
     earlyContext: Vector<u8>; // QUIC's early data context, which a 0-RTT ticket must have been issued with
@@ -189,6 +191,7 @@ public struct ServerConnection {
             ephemeral: [0u8; 32],
             ephemeralGroup: 0,
             issueTicket12: false,
+            ems12: true,
             messages12: Vector<u8>.create(),
             quic: QuicState.off(),
             earlyContext: Vector<u8>.create(),
