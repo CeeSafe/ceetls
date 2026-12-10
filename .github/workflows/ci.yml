@@ -10,9 +10,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A newer push cancels the run before it, on a pull request and on main: each merge starts the interpreted shards,
+# some 5 runner-hours, and only main's newest commit needs them. A run started by hand is never cancelled.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
   # The release stage 4b needs: lib/std's AES block cipher (CeeSafe ADR 0329), for QUIC's header protection.
@@ -73,6 +75,8 @@ jobs:
   # A sweep's run that panics out of memory ends in abort(), some 40,000 times in the core sweep. Ubuntu's runners
   # pipe each abort to systemd-coredump (a pipe ignores `ulimit -c 0`), which made the core sweep run past 2 hours;
   # with the plain core pattern below it takes 5 minutes, as on macOS. Cores are not kept.
+  # On a pull request only Linux's: macOS's sweep holds a macOS runner some 35 minutes, and pull requests waited
+  # for one (or GitHub cancelled the job unstarted). macOS's sweep runs on main and by hand.
   sweep:
     name: sweep (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -80,7 +84,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-24.04"]') || fromJSON('["ubuntu-24.04", "macos-15"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install ceesafec
