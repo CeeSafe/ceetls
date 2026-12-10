@@ -1,0 +1,41 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceetls"
+source = "path+.."
+
+[[package]]
+name = "ceetls_quic"
+source = "path+../quic"
+
+[[package]]
+name = "ceetls_web"
+source = "path+../web"
+
+[[package]]
+name = "nghttp3"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "ca0a13fec248bbe192f0b61b930c8b8259175eed"
+dir = "nghttp3"
+hash = "sha256:84c6229dc30c2860b16d0674ecbd9f857923d6d6aa47156400de9fbfdc17ef11"
+
+[[package]]
+name = "web_core"
+source = "git+https://github.com/CeeSafe/CeeSafe.Web.git"
+commit = "63dbf262a6bf40f773b195371c62fbba88f7dd43"
+dir = "packages/web_core"
+hash = "sha256:ab385a247f9bb9bc981c642e71eb314f2809aaa9331ec053eecbf4b408c3e451"
+
+[[package]]
+name = "web_http"
+source = "git+https://github.com/CeeSafe/CeeSafe.Web.git"
+commit = "63dbf262a6bf40f773b195371c62fbba88f7dd43"
+dir = "packages/web_http"
+hash = "sha256:78ed9ee06ffcebba4366ac7bf23c17da492bb561da99844dce002ac0756e6e2a"
+
+[[package]]
+name = "web_transport"
+source = "git+https://github.com/CeeSafe/CeeSafe.Web.git"
+commit = "63dbf262a6bf40f773b195371c62fbba88f7dd43"
+dir = "packages/web_transport"
+hash = "sha256:57e84fb11a709f2da105b0f2fbcb6cc4e53d44e82ac92ba51d7c263df792b29a"

@@ -22,6 +22,8 @@ CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
     ngtcp2's crypto backend in place of OpenSSL. `web_quic`'s tests pass on it.
   - Interop: ngtcp2's own client and server, curl's HTTP/3, public servers, and the quic-interop-runner against
     five clients ([docs/quic-interop-runner.md](docs/quic-interop-runner.md)).
+  - HTTP/3 through `ceetls_http3` (in `http3/`): `web_http3` on `ceetls_quic`, its sources unchanged but for the
+    import, and its tests passing ([ADR 0004 §7](docs/decisions/0004-stage-4-quic-and-dtls.md)).
 
 The plans are in [docs/decisions](docs/decisions): [0001](docs/decisions/0001-plan-and-stage-1.md) (the plan and
 stage 1), [0002](docs/decisions/0002-stage-2-tls13-server.md), [0003](docs/decisions/0003-stage-3-parity-with-web-tls.md)
@@ -77,7 +79,7 @@ instead and importing it in place of `web_tls`. `quicContext` and `opensslVersio
 
 `ceesafec` 0.95.77 or later, for its carrying add, value barrier and whole product (CeeSafe ADRs 0332, 0324 and
 0336), and lib/std's ChaCha20-Poly1305 (CeeSafe ADR 0339) and Montgomery multiplication (CeeSafe ADR 0340), which
-ceetls uses in place of its own. `ceetls_dtls` and `ceetls_quic` are checked and tested in their own directories, as `ceetls_web` is.
+ceetls uses in place of its own. `ceetls_dtls`, `ceetls_quic` and `ceetls_http3` are checked and tested in their own directories, as `ceetls_web` is.
 
 ## Licence
 

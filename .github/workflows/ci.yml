@@ -50,7 +50,7 @@ jobs:
           # The TLS timing targets, checked with the package's sources as one package.
           ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee src/x509/*.cee tools/timing_tls.cee
           ceesafec fmt --check tools/timing_tls.cee
-          for p in tools/differential tools/timing tools/limbo tools/client_interop tools/dtls_interop web web/examples/https dtls quic quic/examples/probe; do
+          for p in tools/differential tools/timing tools/limbo tools/client_interop tools/dtls_interop web web/examples/https dtls quic quic/examples/probe http3; do
             (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
           done
       - name: Tests, compiled
@@ -64,6 +64,10 @@ jobs:
           cd quic
           ceesafec fmt --check tests
           ceesafec test --deny-warnings --timeout 300
+      - name: ceetls_http3, web_http3's tests, and its sources against web_http3's (ADR 0004 §7)
+        run: |
+          python3 -I tools/http3_sync.py
+          cd http3 && ceesafec test --deny-warnings --timeout 300
 
   # The allocation sweeps, in a job of their own so that a slow sweep cannot keep the packages' tests from running.
   # A sweep's run that panics out of memory ends in abort(), some 40,000 times in the core sweep. Ubuntu's runners
