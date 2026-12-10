@@ -9,7 +9,7 @@ polls = true                   # ADR 0190: `App.run`'s bound sees a request that
 [dependencies]
 ceetls = { path = "../../.." }
 ceetls_web = { path = "../.." }
-httpserver = { git = "https://github.com/CeeSafe/httpserver.git", rev = "9f53834" }
-web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "ceb684c", dir = "packages/web_core" }
-web_transport = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "ceb684c", dir = "packages/web_transport" }
-web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "ceb684c", dir = "packages/web_http" }
+httpserver = { git = "https://github.com/CeeSafe/httpserver.git", rev = "af5b8ed" }
+web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_core" }
+web_transport = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_transport" }
+web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_http" }
