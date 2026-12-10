@@ -89,7 +89,7 @@ echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -fallback_scsv 2>&
 # s_client has -no_ems from OpenSSL 3.1 on; Ubuntu 24.04's 3.0 does not, and the unit tests and tlsfuzzer cover it.
 if "$OPENSSL" s_client -help 2>&1 | grep -q -- "-no_ems"; then
     NO_EMS=$(echo | "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -tls1_2 -no_ems 2>&1 || true)  # it fails: refused
-    grep -q "alert number 40" <<< "$NO_EMS" \
+    echo "$NO_EMS" | grep -q "alert number 40" \
         || { echo "$NO_EMS" | tail -20; fail "no extended master secret gets handshake_failure"; }
     # ADR 0003 §2.8, amendment 1: a server with the extended master secret optional takes the client, with RFC
     # 5246's master secret, and gives it nothing to resume (no session ID, no ticket).
@@ -101,7 +101,7 @@ if "$OPENSSL" s_client -help 2>&1 | grep -q -- "-no_ems"; then
     for cipher in ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-ECDSA-AES256-GCM-SHA384 ECDHE-ECDSA-CHACHA20-POLY1305; do
         OPTIONAL=$( (sleep 1; echo) | "$OPENSSL" s_client -connect "127.0.0.1:$EMS_PORT" -servername localhost \
             -CAfile "$CA" -verify_return_error -tls1_2 -no_ems -cipher "$cipher" -sess_out "$WORK/noems" 2>&1 || true)
-        grep -q "Extended master secret: no" <<< "$OPTIONAL" && grep -q "Cipher is $cipher" <<< "$OPTIONAL" \
+        echo "$OPTIONAL" | grep -q "Extended master secret: no" && echo "$OPTIONAL" | grep -q "Cipher is $cipher" \
             || { echo "$OPTIONAL" | tail -20; kill $EMS_SERVER; fail "$cipher without the extended master secret, when optional"; }
         [ ! -s "$WORK/noems" ] || { kill $EMS_SERVER; fail "a session without the extended master secret is resumable"; }
     done
