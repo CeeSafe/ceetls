@@ -305,36 +305,8 @@ public struct RsaPublicKey {
     /// a · b · 2^-(64·size) mod n (CIOS), for a and b below n.
     fn montMul(borrow this, a: borrow [u64; 128], b: borrow [u64; 128]) -> [u64; 128] {
         let size = this.size;
-        var t = [0u64; 130];
-        for (i in 0..size) {
-            var c: u64 = 0;
-            for (j in 0..size) {
-                let (lo, hi) = mac(t[j], a[j], b[i], c);
-                t[j] = lo;
-                c = hi;
-            }
-            let (s, c1) = adc(t[size], c, 0);
-            t[size] = s;
-            t[size + 1] = c1;
-            let q = t[0].wrappingMul(this.n0);
-            let (zero, h0) = mac(t[0], q, this.n[0], 0);
-            c = h0;
-            for (j in 1..size) {
-                let (lo, hi) = mac(t[j], q, this.n[j], c);
-                t[j - 1] = lo;
-                c = hi;
-            }
-            let (s2, c2) = adc(t[size], c, 0);
-            t[size - 1] = s2;
-            t[size] = t[size + 1].wrappingAdd(c2);
-        }
         var r = [0u64; 128];
-        for (i in 0..size) {
-            r[i] = t[i];
-        }
-        if (t[size] != 0 || !bigLess(r, this.n, size)) {
-            let _ = bigSubtract(mut r, this.n, size);
-        }
+        Montgomery.multiply(mut r[..size], a[..size], b[..size], this.n[..size], this.n0);
         return r;
     }
 

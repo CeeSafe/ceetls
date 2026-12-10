@@ -80,6 +80,13 @@ DEFAULT = [
     "ceeM_9CtModulus_square",
     "ceeM_9CtModulus_mulInto",
     "ceeM_9CtModulus_squareInto",
+    # lib/std's Montgomery (CeeSafe ADR 0340), which mulInto, squareInto and RsaPublicKey.montMul call: its own code,
+    # whose loops run over the limb count, and the checks of the lengths and m0 (public). The runtime's MULX/ADX and
+    # column kernels are not in main.c; CeeSafe's tools/montgomery_check.py and ADR 0340 cover them.
+    "ceeM_10Montgomery_multiply",
+    "ceeM_10Montgomery_square",
+    "ceeF_montgomeryMultiply",
+    "ceeF_montgomeryCheck",
     "ceeM_13RsaPrivateKey_half",
     "ceeM_13RsaPrivateKey_privateOperation",
     # The CRT recombination (ADR 0005 §2.2, step 2). The blinding pair's freshBlinding and takeBlinding are inlined
