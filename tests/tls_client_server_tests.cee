@@ -389,3 +389,45 @@ fn outputTakenInPieces() -> Result<void, TestFailure> {
     }
     return Check.equalBytes(got.view(), data.view());
 }
+
+@test
+fn inputTakenAcrossCompactions() -> Result<void, TestFailure> {
+    // 300,000 bytes each way, fed 5,000 bytes at a time: records straddle the feeds, and the input is moved down past
+    // INPUT_COMPACT_AT with part of a record still in it (ADR 0005 §2.2, step 1).
+    let client = Arc.create(webClientConfig()!)!;
+    var p = pairOf(client, "localhost", null, webServer(webServerPem(), webServerKey())!)!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    let data = pattern(300000);
+    if (p.server.write(data.view()).isErr() || p.client.write(data.view()).isErr()) {
+        return Check.fail("a side could not write");
+    }
+    var piece = [0u8; 5000];
+    var read = [0u8; 4096];
+    var toClient = Vector<u8>.create();
+    var toServer = Vector<u8>.create();
+    while (p.server.pendingOutput() > 0 || p.client.pendingOutput() > 0) {
+        if (p.server.pendingOutput() > 0) {
+            let n = p.server.takeOutput(mut piece[..]);
+            Check.isTrue(p.client.feed(piece[..n]).isOk(), "the client took the bytes")?;
+        }
+        if (p.client.pendingOutput() > 0) {
+            let n = p.client.takeOutput(mut piece[..]);
+            Check.isTrue(p.server.feed(piece[..n]).isOk(), "the server took the bytes")?;
+        }
+        let m = p.client.read(mut read[..]);
+        toClient.extend(read[..m])!;
+        let k = p.server.read(mut read[..]);
+        toServer.extend(read[..k])!;
+    }
+    while (true) {
+        let m = p.client.read(mut read[..]);
+        toClient.extend(read[..m])!;
+        let k = p.server.read(mut read[..]);
+        toServer.extend(read[..k])!;
+        if (m == 0 && k == 0) {
+            break;
+        }
+    }
+    Check.equalBytes(toClient.view(), data.view())?;
+    return Check.equalBytes(toServer.view(), data.view());
+}

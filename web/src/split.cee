@@ -5,6 +5,17 @@
 import ceetls;
 import web_core;
 
+/// What `read` first takes from the stream at once: one record's ciphertext at most.
+const SPLIT_READ_FIRST: usize = 16640 + 5;
+/// The most `read` takes at once. The buffer doubles toward it only when a read fills it, so a busy connection reads a
+/// few records per system call and a quiet one keeps one record's buffer.
+const SPLIT_READ_BYTES: usize = 64 * 1024;
+/// The most `flush` takes from the connection at once. Below it, everything the connection has goes in one write, so
+/// the connection's output empties rather than being moved down.
+const SPLIT_WRITE_BYTES: usize = 256 * 1024;
+/// The largest write buffer kept between flushes; a larger one is let go once its flush is done.
+const SPLIT_WRITE_KEPT: usize = 128 * 1024;
+
 /// What the two halves share: the connection, and whether a write failed or was cut off.
 struct SplitEngine {
     engine: Engine;
@@ -15,6 +26,10 @@ struct SplitEngine {
     /// A flush holds the turn: it takes everything the connection has, a reply the reader owes with it, so the reader
     /// does not wait for the turn.
     flushing: bool;
+    /// The reader's buffer for the stream, kept between reads (out of the cell while a read waits).
+    inbound: Vector<u8>;
+    /// The writer's buffer for the stream, kept between flushes (out of the cell while a flush writes).
+    outbound: Vector<u8>;
 }
 
 /// A TLS connection split for reading and writing at once (`TlsTransport.split`). `read` and `write` take shared
@@ -37,6 +52,8 @@ public struct TlsSplit {
             poisoned: false,
             writing: false,
             flushing: false,
+            inbound: Vector<u8>.create(),
+            outbound: Vector<u8>.create(),
         };
         return Ok(
             TlsSplit { stream: stream, shared: RefCell<SplitEngine>.create(e), turn: turn, negotiated: negotiated },
@@ -52,9 +69,9 @@ public struct TlsSplit {
         if (buffer.length == 0) {
             return Err(NetError.LimitExceeded);
         }
-        var chunk = [0u8; 16645]; // one record's ciphertext at most
         loop {
             var owed = false;
+            var chunk = Vector<u8>.create();
             {
                 var guard = this.shared.write();
                 let e = guard.data();
@@ -67,11 +84,15 @@ public struct TlsSplit {
                 }
                 // A reply the protocol owes (a key update), unless a flush under way takes it.
                 owed = !e.flushing && enginePending(e.engine) > 0;
+                chunk = replace(mut e.inbound, Vector<u8>.create());
+            }
+            if (chunk.length == 0 && chunk.resize(SPLIT_READ_FIRST, 0).isErr()) {
+                return Err(NetError.OutOfMemory);
             }
             if (owed) {
                 await this.flush()?;
             }
-            let n = match (await this.stream.read(mut chunk[..])) {
+            let n = match (await this.stream.read(mut chunk.viewMut())) {
                 Ok(n) => n,
                 Err(e) => { return Err(NetErrors.fromAsync(e)); }
             };
@@ -82,12 +103,19 @@ public struct TlsSplit {
             {
                 var guard = this.shared.write();
                 let e = guard.data();
-                match (engineFeed(mut e.engine, chunk[..n])) {
+                match (engineFeed(mut e.engine, chunk.view()[..n])) {
                     Ok(_) => {}
                     Err(err) => { failed = Some(err); }
                 }
                 let (_, closed) = engineEvents(mut e.engine);
                 e.peerClosed = closed || e.peerClosed;
+                // Filled: the stream has more than the buffer takes, so the next read takes twice as much (a
+                // larger buffer that cannot be had leaves this one as it is).
+                if (n == chunk.length && chunk.length < SPLIT_READ_BYTES) {
+                    let larger = if (chunk.length * 2 < SPLIT_READ_BYTES) chunk.length * 2 else SPLIT_READ_BYTES;
+                    let _ = chunk.resize(larger, 0);
+                }
+                e.inbound = chunk;
             }
             match (failed) {
                 Some(err) => {
@@ -138,9 +166,15 @@ public struct TlsSplit {
         return result;
     }
 
-    /// `flush`'s writes, the turn held.
+    /// `flush`'s writes, the turn held: everything the connection has in one take and one write, up to
+    /// SPLIT_WRITE_BYTES at a time.
     async fn flushHeld(borrow this) -> Result<void, NetError> {
-        var out = [0u8; 16384];
+        var out = Vector<u8>.create();
+        {
+            var guard = this.shared.write();
+            let e = guard.data();
+            out = replace(mut e.outbound, Vector<u8>.create());
+        }
         loop {
             var n: usize = 0;
             {
@@ -152,15 +186,21 @@ public struct TlsSplit {
                 if (e.poisoned) {
                     return Err(NetError.Closed);
                 }
-                n = engineTake(mut e.engine, mut out[..]);
-                if (n > 0) {
-                    e.writing = true;
+                let pending = enginePending(e.engine);
+                if (pending == 0) {
+                    if (out.length <= SPLIT_WRITE_KEPT) {
+                        e.outbound = out;
+                    }
+                    return Ok();
                 }
+                let want = if (pending < SPLIT_WRITE_BYTES) pending else SPLIT_WRITE_BYTES;
+                if (out.length < want && out.resize(want, 0).isErr()) {
+                    return Err(NetError.OutOfMemory); // nothing taken: the records wait for the next flush
+                }
+                n = engineTake(mut e.engine, mut out.viewMut()[..want]);
+                e.writing = true;
             }
-            if (n == 0) {
-                return Ok();
-            }
-            match (await this.stream.write(out[..n])) {
+            match (await this.stream.write(out.view()[..n])) {
                 Ok() => {}
                 Err(err) => {
                     var guard = this.shared.write();
