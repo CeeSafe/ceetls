@@ -293,7 +293,7 @@ About 3 weeks, half of it in CeeSafe.
   - **Tests.** 826 compiled; web 23, dtls 2, quic 31; every package CI checks passes `ceesafec check`.
   - **Constant time.** BRANCH_FREE's 19 functions have no conditional branch on Apple clang and gcc-16.
 - 2026-12-10: the full run (§3), on ceetls main c43bb4d with ceesafec 0.95.74, on both machines; recorded in
-  `docs/benchmark.md`, "The latest run". hanan's raw results are in `/root/ceetls-ci/bench/run-x86-074.json`.
+  `docs/benchmark.md`, "The full run after ADR 0006's first steps". hanan's raw results are in `/root/ceetls-ci/bench/run-x86-074.json`.
   - **Against §2.5's targets (OpenSSL 3.6.4 ÷ 2), on x86-64:**
 
     | Row | Before | Target | Now | Met |
@@ -351,3 +351,19 @@ About 3 weeks, half of it in CeeSafe.
   - **Measured** with this harness, before and after on the same compiler, RSA-2048 server handshakes a second:
     hanan 577 → 967 (×1.68), the M1 685 → 946 (×1.38), against OpenSSL 3.6.4's 1,455 and 1,416: 1.50× behind on
     both. Client handshakes ×1.27 on hanan (3,517 → 4,473) and ×1.21 on the M1 (4,081 → 4,948).
+- 2026-12-10: the latest run, ceetls and OpenSSL only, on ceetls main d829cce with ceesafec 0.95.77, on both
+  machines. It is recorded in `docs/benchmark.md` as "The latest run". hanan's raw results are in
+  `/root/ceetls-ci/bench/run2-x86-077.json`.
+  - **Against §2.5's targets (OpenSSL 3.6.4 ÷ 2), on x86-64:**
+
+    | Row | Full run | Target | Now | Met |
+    |---|---|---|---|---|
+    | P-256 client | 1,501 | 1,462 | 1,560 | yes (1.87×) |
+    | RSA-2048 server | 617 | 726 | 966 | yes (1.50×) |
+    | Resumed | 5,618 / 5,536 | met | 6,544 / 6,451 | yes (0.97× / 0.94×) |
+    | AES-128-GCM | 2,723 / 2,329 | 1,682 / 1,730 | 3,029 / 2,551 | yes (1.11× / 1.36×) |
+    | ChaCha20-Poly1305 | 521 / 504 | 902 / 915 | 1,230 / 1,135 | yes (1.47× / 1.61×) |
+
+  - **On the M1**, every row is within 1.6×. The RSA-2048 server is at 1.50× (967 against 1,452) and
+    ChaCha20-Poly1305 at 1.58× / 1.57×.
+  - **So §2.5's "done when" is met** on both machines.
