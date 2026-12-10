@@ -292,3 +292,18 @@ About 3 weeks, half of it in CeeSafe.
     entry above.
   - **Tests.** 826 compiled; web 23, dtls 2, quic 31; every package CI checks passes `ceesafec check`.
   - **Constant time.** BRANCH_FREE's 19 functions have no conditional branch on Apple clang and gcc-16.
+- 2026-12-10: C3 and C1's second half released in ceesafec 0.95.75 (CeeSafe 6b10fb6c, tag v0.95.75), on 0.95.74;
+  ceetls's CI moves to it. Neither needs a change here: both are in the runtime.
+  - **C3, CeeSafe ADR 0337.** `Sha256` compresses on the SHA extensions (x86-64) and SHA2 (AArch64) where the CPU
+    has them. Measured with this harness, A/B against 0.95.74: resumption ×1.29 / ×1.29 on the M1 and ×1.17 /
+    ×1.17 on hanan; P-256 handshakes ×1.10 / ×1.24 and ×1.04 / ×1.12; RSA ×1.17 / ×1.03 and ×1.10 / ×1.02.
+  - **C1's second half, CeeSafe ADR 0338.** GHASH folds eight blocks per reduction, with three carry-less
+    multiplications each (Karatsuba). On AArch64 seal and open run CTR and GHASH in one pass. On x86-64 one pass
+    was no faster in C, so they keep two. On Zen 2 GHASH had been 45% of the AES-GCM run, the CTR pass 34%.
+    Measured with this harness, A/B against 0.95.74: AES-128-GCM ×1.63 / ×1.53 on the M1 (5,899 / 4,803 MB/s) and
+    ×1.12 / ×1.10 on hanan (3,028 / 2,556 MB/s); AES-256-GCM ×1.56 / ×1.48 and ×1.10 / ×1.09.
+  - **C4 dropped.** Inlining every `ByteOrder` call in the harness's C (54 calls) gave ×1.04 on ChaCha20-Poly1305
+    and nothing on AES-GCM or resumption on hanan: steps 1 and 4 had already taken `readLE` out of the hot loops.
+  - **What is left on x86-64 AES-GCM.** The padding scan, which reads the whole record in constant time, is 9% of
+    the receive run. Scanning from the end would leak the padding's length by timing; that is the owner's call,
+    and it is unchanged.
