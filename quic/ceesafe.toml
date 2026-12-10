@@ -2,7 +2,7 @@
 name = "ceetls_quic"
 version = "0.1.0"
 kind = "library"
-ceesafec = ">=0.95.74"
+ceesafec = ">=0.95.76"
 tests = ["tests"]
 # The C below is ngtcp2's glue: this package's claim that its exports and its shim keep CeeSafe's rules (ADR 0004
 # §2.4), as web_quic's is for its own.

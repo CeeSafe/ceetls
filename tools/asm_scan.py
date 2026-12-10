@@ -36,7 +36,6 @@ DEFAULT = [
     # Four blocks at a time (ADR 0005 §2.2, step 7): their loops' counters only.
     "ceeF_chachaBlocks4",
     "ceeF_xorBytes",
-    "ceeF_aeadTag",
     "ceeM_12ConstantTime_equal",
     "ceeF_feMul",
     "ceeF_feSwap",
