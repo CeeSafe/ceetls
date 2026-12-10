@@ -2,7 +2,7 @@
 name = "ceetls_dtls"
 version = "0.1.0"
 kind = "library"
-ceesafec = ">=0.95.76"
+ceesafec = ">=0.95.77"
 tests = ["tests"]
 
 [dependencies]

@@ -75,8 +75,9 @@ instead and importing it in place of `web_tls`. `quicContext` and `opensslVersio
 (ADR 0003 §2.1). In a server of your own, pass `TlsAcceptor.create(TlsConfig.server(chainPem, keyPem)?)` to
 `app.run` in place of `PlainAcceptor {}`. The interop run of ADR 0002 §3 is `tools/interop.sh` (OpenSSL 3, curl and h2load).
 
-`ceesafec` 0.95.76 or later, for its carrying add, value barrier and whole product (CeeSafe ADRs 0332, 0324 and
-0336) and lib/std's ChaCha20-Poly1305 (CeeSafe ADR 0339), which ceetls uses in place of its own. `ceetls_dtls` and `ceetls_quic` are checked and tested in their own directories, as `ceetls_web` is.
+`ceesafec` 0.95.77 or later, for its carrying add, value barrier and whole product (CeeSafe ADRs 0332, 0324 and
+0336), and lib/std's ChaCha20-Poly1305 (CeeSafe ADR 0339) and Montgomery multiplication (CeeSafe ADR 0340), which
+ceetls uses in place of its own. `ceetls_dtls` and `ceetls_quic` are checked and tested in their own directories, as `ceetls_web` is.
 
 ## Licence
 
