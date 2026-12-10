@@ -16,4 +16,4 @@ include-dirs = ["upstream/config", "upstream/lib/includes", "upstream/crypto/inc
 [dependencies]
 ceetls = { path = ".." }
 ceetls_web = { path = "../web" }
-web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "ceb684c", dir = "packages/web_core" }
+web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_core" }
