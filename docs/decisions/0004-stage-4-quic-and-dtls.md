@@ -1,6 +1,6 @@
 # ADR 0004 — Stage 4: QUIC's TLS and DTLS 1.2
 
-**Status:** accepted 2026-12-07 (the owner: "I accept the ADR as written"): §4's five answers as recommended. Proposed the same day. **Builds on:** ADR 0001 (the plan), ADR 0002 (the TLS 1.3 server) and ADR 0003
+**Status:** accepted 2026-12-07 (the owner: "I accept the ADR as written"): §4's five answers as recommended. Proposed the same day. Amended 2026-12-10 (§7): HTTP/3 on `ceetls_quic`, at the owner's word. **Builds on:** ADR 0001 (the plan), ADR 0002 (the TLS 1.3 server) and ADR 0003
 (parity with `web_tls`; 3b, TLS 1.2, is PR #4). **Scope:** this repository. CeeSafe.Web and CeeSafeLibs do not
 change in this stage (§2.1); one addition to CeeSafe's lib/std is asked for (§2.5, §4 question 2).
 
@@ -412,3 +412,33 @@ On TLS 1.2's handshake, which PR #4 adds:
     quic-go and picoquic (path validation, which ngtcp2's own server fails with them too) and quiche's
     multiplexing (its client ran out of file descriptors).
   - With this, §3's QUIC interop is done: ngtcp2's client and server, curl, the public servers, and the runner.
+
+## 7. Amendment 1: HTTP/3 on ceetls_quic (`ceetls_http3`), 2026-12-10
+
+The owner, 2026-12-10: "We need ceetls_quic route for HTTP/3." cee-proxy, moving its TCP TLS to `ceetls_web`, had
+to keep HTTP/3 on OpenSSL: `web_http3` depends on `web_quic`.
+
+- **The facts.** `web_http3` (CeeSafe.Web 63dbf26, 1 641 lines and 6 test files) reaches QUIC only through
+  `web_quic`'s API: `QuicServer.serve`, `QuicLink`, `QuicEvent`, `QuicApplication`, and an `H3Streams` interface
+  of its own over them. It never makes a `QuicTls`; its caller hands it one. `ceetls_quic` has that API (§2.4,
+  §4 question 3's copy): its `server.cee` and `hq.cee` are `web_quic`'s, and `connection.cee` differs only in how
+  a `QuicTls` is made. `web_http3` compiled against `ceetls_quic`, with `import web_quic;` changed to
+  `import ceetls_quic;` and nothing else, passes all 16 of its tests: requests over UDP, large bodies both ways,
+  trailers, 0-RTT's safe requests only, loss, drain and GOAWAY, rapid reset, the reserved-frame flood, QPACK's
+  blocked-stream limit, and F33's body limit.
+- **Decision: a copy, as for `ceetls_quic`.** `ceetls_http3`, in `http3/`, is `web_http3` with that one line
+  changed in each file that has it. `tools/http3_sync.py` checks it against CeeSafe.Web at the revision
+  `http3/ceesafe.lock` pins, file for file, in CI; moving to a new revision is `--update` and the tests. Its
+  sources are not reformatted, so that they stay byte for byte upstream's: CI checks `src/`'s format only
+  (upstream's `tests/memory.cee` is not in canonical format).
+- **Not taken: `[patch]` (CeeSafe ADR 0174).** A patch replaces a package by its name, and `ceetls_quic` is not
+  named `web_quic`. Naming it so would make two different packages answer to one name in lock files and N0326
+  reports.
+- **Not taken now: a seam in CeeSafe.Web.** `web_http3` over a QUIC interface that either package implements is
+  CeeSafe.Web's own decision (§2.7), the same seam §4 question 3 leaves to it for `web_quic`. When it lands, both
+  copies go.
+- **One QUIC per program.** `ceetls_quic` and `web_quic` both link ngtcp2 and a shim with the same C names, so a
+  program uses one or the other: a server moves its HTTP/3, and any other QUIC, to ceetls at once.
+- **Use.** Depend on `ceetls_http3` and `ceetls_quic` in place of `web_http3` and `web_quic`, import them in their
+  place, and make the `QuicTls` with `ceetls_quic`'s `QuicTls.serverFromPem` (or from a `ceetls_web` config).
+  `Http3Server.serve` is unchanged.

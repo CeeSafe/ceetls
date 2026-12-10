@@ -1,0 +1,15 @@
+[package]
+name = "ceetls_http3"
+version = "0.1.0"
+kind = "library"
+ceesafec = ">=0.95.77"
+tests = ["tests"]
+# HTTP/3 and QPACK on ceetls_quic: CeeSafe.Web's web_http3, whose sources and tests are here as they are there but
+# for `import ceetls_quic;` in place of `import web_quic;` (ADR 0004 amendment 1). tools/http3_sync.py checks that
+# against CeeSafe.Web at the revision below. nghttp3 is CeeSafeLibs' package, as web_http3's is; no OpenSSL.
+
+[dependencies]
+ceetls_quic = { path = "../quic" }
+web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_core" }
+web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_http" }
+nghttp3 = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "ca0a13fec248bbe192f0b61b930c8b8259175eed", dir = "nghttp3" }
