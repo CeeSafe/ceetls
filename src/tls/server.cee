@@ -72,7 +72,8 @@ public struct ServerConnection {
     config: Arc<ServerConfig>;
     state: ServerState;
     entropy: Entropy;
-    input: Vector<u8>;
+    input: Vector<u8>; // bytes from the peer, from inputAt on
+    inputAt: usize;
     handshake: Vector<u8>; // handshake bytes received, not yet a whole message
     handshakeTotal: usize;
     output: Vector<u8>; // bytes for the peer, from outputAt on
@@ -141,6 +142,7 @@ public struct ServerConnection {
             state: ServerState.ExpectClientHello,
             entropy: entropy,
             input: Vector<u8>.create(),
+            inputAt: 0,
             handshake: Vector<u8>.create(),
             handshakeTotal: 0,
             output: Vector<u8>.create(),
@@ -261,6 +263,12 @@ public struct ServerConnection {
         }
         if (this.peerClosed) {
             return Ok();
+        }
+        // The records taken stay in front until INPUT_COMPACT_AT bytes are: the partial record behind them then moves
+        // down once, not after every feed.
+        if (this.inputAt >= INPUT_COMPACT_AT) {
+            removePrefix(mut this.input, this.inputAt);
+            this.inputAt = 0;
         }
         if (this.input.extend(bytes).isErr()) {
             return this.fail(TlsError.OutOfMemory);
@@ -484,10 +492,10 @@ public struct ServerConnection {
         return Ok();
     }
 
-    /// Takes every whole record from the input, read from an offset and moved down once at the end. A record that is
-    /// all of the input is taken whole, with no copy (ADR 0005 §2.2, step 1).
+    /// Takes every whole record from the input, from `inputAt` on, which it moves past them; the input is moved down
+    /// by `feed`, not here. A record that is all of the input is taken whole, with no copy (ADR 0005 §2.2, step 1).
     fn processRecords(borrow mut this) -> Result<void, TlsError> {
-        var at: usize = 0;
+        var at = this.inputAt;
         // A record may empty the input (close_notify), so `at` is compared, never subtracted.
         while (this.input.length >= at + RECORD_HEADER && !this.isClosed() && !this.peerClosed) {
             let contentType = this.input[at];
@@ -513,7 +521,12 @@ public struct ServerConnection {
                 this.processRecord(record)?;
             }
         }
-        removePrefix(mut this.input, at);
+        if (at >= this.input.length) {
+            this.input.clear();
+            this.inputAt = 0;
+        } else {
+            this.inputAt = at;
+        }
         return Ok();
     }
 
@@ -652,6 +665,7 @@ public struct ServerConnection {
                 memory(this.events.push(TlsEvent.PeerClosed))?;
                 this.peerClosed = true;
                 this.input.clear();
+                this.inputAt = 0;
                 return Ok();
             }
             return Err(TlsError.PeerAlert(body[1]));

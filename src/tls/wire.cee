@@ -175,6 +175,10 @@ struct Writer {
     }
 }
 
+/// How many bytes of a connection's input may be taken before what is left of it moves to the front: one move of at
+/// most a record per this many bytes received, rather than one per read.
+const INPUT_COMPACT_AT: usize = 64 * 1024;
+
 /// Removes the first `count` bytes of `v`, moving the rest to the front.
 fn removePrefix(v: borrow mut Vector<u8>, count: usize) {
     let length = v.length;
