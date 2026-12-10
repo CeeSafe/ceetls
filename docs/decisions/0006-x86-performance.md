@@ -326,3 +326,16 @@ About 3 weeks, half of it in CeeSafe.
   - **What is left on x86-64 AES-GCM.** The padding scan, which reads the whole record in constant time, is 9% of
     the receive run. Scanning from the end would leak the padding's length by timing; that is the owner's call,
     and it is unchanged.
+- 2026-12-10: C5 released in ceesafec 0.95.76 (CeeSafe ADR 0339, tag v0.95.76), on 0.95.75; ceetls requires it.
+  - **C5, CeeSafe ADR 0339.** lib/std has `ChaCha20Poly1305`, with ceetls's API and ceetls's code as its fallback; the
+    runtime runs ChaCha20 eight blocks at a time, in AVX2 on x86-64 CPUs that have it and in pairs of NEON registers
+    on AArch64. ceetls's own `src/crypto/aead.cee` goes; `ChaCha20` and `Poly1305` stay (QUIC's header protection,
+    the timing tool). Measured with this harness, ceetls's own type against lib/std's on the same compiler:
+    ChaCha20-Poly1305 ×2.28 / ×2.16 on hanan (1,223 / 1,121 MB/s, against OpenSSL's 1,810 / 1,834) and ×1.77 /
+    ×1.75 on the M1 (1,005 / 969 MB/s). That row is now within 2× of OpenSSL on both machines.
+  - **`copyWithin`, in the same release.** lib/core's `copyWithin` is one `memmove` after its range checks; it had
+    been a byte loop. ceevpn's profile on a Xeon found it a fifth of each tunnel daemon's time (ceetls's
+    `removePrefix`). This harness hardly moves (×1.00 AES-GCM, ×1.04 ChaCha20 on hanan); ceevpn's tunnel, with
+    ceetls PR #19's buffer changes, goes from 1,101 / 1,193 / 1,261 to 1,525 / 2,103 / 2,162 Mbit/s (1 stream, 4,
+    4 reverse), against OpenSSL 3.0's 1,375 / 1,440 / 1,876, at 10.5 CPU s/GB against 13.7.
+  - **Left of §2.5:** RSA-2048's server row (MULX and ADX, a CeeSafe proposal).
