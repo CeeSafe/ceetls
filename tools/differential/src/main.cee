@@ -4,6 +4,7 @@
 // `refused`.
 
 import ceetls;
+import ceetls_pkey;
 
 fn nibble(c: u8) -> u8 {
     if (c >= 48 && c <= 57) {
@@ -127,6 +128,37 @@ fn perform(fields: Slice<StringView>) {
         let m = unhex(fields[2]);
         let sig = unhex(fields[3]);
         Console.writeLine(if (Ed25519.verify(p.view(), m.view(), sig.view())) "1" else "0");
+    } else if (op == "pkeypem") {
+        // ceetls_pkey: a PEM key's PKCS #8 and public key, as "der/public".
+        let pem = unhex(fields[1]);
+        match (PrivateKey.fromPem(pem.view())) {
+            Ok(key) => {
+                var spki = Vector<u8>.create();
+                key.publicKey(mut spki)!;
+                var both = Vector<u8>.create();
+                both.extend(key.der())!;
+                both.push(0x2f)!; // a separator byte: "2f" in the hex
+                both.extend(spki.view())!;
+                writeHex(both.view());
+            }
+            Err(_) => { Console.writeLine("refused"); }
+        }
+    } else if (op == "pkeysign") {
+        // A deterministic signature (RSA PKCS #1 v1.5, Ed25519) of a PKCS #8 key.
+        let der = unhex(fields[1]);
+        let data = unhex(fields[2]);
+        let key = PrivateKey.fromDer(der.view()).ok() ?? { Console.writeLine("refused"); return; };
+        var sig = Vector<u8>.create();
+        key.sign(data.view(), mut sig)!;
+        writeHex(sig.view());
+    } else if (op == "pkeyverify") {
+        let key = unhex(fields[2]);
+        let data = unhex(fields[3]);
+        let sig = unhex(fields[4]);
+        let v = if (fields[1] == "rsa") Signatures.verifyRsaSha256(key.view(), data.view(), sig.view())
+            else if (fields[1] == "ec") Signatures.verifyEcdsa(key.view(), data.view(), sig.view())
+            else Signatures.verifyEd25519(key.view(), data.view(), sig.view());
+        Console.writeLine(if (isGood(v)) "1" else "0");
     } else if (op == "p256pub") {
         let key = privateKey(fields[1]) ?? { Console.writeLine("refused"); return; };
         let p = key.publicKey().toBytes();

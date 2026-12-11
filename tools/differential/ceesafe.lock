@@ -3,3 +3,7 @@
 [[package]]
 name = "ceetls"
 source = "path+../.."
+
+[[package]]
+name = "ceetls_pkey"
+source = "path+../../pkey"
