@@ -256,6 +256,13 @@ fn run(
             Err(TlsError.OutOfMemory) => {
                 failed = true;
             }
+            Err(TlsError.NotTls) => {
+                // A first record no TLS peer sends: nothing written, as Go's and OpenSSL's servers do.
+                failed = true;
+                if (server.pendingOutput() != 0) {
+                    return 2;
+                }
+            }
             Err(_) => { return 3; }
         }
         if (!failed && server.isClosed()) {

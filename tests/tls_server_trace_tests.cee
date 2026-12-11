@@ -459,3 +459,34 @@ fn serverReplaysResumption() -> Result<void, TestFailure> {
     let verify = finishedData(false, sHs.view(), transcript.current().view());
     return Check.equalBytes(messages.view()[ee.length..], joined([20u8, 0, 0, 32][..], verify.view()).view());
 }
+
+/// A first record no TLS peer sends (a plaintext protocol, an SSL 2 hello, a TLS content type of another version)
+/// gets no alert: the server writes nothing and fails with `NotTls`, as Go's and OpenSSL's servers do. A
+/// TLS-shaped first record keeps its alert (`serverRefusals`).
+@test
+fn serverSendsNothingToWhatIsNotTls() -> Result<void, TestFailure> {
+    let ssl2 = [0x80u8, 0x2e, 0x01, 0x03, 0x01, 0x00];
+    let heartbeat = [24u8, 3, 3, 0, 1, 1];
+    let oldVersion = [22u8, 2, 0, 0, 4, 1, 0, 0, 0];
+    let firsts = [
+        "CONNECT {}\r\nPING\r\n".bytes(),
+        "GET / HTTP/1.1\r\n\r\n".bytes(),
+        ssl2[..],       // SSL 2's ClientHello
+        heartbeat[..],  // a content type TLS 1.3 lacks
+        oldVersion[..], // a handshake record of SSL 2's version
+    ];
+    for (first in firsts) {
+        var server = ServerConnection.create(replayingServer(RFC8448_SIMPLE));
+        let refused = match (server.feed(first)) {
+            Err(TlsError.NotTls) => true,
+            _ => false,
+        };
+        Check.isTrue(refused, "NotTls")?;
+        Check.isTrue(server.pendingOutput() == 0, "nothing written")?;
+        Check.isTrue(server.isClosed(), "closed")?;
+    }
+    // After a real ClientHello, a malformed record still gets its alert.
+    let (var after, _) = afterHello()?;
+    Check.isTrue(alertedWith(mut after, [22u8, 2, 0, 0, 1, 0][..], AlertDescription.DecodeError), "decode_error")?;
+    return Ok();
+}
