@@ -253,3 +253,13 @@ fn rsaPssCase(
     let accepted = key.verifyPss(hash, digest[..length], s.view(), saltLength);
     return result == 1 || accepted == (result == 0);
 }
+
+/// Ed25519 verification of a case: valid (`result` 0) verifies, invalid (2) does not, and acceptable (1, a public
+/// key of small or mixed order) may go either way.
+fn ed25519WycheproofCase(publicKey: StringView, msg: StringView, sig: StringView, result: u64) -> bool {
+    let p = unhex(publicKey);
+    let m = unhex(msg);
+    let s = unhex(sig);
+    let verified = Ed25519.verify(p.view(), m.view(), s.view());
+    return result == 1 || verified == (result == 0);
+}

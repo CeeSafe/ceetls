@@ -1,0 +1,349 @@
+// Ed25519 (RFC 8032 §5.1): signatures on the twisted Edwards curve -x² + y² = 1 + d·x²·y² over p = 2^255 - 19,
+// which is birationally equivalent to Curve25519 (ADR 0007, G1).
+//
+// - **The field** is X25519's (`x25519.cee`): five 51-bit limbs, `feMul`, `feSquare`, `feInvert`, with the bounds
+//   noted there. Every input to `feMul` and `feSquare` below is a product (limbs below 2^52), a sum or difference of
+//   two products (below 2^54), or one carried by `feWeak`; each formula says which.
+// - **Points** are extended coordinates (X : Y : Z : T), x = X/Z, y = Y/Z, x·y = T/Z (Hisil, Wong, Carter and
+//   Dawson, 2008). The addition is the unified one, which is complete on this curve (a = -1 is a square and d is
+//   not), so the identity and doubling need no case of their own.
+// - **Scalar multiplication** takes four bits at a time from the top, adds a multiple from a table of 16 chosen by
+//   masks, and runs the same 64 rounds for every scalar: nothing branches on or indexes by a secret. Verification
+//   uses it too, on public values.
+// - **Scalars modulo L** = 2^252 + 27742317777372353535851937790883648493 use P-256's Montgomery code
+//   (`montMul`, `modAdd`), which takes any modulus below 2^256.
+// - **Verification** is cofactorless, as Go's crypto/ed25519 and OpenSSL's are: S must be below L, A must be a
+//   canonical encoding of a point, and [S]B - [k]A must encode to R's 32 bytes exactly.
+
+/// d = -121665/121666.
+const ED_D: [u64; 5] = [0x34DCA135978A3, 0x1A8283B156EBD, 0x5E7A26001C029, 0x739C663A03CBB, 0x52036CEE2B6FF];
+
+/// 2d.
+const ED_D2: [u64; 5] = [0x69B9426B2F159, 0x35050762ADD7A, 0x3CF44C0038052, 0x6738CC7407977, 0x2406D9DC56DFF];
+
+/// sqrt(-1) = 2^((p-1)/4).
+const ED_SQRT_M1: [u64; 5] = [0x61B274A0EA0B0, 0xD5A5FC8F189D, 0x7EF5E9CBD0C60, 0x78595A6804C9E, 0x2B8324804FC1D];
+
+/// The base point B: y = 4/5, x even; and x·y.
+const ED_BX: [u64; 5] = [0x62D608F25D51A, 0x412A4B4F6592A, 0x75B7171A4B31D, 0x1FF60527118FE, 0x216936D3CD6E5];
+const ED_BY: [u64; 5] = [0x6666666666658, 0x4CCCCCCCCCCCC, 0x1999999999999, 0x3333333333333, 0x6666666666666];
+const ED_BT: [u64; 5] = [0x68AB3A5B7DDA3, 0xEEA2A5EADBB, 0x2AF8DF483C27E, 0x332B375274732, 0x67875F0FD78B7];
+
+/// L, the order of B, as four little-endian 64-bit limbs; -L^-1 mod 2^64; 2^256 mod L; 2^512 mod L.
+const ED_L: [u64; 4] = [0x5812631A5CF5D3ED, 0x14DEF9DEA2F79CD6, 0, 0x1000000000000000];
+const ED_L0: u64 = 0xD2B51DA312547E1B;
+const ED_R: [u64; 4] = [0xD6EC31748D98951D, 0xC6EF5BF4737DCF70, 0xFFFFFFFFFFFFFFFE, 0x0FFFFFFFFFFFFFFF];
+const ED_R2: [u64; 4] = [0xA40611E3449C0F01, 0xD00E1BA768859347, 0xCEEC73D217F5BE65, 0x0399411B7C309A3D];
+
+const FE_ZERO: [u64; 5] = [0, 0, 0, 0, 0];
+const FE_ONE: [u64; 5] = [1, 0, 0, 0, 0];
+
+// ---- The field, beyond X25519's ----
+
+/// a carried once, every limb then below 2^52 whatever it was (below 2^64).
+fn feWeak(a: [u64; 5]) -> [u64; 5] => feCarry(a, FE_ZERO);
+
+/// -a, carried: limbs below 2^53 - 76 in, below 2^52 out.
+fn feNeg(a: [u64; 5]) -> [u64; 5] => feWeak(feSub(FE_ZERO, a));
+
+/// `a` where `mask` is all ones, `b` where it is zero.
+fn feSelect(mask: u64, a: [u64; 5], b: [u64; 5]) -> [u64; 5] => [
+    (a[0] & mask) | (b[0] & ~mask),
+    (a[1] & mask) | (b[1] & ~mask),
+    (a[2] & mask) | (b[2] & ~mask),
+    (a[3] & mask) | (b[3] & ~mask),
+    (a[4] & mask) | (b[4] & ~mask),
+];
+
+/// Whether a = b, as all ones or 0: their canonical bytes compared. Limbs below 2^52 in.
+fn feEqualMask(a: [u64; 5], b: [u64; 5]) -> u64 {
+    let x = feToBytes(a);
+    let y = feToBytes(b);
+    var any: u8 = 0;
+    for (k in 0..32usize) {
+        any = any | (x[k] ^ y[k]);
+    }
+    return zeroMask(any as u64);
+}
+
+/// z^((p - 5)/8) = z^(2^252 - 3), by ref10's chain (fe_pow22523): `feInvert`'s, ending differently.
+fn fePow22523(z: [u64; 5]) -> [u64; 5] {
+    let z2 = feSquare(z);
+    let z8 = feSquareTimes(z2, 2);
+    let z9 = feMul(z8, z);
+    let z11 = feMul(z9, z2);
+    let z22 = feSquare(z11);
+    let z5_0 = feMul(z22, z9);
+    let z10_0 = feMul(feSquareTimes(z5_0, 5), z5_0);
+    let z20_0 = feMul(feSquareTimes(z10_0, 10), z10_0);
+    let z40_0 = feMul(feSquareTimes(z20_0, 20), z20_0);
+    let z50_0 = feMul(feSquareTimes(z40_0, 10), z10_0);
+    let z100_0 = feMul(feSquareTimes(z50_0, 50), z50_0);
+    let z200_0 = feMul(feSquareTimes(z100_0, 100), z100_0);
+    let z250_0 = feMul(feSquareTimes(z200_0, 50), z50_0);
+    return feMul(feSquareTimes(z250_0, 2), z);
+}
+
+// ---- Points ----
+
+/// A point in extended coordinates. Every coordinate's limbs are below 2^52.
+struct EdPoint {
+    x: [u64; 5];
+    y: [u64; 5];
+    z: [u64; 5];
+    t: [u64; 5];
+}
+
+fn edIdentity() -> EdPoint => EdPoint { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO };
+
+fn edBase() -> EdPoint => EdPoint { x: ED_BX, y: ED_BY, z: FE_ONE, t: ED_BT };
+
+/// p + q, unified and complete ("add-2008-hwcd-3" with k = 2d). Sums of two products are below 2^53, differences
+/// below 2^54, and D = 2·Z1·Z2 below 2^53, so F = D - C and G = D + C are below 2^54: every product's inputs are
+/// within `feMul`'s bound.
+fn edAdd(p: borrow EdPoint, q: borrow EdPoint) -> EdPoint {
+    let a = feMul(feSub(p.y, p.x), feSub(q.y, q.x));
+    let b = feMul(feAdd(p.y, p.x), feAdd(q.y, q.x));
+    let c = feMul(feMul(p.t, ED_D2), q.t);
+    let zz = feMul(p.z, q.z);
+    let d = feAdd(zz, zz);
+    let e = feSub(b, a);
+    let f = feSub(d, c);
+    let g = feAdd(d, c);
+    let h = feAdd(b, a);
+    return EdPoint { x: feMul(e, f), y: feMul(g, h), z: feMul(f, g), t: feMul(e, h) };
+}
+
+/// 2p ("dbl-2008-hwcd", a = -1). G = B - A is carried before C is taken from it, so that F stays below 2^54.
+fn edDouble(p: borrow EdPoint) -> EdPoint {
+    let a = feSquare(p.x);
+    let b = feSquare(p.y);
+    let zz = feSquare(p.z);
+    let c = feAdd(zz, zz);
+    let ab = feAdd(a, b);
+    let e = feSub(feSquare(feAdd(p.x, p.y)), ab);
+    let g = feWeak(feSub(b, a));
+    let f = feSub(g, c);
+    let h = feSub(FE_ZERO, ab);
+    return EdPoint { x: feMul(e, f), y: feMul(g, h), z: feMul(f, g), t: feMul(e, h) };
+}
+
+/// -p.
+fn edNeg(p: borrow EdPoint) -> EdPoint => EdPoint { x: feNeg(p.x), y: p.y, z: p.z, t: feNeg(p.t) };
+
+/// [k]p for a scalar of 32 little-endian bytes: the same 64 rounds of four doublings and one addition for every k,
+/// the addend chosen from 16 multiples by masks.
+fn edScalarMul(k: borrow [u8; 32], p: borrow EdPoint) -> EdPoint {
+    var table: [EdPoint; 16] = [edIdentity(); 16];
+    table[1] = EdPoint { x: p.x, y: p.y, z: p.z, t: p.t };
+    for (i in 2..16usize) {
+        table[i] = edAdd(borrow table[i - 1], p);
+    }
+    var r = edIdentity();
+    var w: usize = 64;
+    while (w > 0) {
+        w -= 1;
+        r = edDouble(borrow r);
+        r = edDouble(borrow r);
+        r = edDouble(borrow r);
+        r = edDouble(borrow r);
+        let nibble = ((k[w / 2] >> truncate<u8>(4 * (w % 2))) & 15) as u64;
+        var addend = edIdentity();
+        for (j in 0..16usize) {
+            let take = zeroMask((j as u64) ^ nibble);
+            addend.x = feSelect(take, table[j].x, addend.x);
+            addend.y = feSelect(take, table[j].y, addend.y);
+            addend.z = feSelect(take, table[j].z, addend.z);
+            addend.t = feSelect(take, table[j].t, addend.t);
+        }
+        r = edAdd(borrow r, borrow addend);
+    }
+    return r;
+}
+
+/// The point's 32 bytes (RFC 8032 §5.1.2): y, with x's low bit as the top bit.
+fn edEncode(p: borrow EdPoint) -> [u8; 32] {
+    let zInverse = feInvert(p.z);
+    let x = feToBytes(feMul(p.x, zInverse));
+    var out = feToBytes(feMul(p.y, zInverse));
+    out[31] = out[31] | ((x[0] & 1) << 7);
+    return out;
+}
+
+/// The point of 32 bytes (RFC 8032 §5.1.3), or null: y must be below p, x² = (y² - 1)/(d·y² + 1) must have a root,
+/// and x = 0 must not have its sign bit set. Public input: this branches on whether it decodes.
+fn edDecode(s: Slice<u8>) -> EdPoint? {
+    if (s.length != 32) {
+        return null;
+    }
+    let sign = (s[31] >> 7) as u64;
+    let y = feFromBytes(s);
+    // Canonical: y's bytes, reduced, are the input's without the sign bit.
+    let back = feToBytes(y);
+    var differs: u8 = back[31] ^ (s[31] & 0x7F);
+    for (k in 0..31usize) {
+        differs = differs | (back[k] ^ s[k]);
+    }
+    if (differs != 0) {
+        return null;
+    }
+    let yy = feSquare(y);
+    let u = feWeak(feSub(yy, FE_ONE));
+    let v = feWeak(feAdd(feMul(yy, ED_D), FE_ONE));
+    // x = u·v³·(u·v⁷)^((p-5)/8)
+    let v3 = feMul(feSquare(v), v);
+    let v7 = feMul(feSquare(v3), v);
+    var x = feMul(feMul(u, v3), fePow22523(feMul(u, v7)));
+    let vxx = feMul(v, feSquare(x));
+    if (feEqualMask(vxx, u) == 0) {
+        if (feEqualMask(vxx, feNeg(u)) == 0) {
+            return null;
+        }
+        x = feMul(x, ED_SQRT_M1);
+    }
+    let xBytes = feToBytes(x);
+    if (feEqualMask(x, FE_ZERO) != 0 && sign == 1) {
+        return null;
+    }
+    if ((xBytes[0] & 1) as u64 != sign) {
+        x = feNeg(x);
+    }
+    return EdPoint { x: x, y: y, z: FE_ONE, t: feMul(x, y) };
+}
+
+// ---- Scalars modulo L ----
+
+fn edLimbs(s: Slice<u8>, at: usize) -> [u64; 4] => [
+    s.readLE<u64>(at),
+    s.readLE<u64>(at + 8),
+    s.readLE<u64>(at + 16),
+    s.readLE<u64>(at + 24),
+];
+
+fn edScalarBytes(a: [u64; 4]) -> [u8; 32] {
+    var out = [0u8; 32];
+    out[..].writeLE(0, a[0]);
+    out[..].writeLE(8, a[1]);
+    out[..].writeLE(16, a[2]);
+    out[..].writeLE(24, a[3]);
+    return out;
+}
+
+/// A 64-byte little-endian number modulo L: low·1 + high·2^256, each by one Montgomery product with 2^256 or 2^512
+/// modulo L (`montMul` takes a first factor below 2^256 when the second is below L).
+fn edReduce64(h: borrow [u8; 64]) -> [u64; 4] {
+    let low = montMul(edLimbs(h[..], 0), ED_R, ED_L, ED_L0);
+    let high = montMul(edLimbs(h[..], 32), ED_R2, ED_L, ED_L0);
+    return modAdd(low, high, ED_L);
+}
+
+/// (r + k·a) mod L, for r and k below L and any a below 2^256.
+fn edMulAdd(r: [u64; 4], k: [u64; 4], a: [u64; 4]) -> [u64; 4] {
+    let ka = montMul(montMul(a, k, ED_L, ED_L0), ED_R2, ED_L, ED_L0);
+    return modAdd(r, ka, ED_L);
+}
+
+/// SHA-512 of up to three parts, reduced modulo L.
+fn edHashToScalar(a: Slice<u8>, b: Slice<u8>, c: Slice<u8>) -> [u64; 4] {
+    var hash = Sha512.create();
+    hash.update(a);
+    hash.update(b);
+    hash.update(c);
+    var digest = hash.finish();
+    let k = edReduce64(borrow digest);
+    Secret.wipe(mut digest);
+    return k;
+}
+
+// ---- The API ----
+
+/// Ed25519 verification (RFC 8032 §5.1.7).
+public struct Ed25519 {
+    /// Whether `signature` (64 bytes, R ‖ S) is `publicKey`'s (32 bytes) on `message`. False for any other length,
+    /// for S not below L, for a public key that is not a canonical point, and when [S]B - [k]A does not encode to R.
+    public fn verify(publicKey: Slice<u8>, message: Slice<u8>, signature: Slice<u8>) -> bool {
+        if (publicKey.length != 32 || signature.length != 64) {
+            return false;
+        }
+        let s = edLimbs(signature, 32);
+        if (lessMask(s, ED_L) == 0) {
+            return false;
+        }
+        let a = edDecode(publicKey) ?? { return false; };
+        let k = edScalarBytes(edHashToScalar(signature[..32], publicKey, message));
+        let sBytes = edScalarBytes(s);
+        let sb = edScalarMul(borrow sBytes, borrow edBase());
+        let ka = edScalarMul(borrow k, borrow a);
+        let r = edEncode(borrow edAdd(borrow sb, borrow edNeg(borrow ka)));
+        return ConstantTime.equal(r[..], signature[..32]);
+    }
+}
+
+/// An Ed25519 private key (RFC 8032 §5.1.5): the 32-byte seed, and what is derived from it. Wiped when dropped.
+public struct Ed25519PrivateKey {
+    seedBytes: [u8; 32];
+    /// The clamped scalar a, little-endian.
+    scalar: [u8; 32];
+    /// The second half of SHA-512(seed), which makes the per-message nonce.
+    prefix: [u8; 32];
+    publicBytes: [u8; 32];
+
+    /// A new key from the system's random source; null where it has none.
+    public fn generate() -> Ed25519PrivateKey? {
+        var seed = [0u8; 32];
+        if (Random.fill(mut seed[..]).isErr()) {
+            return null;
+        }
+        let key = Ed25519PrivateKey.fromSeed(seed[..]);
+        Secret.wipe(mut seed);
+        return key;
+    }
+
+    /// The key of a 32-byte seed; null unless there are 32.
+    public fn fromSeed(seed: Slice<u8>) -> Ed25519PrivateKey? {
+        if (seed.length != 32) {
+            return null;
+        }
+        var h = Sha512.of(seed);
+        var k = Ed25519PrivateKey {
+            seedBytes: [0u8; 32],
+            scalar: [0u8; 32],
+            prefix: [0u8; 32],
+            publicBytes: [0u8; 32],
+        };
+        k.seedBytes[..].copyFrom(seed);
+        k.scalar[..].copyFrom(h[..32]);
+        k.scalar[0] = k.scalar[0] & 248;
+        k.scalar[31] = (k.scalar[31] & 127) | 64;
+        k.prefix[..].copyFrom(h[32..]);
+        Secret.wipe(mut h);
+        k.publicBytes = edEncode(borrow edScalarMul(borrow k.scalar, borrow edBase()));
+        return k;
+    }
+
+    /// The 32-byte seed, which is what PKCS #8 stores (RFC 8410 §7).
+    public fn seed(borrow this) -> borrow [u8; 32] => borrow this.seedBytes;
+
+    /// The 32-byte public key.
+    public fn publicKey(borrow this) -> [u8; 32] => this.publicBytes;
+
+    /// The 64-byte signature of `message` (RFC 8032 §5.1.6): deterministic, R ‖ S.
+    public fn sign(borrow this, message: Slice<u8>) -> [u8; 64] {
+        let r = edHashToScalar(this.prefix[..], message, []);
+        var rBytes = edScalarBytes(r);
+        let bigR = edEncode(borrow edScalarMul(borrow rBytes, borrow edBase()));
+        let k = edHashToScalar(bigR[..], this.publicBytes[..], message);
+        let s = edMulAdd(r, k, edLimbs(this.scalar[..], 0));
+        Secret.wipe(mut rBytes);
+        var out = [0u8; 64];
+        out[..32].copyFrom(bigR[..]);
+        out[32..].copyFrom(edScalarBytes(s)[..]);
+        return out;
+    }
+
+    drop {
+        Secret.wipe(mut this.seedBytes);
+        Secret.wipe(mut this.scalar);
+        Secret.wipe(mut this.prefix);
+    }
+}

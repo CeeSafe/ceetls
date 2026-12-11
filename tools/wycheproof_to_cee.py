@@ -118,6 +118,22 @@ def x25519():
     (TESTS / "wycheproof_x25519.cee").write_text(header([name]) + tests_of("wycheproofX25519Cases", calls, 20))
 
 
+def ed25519():
+    name = "ed25519_test.json"
+    data = json.loads((VECTORS / name).read_text())
+    codes = {"valid": 0, "acceptable": 1, "invalid": 2}
+    calls = []
+    for group in data["testGroups"]:
+        assert group["publicKey"]["curve"] == "edwards25519", group
+        pk = group["publicKey"]["pk"]
+        for t in group["tests"]:
+            calls.append((t["tcId"], 'ed25519WycheproofCase("%s", "%s", "%s", %d)'
+                          % (pk, t["msg"], t["sig"], codes[t["result"]])))
+    assert len(calls) == data["numberOfTests"], name
+    # Smaller tests: each case is two scalar multiplications, slow in the interpreter.
+    (TESTS / "wycheproof_ed25519.cee").write_text(header([name]) + tests_of("wycheproofEd25519Cases", calls, 10))
+
+
 def p256():
     calls_ecdh = []
     name = "ecdh_secp256r1_ecpoint_test.json"
@@ -247,7 +263,7 @@ def rsa_sign(names, out_name, prefix):
 
 GENERATED = ["tests/wycheproof_hkdf.cee", "tests/wycheproof_hmac_sha384.cee", "tests/wycheproof_chacha20_poly1305.cee",
              "tests/wycheproof_x25519.cee", "tests/wycheproof_p256.cee",
-             "tests/wycheproof_p384.cee", "tests/wycheproof_rsa_pss.cee"] + [
+             "tests/wycheproof_p384.cee", "tests/wycheproof_ed25519.cee", "tests/wycheproof_rsa_pss.cee"] + [
              "tests/wycheproof_rsa_pkcs1_%d.cee" % bits for bits in RSA_BITS] + ["tests/wycheproof_rsa_sign.cee"]
 
 if __name__ == "__main__":
@@ -255,6 +271,7 @@ if __name__ == "__main__":
     hmac_sha384()
     chacha20_poly1305()
     x25519()
+    ed25519()
     p256()
     p384()
     # One file per key size: `ceesafec fmt` takes time that grows faster than a file's size.

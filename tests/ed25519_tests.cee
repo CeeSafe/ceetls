@@ -1,0 +1,110 @@
+// Ed25519: RFC 8032 §7.1's tests 1, 2, 3 and SHA(abc) (each checked against OpenSSL through Python's
+// `cryptography`), signing and verifying both ways, and what verification refuses. Wycheproof's cases are in
+// wycheproof_ed25519.cee.
+
+/// The key of `seed` has public key `publicKey`, signs `message` as `signature`, and that signature verifies.
+fn ed25519Vector(
+    seed: StringView,
+    publicKey: StringView,
+    message: StringView,
+    signature: StringView,
+) -> Result<void, TestFailure> {
+    let s = unhex(seed);
+    let m = unhex(message);
+    let key = Ed25519PrivateKey.fromSeed(s.view()) ?? { return Check.fail("the seed was refused"); };
+    let p = key.publicKey();
+    expectHex(p[..], publicKey)?;
+    let sig = key.sign(m.view());
+    expectHex(sig[..], signature)?;
+    return Check.isTrue(Ed25519.verify(p[..], m.view(), sig[..]), "the signature did not verify");
+}
+
+@test
+fn ed25519Rfc8032Test1() -> Result<void, TestFailure> => ed25519Vector(
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "",
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+);
+
+@test
+fn ed25519Rfc8032Test2() -> Result<void, TestFailure> => ed25519Vector(
+    "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    "72",
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+);
+
+@test
+fn ed25519Rfc8032Test3() -> Result<void, TestFailure> => ed25519Vector(
+    "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    "af82",
+    "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+);
+
+/// RFC 8032's TEST SHA(abc): the message is SHA-512("abc").
+@test
+fn ed25519Rfc8032TestShaAbc() -> Result<void, TestFailure> {
+    let text: StringView = "abc";
+    let digest = Sha512.of(text.bytes());
+    let key = Ed25519PrivateKey.fromSeed(
+        unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42").view(),
+    ) ?? { return Check.fail("the seed was refused"); };
+    let p = key.publicKey();
+    expectHex(p[..], "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf")?;
+    let sig = key.sign(digest[..]);
+    expectHex(
+        sig[..],
+        "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704",
+    )?;
+    return Check.isTrue(Ed25519.verify(p[..], digest[..], sig[..]), "the signature did not verify");
+}
+
+/// A fresh key signs and verifies; another message, another key, a flipped bit and S + L are all refused.
+@test
+fn ed25519RefusesWhatItShould() -> Result<void, TestFailure> {
+    let key = Ed25519PrivateKey.generate() ?? { return Check.fail("no randomness"); };
+    let other = Ed25519PrivateKey.generate() ?? { return Check.fail("no randomness"); };
+    let text: StringView = "nkey challenge";
+    let m = text.bytes();
+    let p = key.publicKey();
+    let sig = key.sign(m);
+    Check.isTrue(Ed25519.verify(p[..], m, sig[..]), "a fresh signature did not verify")?;
+    let wrong: StringView = "nkey challengf";
+    Check.isFalse(Ed25519.verify(p[..], wrong.bytes(), sig[..]), "another message verified")?;
+    Check.isFalse(Ed25519.verify(other.publicKey()[..], m, sig[..]), "another key verified")?;
+    // Bits of R's first and last bytes, of S's first and last, and its top bits (where S + L would show).
+    let bits: [usize; 16] = [0, 1, 7, 128, 248, 254, 255, 256, 257, 263, 384, 500, 504, 508, 509, 511];
+    for (bit in bits) {
+        var bad = sig;
+        bad[bit / 8] = bad[bit / 8] ^ (1u8 << truncate<u8>(bit % 8));
+        if (Ed25519.verify(p[..], m, bad[..])) {
+            return Check.fail("a signature with one bit flipped verified");
+        }
+    }
+    // S + L: the same scalar modulo L, refused because S must be below L (RFC 8032 §5.1.7).
+    var malleable = sig;
+    let l: [u8; 32] = [
+        0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58, 0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE, 0x14,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+    var carry: u32 = 0;
+    for (k in 0..32usize) {
+        let sum = (malleable[32 + k] as u32) + (l[k] as u32) + carry;
+        malleable[32 + k] = truncate<u8>(sum);
+        carry = sum >> 8;
+    }
+    Check.isFalse(Ed25519.verify(p[..], m, malleable[..]), "S + L verified")?;
+    Check.isFalse(Ed25519.verify(p[..31], m, sig[..]), "a short public key verified")?;
+    Check.isFalse(Ed25519.verify(p[..], m, sig[..63]), "a short signature verified")?;
+    return Check.isTrue(Ed25519PrivateKey.fromSeed(p[..31]).isNull(), "a short seed was taken");
+}
+
+/// The seed comes back as it went in, so PKCS #8 can store it.
+@test
+fn ed25519SeedRoundTrips() -> Result<void, TestFailure> {
+    let seed = unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let key = Ed25519PrivateKey.fromSeed(seed.view()) ?? { return Check.fail("the seed was refused"); };
+    return expectHex(key.seed()[..], "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+}

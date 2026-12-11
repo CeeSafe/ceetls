@@ -21,7 +21,7 @@ import sys
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.backends.openssl import backend
 from cryptography.hazmat.primitives import hashes, hmac, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, utils, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, utils, x25519
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -72,6 +72,22 @@ def cases(rng, count):
         except ValueError:
             shared = "refused"
         out.append(("x25519 %s %s" % (scalar.hex(), u.hex()), shared))
+
+        # Ed25519: OpenSSL's public key and deterministic signature for a seed; OpenSSL's signature verified by
+        # ceetls, and refused with one bit changed in the message or the signature.
+        seed, m = b(32), b(rng.randrange(0, 400))
+        signer = ed25519.Ed25519PrivateKey.from_private_bytes(seed)
+        public = signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        sig = signer.sign(m)
+        out.append(("ed25519sign %s %s" % (seed.hex(), m.hex()), public.hex() + sig.hex()))
+        out.append(("ed25519verify %s %s %s" % (public.hex(), m.hex(), sig.hex()), "1"))
+        bad = bytearray(sig)
+        bad[rng.randrange(64)] ^= 1 << rng.randrange(8)
+        out.append(("ed25519verify %s %s %s" % (public.hex(), m.hex(), bad.hex()), "0"))
+        if m:
+            other = bytearray(m)
+            other[rng.randrange(len(other))] ^= 1 << rng.randrange(8)
+            out.append(("ed25519verify %s %s %s" % (public.hex(), other.hex(), sig.hex()), "0"))
 
         d = rng.randrange(1, N)
         db = d.to_bytes(32, "big")

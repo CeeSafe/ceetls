@@ -111,6 +111,22 @@ fn perform(fields: Slice<StringView>) {
             Some(s) => { writeHex(s[..]); }
             null => { Console.writeLine("refused"); }
         }
+    } else if (op == "ed25519sign") {
+        // The public key and the signature, as one hex string.
+        let seed = unhex(fields[1]);
+        let m = unhex(fields[2]);
+        let key = Ed25519PrivateKey.fromSeed(seed.view()) ?? { panic("seed"); };
+        let p = key.publicKey();
+        let sig = key.sign(m.view());
+        var both = Vector<u8>.withCapacity(96)!;
+        both.extend(p[..])!;
+        both.extend(sig[..])!;
+        writeHex(both.view());
+    } else if (op == "ed25519verify") {
+        let p = unhex(fields[1]);
+        let m = unhex(fields[2]);
+        let sig = unhex(fields[3]);
+        Console.writeLine(if (Ed25519.verify(p.view(), m.view(), sig.view())) "1" else "0");
     } else if (op == "p256pub") {
         let key = privateKey(fields[1]) ?? { Console.writeLine("refused"); return; };
         let p = key.publicKey().toBytes();
