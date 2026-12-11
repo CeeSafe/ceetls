@@ -1217,3 +1217,59 @@ fn version_negotiation() -> Result<void, TestFailure> {
     all[4] = 1;
     return Check.equalU64(0, versionNegotiation(v1.view(), mut out[..]) as u64);
 }
+
+/// Whether a client trusting the test CA completes a handshake to "localhost" with a server using `serverTls`.
+fn completes(serverTls: borrow QuicTls, clientTls: borrow QuicTls) -> Result<bool, TestFailure> {
+    let ids = ok(QuicIds.random(), "random IDs")?;
+    var c = ok(
+        QuicConnection.client(clientTls, "localhost", clientAddress(), serverAddress(), ids, 2000000000),
+        "client",
+    )?;
+    var h = earlySeen();
+    return match (pumped(mut c, serverTls, mut h, 20)) {
+        Ok(s) => Ok(c.handshakeDone() && s.handshakeDone()),
+        Err(_) => Ok(false),
+    };
+}
+
+/// A server context follows its `TlsConfig`, as web_quic's shared OpenSSL context did (cee-proxy renews certificates
+/// with `reload`, `addName` and `removeName` on it). Expected:
+///   - after `reload` with "wronghost" (the test CA's, for another name), a new handshake to "localhost" fails: the
+///     server presents the new certificate;
+///   - after `reload` with "localhost reloaded", handshakes complete again;
+///   - `addName("localhost", wronghost)` makes clients asking for "localhost" get "wronghost", and they fail;
+///     `removeName("localhost")` gives them the default certificate again.
+@test
+fn server_context_follows_its_configuration() -> Result<void, TestFailure> {
+    Check.isTrue(QuicLibrary.initialise(), "ngtcp2_crypto_ossl_init")?;
+    let p = pair()?;
+    Check.isTrue(completes(p.server, p.client)?, "a handshake with the first certificate")?;
+    setup(p.serverConfig.reload(wronghostPem().bytes(), wronghostKey().bytes()), "the reload to wronghost")?;
+    Check.isTrue(!completes(p.server, p.client)?, "a handshake after the reload presents the new certificate")?;
+    setup(p.serverConfig.reload(reloadedPem().bytes(), reloadedKey().bytes()), "the reload to localhost reloaded")?;
+    Check.isTrue(completes(p.server, p.client)?, "a handshake with the reloaded certificate")?;
+    setup(p.serverConfig.addName("localhost", wronghostPem().bytes(), wronghostKey().bytes()), "addName")?;
+    Check.isTrue(!completes(p.server, p.client)?, "a handshake for a name added since")?;
+    Check.isTrue(p.serverConfig.removeName("localhost"), "the name was there")?;
+    Check.isTrue(completes(p.server, p.client)?, "a handshake once the name is removed")?;
+    return Ok();
+}
+
+/// 0-RTT across a change to the configuration. Expected: a ticket issued before a `reload` still brings early data
+/// after it, once: the change keeps the ticket keys and the record of tickets whose early data was taken, so the
+/// ticket's second use, after another reload, gets none.
+@test
+fn early_data_once_per_ticket_across_reloads() -> Result<void, TestFailure> {
+    Check.isTrue(QuicLibrary.initialise(), "ngtcp2_crypto_ossl_init")?;
+    var p = pair()?;
+    p.server.allowEarlyData();
+    let ticket = ticketFrom(p.server, p.client)?;
+    setup(p.serverConfig.reload(reloadedPem().bytes(), reloadedKey().bytes()), "the first reload")?;
+    let once = resumedWithEarly(p.server, p.client, ticket.view())?;
+    Check.isTrue(once.early, "the ticket's early data, after a reload")?;
+    Check.equalBytes("early".bytes(), once.data.view())?;
+    setup(p.serverConfig.reload(serverPem().bytes(), serverKey().bytes()), "the second reload")?;
+    let twice = resumedWithEarly(p.server, p.client, ticket.view())?;
+    Check.isTrue(!twice.early, "the same ticket's second use, after another reload, gets no early data")?;
+    return Ok();
+}

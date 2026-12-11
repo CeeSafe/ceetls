@@ -412,6 +412,21 @@ On TLS 1.2's handshake, which PR #4 adds:
     quic-go and picoquic (path validation, which ngtcp2's own server fails with them too) and quiche's
     multiplexing (its client ran out of file descriptors).
   - With this, §3's QUIC interop is done: ngtcp2's client and server, curl, the public servers, and the runner.
+- 2026-12-11: a server's `QuicTls` follows its `TlsConfig`, as web_quic's did. cee-proxy found that a renewed
+  certificate did not reach HTTP/3 without a restart: `QuicTls.of` had taken `serverConfiguration()` once, while
+  web_quic shared OpenSSL's `SSL_CTX`, so `reload`, `addName` and `removeName` reached its new handshakes.
+  - **ceetls_web:** `TlsConfig`'s slot (§2.1 of ADR 0003: each change is made on a copy that replaces the whole) is
+    now shared through an `Arc`. `TlsConfig.serverSource` gives a `ServerConfigSource` on it, whose `current` is
+    the configuration a new connection takes now.
+  - **ceetls_quic:** a server's `QuicTls` holds the source and takes `current` for each new connection.
+    Connections already made keep theirs. `allowEarlyData` turns on `setQuicEarlyData` in the slot itself
+    (`ServerConfigSource.allowQuicEarlyData`), so every later change copies it. That copy shares the record of
+    tickets whose early data was taken, so a ticket's early data is still taken once across reloads. Early data
+    is QUIC's only, so the `TlsConfig`'s TCP connections are unchanged.
+  - **Tests:** `server_context_follows_its_configuration` (`reload` and `addName` with the test CA's "wronghost"
+    make new handshakes fail, then `reload` with "localhost reloaded" and `removeName` make them complete) fails
+    on the old `QuicTls`. `early_data_once_per_ticket_across_reloads` checks the second point. ceetls_quic 35
+    tests, ceetls_web 24, ceetls_http3 16.
 
 ## 7. Amendment 1: HTTP/3 on ceetls_quic (`ceetls_http3`), 2026-12-10
 

@@ -268,13 +268,14 @@ public struct QuicAddress {
     }
 }
 
-/// A TLS context for QUIC: a `ceetls_web` configuration's ceetls configuration (`serverConfiguration`,
-/// `clientConfiguration`), taken when it is made: a later change to the `TlsConfig` (`reload`, `addName`) does not
-/// reach it. A server's configuration offers ALPN `h3` (`Alpn.Http3`); it cannot be shared with a TCP listener's,
+/// A TLS context for QUIC, from a `ceetls_web` configuration. A server's follows its `TlsConfig`, as web_quic's
+/// shared OpenSSL context did: each new connection takes the configuration as it is then (`serverSource`), so a
+/// `reload`, `addName`, `removeName` or `rotateTicketKeys` reaches new handshakes, and connections already made keep
+/// theirs. A client's is the client configuration as it was when the context was made. A server's configuration offers ALPN `h3` (`Alpn.Http3`); it cannot be shared with a TCP listener's,
 /// whose list differs. A client's always offers 0-RTT when it resumes with a ticket that allows it.
 @noncopy
 public struct QuicTls {
-    private server: Arc<ServerConfig>?;
+    private server: ServerConfigSource?;
     private client: Arc<ClientConfig>?;
     /// The key log's path (`TlsConfig.writeKeyLog`), empty for none.
     private keyLog: Vector<u8>;
@@ -285,7 +286,7 @@ public struct QuicTls {
         if (keyLog.extend(config.keyLogFile()).isErr()) {
             return Err(QuicError.NoMemory);
         }
-        match (config.serverConfiguration()) {
+        match (config.serverSource()) {
             Some(s) => { return Ok(QuicTls { server: Some(s), client: null, keyLog: keyLog }); }
             null => {}
         }
@@ -326,26 +327,16 @@ public struct QuicTls {
         return QuicTls.of(config);
     }
 
-    /// Lets a server's connections accept 0-RTT (Web ADR 0014 §3.7: off unless called), from a copy of its
-    /// configuration with ceetls's `setQuicEarlyData`. Each ticket's early data is taken at most once, by this context
-    /// (ADR 0004 §2.3): a replay that comes before the client's own copy still runs once (RFC 9001 §9.2), so HTTP/3
-    /// answers 425 to early requests but GET, HEAD and OPTIONS. Call before the server starts. Out of memory leaves
-    /// 0-RTT off.
+    /// Lets a server's connections accept 0-RTT (Web ADR 0014 §3.7: off unless called), with ceetls's
+    /// `setQuicEarlyData` on its `TlsConfig`'s configuration, which every later change keeps. Each ticket's early data
+    /// is taken at most once (ADR 0004 §2.3), across those changes too: a replay that comes before the client's own
+    /// copy still runs once (RFC 9001 §9.2), so HTTP/3 answers 425 to early requests but GET, HEAD and OPTIONS.
+    /// Call before the server starts. TCP connections from the same `TlsConfig` are not affected. Out of memory
+    /// leaves 0-RTT off.
     public fn allowEarlyData(borrow mut this) {
-        let current = match (borrow this.server) {
-            Some(s) => s.clone(),
-            null => { return; }
-        };
-        var next = match (current.get().copy()) {
-            Ok(c) => c,
-            Err(_) => { return; }
-        };
-        if (next.setQuicEarlyData(true).isErr()) {
-            return;
-        }
-        match (Arc.create(next)) {
-            Ok(c) => { this.server = Some(c); }
-            Err(_) => {}
+        match (borrow this.server) {
+            Some(s) => { let _ = s.allowQuicEarlyData(); }
+            null => {}
         }
     }
 
@@ -370,7 +361,7 @@ public struct QuicTls {
 
     fn addServer(borrow this) -> Result<u64, QuicError> {
         let config = match (borrow this.server) {
-            Some(c) => c.clone(),
+            Some(s) => s.current(),
             null => { return Err(QuicError.Tls); }
         };
         return match (addServerTls(config, QUIC_EARLY_CONTEXT.bytes(), this.keyLog.view())) {

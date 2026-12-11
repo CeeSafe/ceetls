@@ -31,7 +31,8 @@ public enum TlsSetupError {
 /// A TLS configuration: TLS 1.3, ceetls's (ADR 0001; TLS 1.2 is stage 3b's). A server's has its certificate; a
 /// client's verifies the server against its trust store and the name it connects to.
 public struct TlsConfig {
-    serving: Mutex<ServerSlot>?;
+    /// Shared with the `ServerConfigSource`s made from it (ceetls_quic's server context), which follow its changes.
+    serving: Arc<Mutex<ServerSlot>>?;
     connecting: Arc<ClientConfig>?;
     /// The key log's path, empty for none.
     keyLog: Vector<u8>;
@@ -43,7 +44,8 @@ public struct TlsConfig {
         config.setAlpnFallback(true); // as web_tls's server: no protocol in common is no ALPN, not a refusal
         let shared = memory(Arc.create(config))?;
         let slot = ServerSlot { config: shared, version: 0 };
-        return Ok(TlsConfig { serving: memory(Mutex.create(slot))?, connecting: null, keyLog: Vector<u8>.create() });
+        let serving = memory(Arc.create(memory(Mutex.create(slot))?))?;
+        return Ok(TlsConfig { serving: Some(serving), connecting: null, keyLog: Vector<u8>.create() });
     }
 
     /// A client configuration that trusts nothing yet: add `trustPem` or `trustSystem`.
@@ -197,7 +199,7 @@ public struct TlsConfig {
     /// wildcard that covers it, or the default certificate, from their next handshake. Whether it was there.
     public fn removeName(borrow this, name: StringView) -> bool {
         let m = match (borrow this.serving) {
-            Some(m) => m,
+            Some(m) => m.get(),
             null => { return false; },
         };
         while (true) {
@@ -353,13 +355,21 @@ public struct TlsConfig {
     /// web_tls's `quicContext`. A later change (`reload`, `addName`) makes a new one and leaves this one as it is.
     public fn serverConfiguration(borrow this) -> Arc<ServerConfig>? => this.serverSnapshot();
 
+    /// The server's configuration as a source that follows it, or null for a client's: for QUIC (ceetls_quic), whose
+    /// server context takes each new connection's configuration from it, so that `reload`, `addName`, `removeName`
+    /// and `rotateTicketKeys` reach new QUIC handshakes as they reach new TCP ones.
+    public fn serverSource(borrow this) -> ServerConfigSource? => match (borrow this.serving) {
+        Some(m) => Some(ServerConfigSource { slot: m.clone() }),
+        null => null,
+    };
+
     /// The client's ceetls configuration, or null for a server's: for QUIC (ceetls_quic).
     public fn clientConfiguration(borrow this) -> Arc<ClientConfig>? => this.clientShared();
 
     /// The server's configuration as it is now, for a new connection.
     fn serverSnapshot(borrow this) -> Arc<ServerConfig>? {
         let m = match (borrow this.serving) {
-            Some(m) => m,
+            Some(m) => m.get(),
             null => { return null; },
         };
         let (shared, _) = snapshotOf(m);
@@ -374,7 +384,7 @@ public struct TlsConfig {
 
     fn serverLock(borrow this) -> Result<borrow Mutex<ServerSlot>, TlsSetupError> =>
         match (borrow this.serving) {
-            Some(m) => Ok(m),
+            Some(m) => Ok(m.get()),
             null => Err(TlsSetupError.Internal),
         };
 
@@ -388,6 +398,36 @@ public struct TlsConfig {
             Some(c) => Ok(c),
             null => Err(TlsSetupError.Internal),
         };
+    }
+}
+
+/// A server `TlsConfig`'s configuration as it changes (`TlsConfig.serverSource`): each `current` is the one a new
+/// connection takes now. It shares the `TlsConfig`'s configuration, and outlives it.
+public struct ServerConfigSource {
+    slot: Arc<Mutex<ServerSlot>>;
+
+    /// The configuration as it is now, for a new connection: a later change makes a new one and leaves this as it is.
+    public fn current(borrow this) -> Arc<ServerConfig> {
+        let (shared, _) = snapshotOf(this.slot.get());
+        return shared;
+    }
+
+    /// Lets the configuration's QUIC connections accept 0-RTT (ceetls's `setQuicEarlyData`), from now on and in every
+    /// later change, which copies the configuration with its record of the tickets whose early data was taken: so
+    /// each ticket's early data is taken at most once across changes. TCP connections are not affected.
+    public fn allowQuicEarlyData(borrow this) -> Result<void, TlsSetupError> {
+        let m = this.slot.get();
+        while (true) {
+            let (shared, version) = snapshotOf(m);
+            var next = memory(shared.get().copy())?;
+            if (next.setQuicEarlyData(true).isErr()) {
+                return Err(TlsSetupError.Internal);
+            }
+            if (installed(m, memory(Arc.create(next))?, version)) {
+                return Ok();
+            }
+        }
+        return Ok();
     }
 }
 
