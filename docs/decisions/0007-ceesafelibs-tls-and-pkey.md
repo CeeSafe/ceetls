@@ -1,6 +1,7 @@
 # ADR 0007 — Stage 5: CeeSafeLibs' `tls` and `pkey` on ceetls
 
-**Status:** proposed 2026-12-11, at the owner's word ("coordinate with them to migrate CeeSafeLibs to ceetls").
+**Status:** accepted 2026-12-11 (the owner: "I accept ADR 0007 as recommended"): §4's four answers as recommended.
+Proposed the same day, at the owner's word ("coordinate with them to migrate CeeSafeLibs to ceetls").
 **Builds on:**
 - ADR 0001, the plan. Its §1.1 left CeeSafeLibs' `tls` and `pkey` to their owners.
 - ADR 0003, parity with `web_tls`, which gave `ceetls_web`.
@@ -203,3 +204,4 @@ About 2½ weeks.
 
 - 2026-12-11: proposed. Requirements from nats-ceesafe-92 and cee-proxy-6a (§1.2, §1.3).
 - 2026-12-11: nats-ceesafe-92 accepts §2.2's error payloads. Its conformance runs and probes do not compare the text after the colon, so the new wording needs only a touch-up in its docs. It will run nats_core (with `--sweep alloc`), the 16 conformance suites and the 20 release probes on the branches after steps 1 and 3.
+- 2026-12-11: the owner accepts the ADR ("I accept ADR 0007 as recommended"). Work starts on step 1.
