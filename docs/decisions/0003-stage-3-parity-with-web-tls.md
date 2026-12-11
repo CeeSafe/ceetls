@@ -524,6 +524,17 @@ signing carry the risk.
     - tlsfuzzer's TLS 1.2 scripts, run by hand: three faults found and fixed (ec_point_formats in the ServerHello,
       server names that are not DNS names, an empty extensions list); the run is in `docs/tlsfuzzer.md`.
 
+- 2026-12-11: `trustSystem` blocks, where web_tls's did not appear to (found by cosmostore's trial move). web_tls
+  reads the system's bundle inside OpenSSL's C, where the checker cannot see it. ceetls_web reads it in CeeSafe
+  (§2.7), so an async fn that calls `trustSystem` is refused with N0295 (the call may block).
+  - **Documented** on `TlsConfig.trustSystem` and `ClientConfig.trustSystem`: async code builds the configuration
+    in `Async.blocking`, or calls the new `trustMozilla`.
+  - **`trustMozilla`** (`TlsConfig` and `ClientConfig`; not in web_tls) trusts Mozilla's list built in and nothing
+    from the system. It reads no file, so async code may call it. A host whose own CAs are only in the system's
+    bundle still needs `trustSystem` or `trustPem`.
+  - **Tests:** `mozilla_roots_are_trusted_in_async_code` (ceetls_web, an async test, at least 100 roots). The same
+    test with `trustSystem` fails the check with N0295. `mozillaRootsAlone` (the core).
+
 ## 7. Amendment 1: the extended master secret, optional on a server's word (2026-12-10)
 
 The owner, 2026-12-10, on the switch recommended here: "Yes, add the switch as recommended."

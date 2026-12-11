@@ -75,3 +75,13 @@ fn mozilla_roots_hold_isrg_root_x2() -> Result<void, TestFailure> {
     Check.isTrue(holds(base64Of(MOZILLA_ROOTS).view(), x2.view()), "the list holds ISRG Root X2")?;
     return Ok();
 }
+
+/// `trustMozilla` reads no file, so an async fn may call it, unlike `trustSystem` (N0295): cosmostore's async
+/// clients needed one. Expected: it trusts a root store's worth of roots, and a client config with them is made.
+@test
+async fn mozilla_roots_are_trusted_in_async_code() -> Result<void, TestFailure> {
+    var c = setupOk(TlsConfig.client())?;
+    setupDone(c.trustMozilla())?;
+    let config = c.clientConfiguration() ?? { return Check.fail("a client configuration"); };
+    return Check.isTrue(config.get().rootCount() >= 100, "Mozilla's roots");
+}

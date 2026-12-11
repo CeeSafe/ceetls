@@ -46,3 +46,14 @@ fn systemRootsLoad() -> Result<void, TestFailure> {
     // The system's, and Mozilla's that the system does not have.
     return Check.isTrue(trusted >= added && trusted >= 117, "the system's and Mozilla's");
 }
+
+@test
+fn mozillaRootsAlone() -> Result<void, TestFailure> {
+    // Mozilla's list built in, without the system's: as many roots as the list has, none read from disk.
+    var config = ClientConfig.create()!;
+    let trusted = match (config.trustMozilla()) {
+        Ok(n) => n,
+        Err(_) => { return Check.fail("trustMozilla"); }
+    };
+    return Check.isTrue(trusted >= 117 && config.rootCount() == trusted, "Mozilla's roots alone");
+}

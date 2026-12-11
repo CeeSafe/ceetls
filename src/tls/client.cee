@@ -248,13 +248,18 @@ public struct ClientConfig {
         this.roots.addPem(pem, true);
 
     /// Trusts the platform's roots and Mozilla's list built in (ADR 0003 §2.7), as web_tls's `trustSystem` does:
-    /// how many roots were added (a root in both counts once).
+    /// how many roots were added (a root in both counts once). It reads the platform's bundle from disk, so it
+    /// blocks: async code calls it in `Async.blocking`, or calls `trustMozilla`.
     public fn trustSystem(borrow mut this) -> Result<usize, CertificateError> {
         let before = this.roots.length();
         let _ = this.roots.addSystem()?;
         let _ = this.roots.addMozilla()?;
         return Ok(this.roots.length() - before);
     }
+
+    /// Trusts Mozilla's list built in (curl's extract) and nothing from the platform: how many roots were added. It
+    /// reads no file, so async code may call it.
+    public fn trustMozilla(borrow mut this) -> Result<usize, CertificateError> => this.roots.addMozilla();
 
     /// Trusts one certificate (DER) as a root.
     public fn trustDer(borrow mut this, der: Slice<u8>) -> Result<void, CertificateError> => this.roots.addDer(der);
