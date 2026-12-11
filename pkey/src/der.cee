@@ -1,0 +1,382 @@
+// The DER this package reads and writes: PKCS #8 PrivateKeyInfo (RFC 5208, RFC 5958), SEC 1 ECPrivateKey
+// (RFC 5915), PKCS #1 RSAPrivateKey and RSAPublicKey (RFC 8017 §A.1), SubjectPublicKeyInfo (RFC 5280 §4.1.2.7) and
+// Ed25519's forms (RFC 8410). Reading takes definite lengths of up to four bytes; writing makes the same bytes
+// OpenSSL 3's i2d functions do, so that `der()` and `publicKey()` equal CeeSafeLibs' pkey's.
+
+const TAG_INTEGER: u8 = 0x02;
+const TAG_BIT_STRING: u8 = 0x03;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_NULL: u8 = 0x05;
+const TAG_OID: u8 = 0x06;
+const TAG_SEQUENCE: u8 = 0x30;
+const TAG_CONTEXT0: u8 = 0xa0;
+const TAG_CONTEXT1: u8 = 0xa1;
+
+/// rsaEncryption, 1.2.840.113549.1.1.1.
+const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+/// id-ecPublicKey, 1.2.840.10045.2.1.
+const OID_EC: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+/// prime256v1, 1.2.840.10045.3.1.7.
+const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+/// secp384r1, 1.3.132.0.34.
+const OID_P384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+/// id-Ed25519, 1.3.101.112.
+const OID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70];
+
+/// One element: its tag, and where its content starts and ends.
+struct Tlv {
+    tag: u8;
+    start: usize;
+    end: usize;
+}
+
+/// The element at `at`, within `limit`; null when it is cut short or its length is not definite.
+fn readTlv(der: Slice<u8>, at: usize, limit: usize) -> Tlv? {
+    if (at + 2 > limit || limit > der.length) {
+        return null;
+    }
+    let tag = der[at];
+    let first = der[at + 1];
+    var start = at + 2;
+    var length: usize = 0;
+    if (first < 0x80) {
+        length = first as usize;
+    } else {
+        let count = (first & 0x7f) as usize;
+        if (count == 0 || count > 4 || start + count > limit) {
+            return null;
+        }
+        for (k in 0..count) {
+            length = (length << 8) | der[start + k] as usize;
+        }
+        start += count;
+    }
+    if (length > limit - start) {
+        return null;
+    }
+    return Tlv { tag: tag, start: start, end: start + length };
+}
+
+/// The element at `at` if its tag is `tag`.
+fn expectTlv(der: Slice<u8>, at: usize, limit: usize, tag: u8) -> Tlv? {
+    let t = readTlv(der, at, limit) ?? { return null; };
+    if (t.tag != tag) {
+        return null;
+    }
+    return t;
+}
+
+/// An element's content.
+fn contentOf(der: Slice<u8>, t: Tlv) -> Slice<u8> => der[t.start..t.end];
+
+/// Appends `tag`, the DER length of `length`, and nothing else: the content follows.
+fn putHeader(out: borrow mut Vector<u8>, tag: u8, length: usize) -> Result<void, AllocError> {
+    out.push(tag)?;
+    if (length < 0x80) {
+        return out.push(truncate<u8>(length));
+    }
+    if (length < 0x100) {
+        out.push(0x81)?;
+        return out.push(truncate<u8>(length));
+    }
+    if (length < 0x10000) {
+        out.push(0x82)?;
+        out.push(truncate<u8>(length >> 8))?;
+        return out.push(truncate<u8>(length));
+    }
+    out.push(0x83)?;
+    out.push(truncate<u8>(length >> 16))?;
+    out.push(truncate<u8>(length >> 8))?;
+    return out.push(truncate<u8>(length));
+}
+
+/// Appends a whole element.
+fn putTlv(out: borrow mut Vector<u8>, tag: u8, content: Slice<u8>) -> Result<void, AllocError> {
+    putHeader(out, tag, content.length)?;
+    return out.extend(content);
+}
+
+/// Appends a non-negative INTEGER of big-endian `value`: leading zeros dropped, and one 0 put back when the top bit
+/// is set.
+fn putUnsigned(out: borrow mut Vector<u8>, value: Slice<u8>) -> Result<void, AllocError> {
+    var at: usize = 0;
+    while (at + 1 < value.length && value[at] == 0) {
+        at += 1;
+    }
+    let digits = value[at..];
+    let pad = digits.length > 0 && digits[0] >= 0x80;
+    putHeader(out, TAG_INTEGER, digits.length + (if (pad) 1 else 0))?;
+    if (pad) {
+        out.push(0)?;
+    }
+    return out.extend(digits);
+}
+
+/// The AlgorithmIdentifier of a key: rsaEncryption with NULL, id-ecPublicKey with its curve, or id-Ed25519 alone.
+fn putAlgorithm(out: borrow mut Vector<u8>, kind: KeyKind) -> Result<void, AllocError> {
+    var inner = Vector<u8>.create();
+    match (kind) {
+        KeyKind.Rsa => {
+            putTlv(mut inner, TAG_OID, OID_RSA[..])?;
+            putTlv(mut inner, TAG_NULL, [])?;
+        }
+        KeyKind.EcP256 => {
+            putTlv(mut inner, TAG_OID, OID_EC[..])?;
+            putTlv(mut inner, TAG_OID, OID_P256[..])?;
+        }
+        KeyKind.EcP384 => {
+            putTlv(mut inner, TAG_OID, OID_EC[..])?;
+            putTlv(mut inner, TAG_OID, OID_P384[..])?;
+        }
+        KeyKind.Ed25519 => { putTlv(mut inner, TAG_OID, OID_ED25519[..])?; }
+    }
+    return putTlv(out, TAG_SEQUENCE, inner.view());
+}
+
+/// PrivateKeyInfo: version 0, the algorithm, and `privateKey` in an OCTET STRING.
+fn pkcs8Of(kind: KeyKind, privateKey: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var body = Vector<u8>.create();
+    putTlv(mut body, TAG_INTEGER, [0u8][..])?;
+    putAlgorithm(mut body, kind)?;
+    putTlv(mut body, TAG_OCTET_STRING, privateKey)?;
+    var out = Vector<u8>.create();
+    putTlv(mut out, TAG_SEQUENCE, body.view())?;
+    wipeVector(mut body);
+    return Ok(out);
+}
+
+/// An EC key's PKCS #8, as OpenSSL writes it: the ECPrivateKey has version 1, the scalar and [1] the public point,
+/// and no [0] parameters (the algorithm names the curve).
+fn ecPkcs8Of(kind: KeyKind, scalar: Slice<u8>, point: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var key = Vector<u8>.create();
+    putTlv(mut key, TAG_INTEGER, [1u8][..])?;
+    putTlv(mut key, TAG_OCTET_STRING, scalar)?;
+    putHeader(mut key, TAG_CONTEXT1, point.length + 3)?;
+    putHeader(mut key, TAG_BIT_STRING, point.length + 1)?;
+    key.push(0)?;
+    key.extend(point)?;
+    var sec1 = Vector<u8>.create();
+    putTlv(mut sec1, TAG_SEQUENCE, key.view())?;
+    wipeVector(mut key);
+    let out = pkcs8Of(kind, sec1.view());
+    wipeVector(mut sec1);
+    return out;
+}
+
+/// An Ed25519 key's PKCS #8 (RFC 8410 §7): the seed in an OCTET STRING, in the PrivateKeyInfo's OCTET STRING.
+fn ed25519Pkcs8Of(seed: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var inner = Vector<u8>.create();
+    putTlv(mut inner, TAG_OCTET_STRING, seed)?;
+    let out = pkcs8Of(KeyKind.Ed25519, inner.view());
+    wipeVector(mut inner);
+    return out;
+}
+
+/// A SubjectPublicKeyInfo: the algorithm, and `key` in a BIT STRING with no unused bits.
+fn spkiOf(kind: KeyKind, key: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var body = Vector<u8>.create();
+    putAlgorithm(mut body, kind)?;
+    putHeader(mut body, TAG_BIT_STRING, key.length + 1)?;
+    body.push(0)?;
+    body.extend(key)?;
+    var out = Vector<u8>.create();
+    putTlv(mut out, TAG_SEQUENCE, body.view())?;
+    return Ok(out);
+}
+
+/// An RSAPublicKey of the modulus and exponent, big-endian.
+fn rsaPublicKeyOf(modulus: Slice<u8>, exponent: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var body = Vector<u8>.create();
+    putUnsigned(mut body, modulus)?;
+    putUnsigned(mut body, exponent)?;
+    var out = Vector<u8>.create();
+    putTlv(mut out, TAG_SEQUENCE, body.view())?;
+    return Ok(out);
+}
+
+/// What a PrivateKeyInfo holds: the kind and where its privateKey OCTET STRING's content is.
+struct KeyInfo {
+    kind: KeyKind;
+    privateKey: Tlv;
+}
+
+/// Reads a PrivateKeyInfo or OneAsymmetricKey (version 0 or 1) on rsaEncryption, id-ecPublicKey on P-256 or
+/// P-384, or id-Ed25519; attributes and a public key after it are allowed. Null for anything else.
+fn readPkcs8(der: Slice<u8>) -> KeyInfo? {
+    let outer = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
+    if (outer.end != der.length) {
+        return null;
+    }
+    let version = expectTlv(der, outer.start, outer.end, TAG_INTEGER) ?? { return null; };
+    if (version.end - version.start != 1 || der[version.start] > 1) {
+        return null;
+    }
+    let algorithm = expectTlv(der, version.end, outer.end, TAG_SEQUENCE) ?? { return null; };
+    let oid = expectTlv(der, algorithm.start, algorithm.end, TAG_OID) ?? { return null; };
+    let id = contentOf(der, oid);
+    var kind = KeyKind.Rsa;
+    if (id == OID_RSA[..]) {
+        // NULL parameters, or none.
+        if (oid.end != algorithm.end) {
+            let none = expectTlv(der, oid.end, algorithm.end, TAG_NULL) ?? { return null; };
+            if (none.start != none.end || none.end != algorithm.end) {
+                return null;
+            }
+        }
+    } else if (id == OID_EC[..]) {
+        let curve = expectTlv(der, oid.end, algorithm.end, TAG_OID) ?? { return null; };
+        if (curve.end != algorithm.end) {
+            return null;
+        }
+        let named = contentOf(der, curve);
+        if (named == OID_P256[..]) {
+            kind = KeyKind.EcP256;
+        } else if (named == OID_P384[..]) {
+            kind = KeyKind.EcP384;
+        } else {
+            return null;
+        }
+    } else if (id == OID_ED25519[..]) {
+        if (oid.end != algorithm.end) {
+            return null; // RFC 8410 §3: the parameters MUST be absent
+        }
+        kind = KeyKind.Ed25519;
+    } else {
+        return null;
+    }
+    let key = expectTlv(der, algorithm.end, outer.end, TAG_OCTET_STRING) ?? { return null; };
+    return KeyInfo { kind: kind, privateKey: key };
+}
+
+/// The scalar of an ECPrivateKey (version 1) of `length` bytes, left-padded with zeros if it was written shorter:
+/// null when malformed or longer.
+fn ecScalarOf(der: Slice<u8>, at: usize, limit: usize, length: usize, out: SliceMut<u8>) -> bool {
+    let key = expectTlv(der, at, limit, TAG_SEQUENCE) ?? { return false; };
+    let version = expectTlv(der, key.start, key.end, TAG_INTEGER) ?? { return false; };
+    if (version.end - version.start != 1 || der[version.start] != 1) {
+        return false;
+    }
+    let scalar = expectTlv(der, version.end, key.end, TAG_OCTET_STRING) ?? { return false; };
+    let n = scalar.end - scalar.start;
+    if (n == 0 || n > length) {
+        return false;
+    }
+    for (k in 0..length - n) {
+        out[k] = 0;
+    }
+    out[length - n..length].copyFrom(der[scalar.start..scalar.end]);
+    return true;
+}
+
+/// The curve an ECPrivateKey's [0] parameters name, when it has them: OID_P256's or OID_P384's kind; null when it
+/// has none, Some(Rsa) when they name another curve.
+fn ecParametersOf(der: Slice<u8>, at: usize, limit: usize) -> KeyKind? {
+    let key = expectTlv(der, at, limit, TAG_SEQUENCE) ?? { return Some(KeyKind.Rsa); };
+    let version = expectTlv(der, key.start, key.end, TAG_INTEGER) ?? { return Some(KeyKind.Rsa); };
+    let scalar = expectTlv(der, version.end, key.end, TAG_OCTET_STRING) ?? { return Some(KeyKind.Rsa); };
+    let next = readTlv(der, scalar.end, key.end) ?? { return null; };
+    if (next.tag != TAG_CONTEXT0) {
+        return null;
+    }
+    let curve = expectTlv(der, next.start, next.end, TAG_OID) ?? { return Some(KeyKind.Rsa); };
+    let named = contentOf(der, curve);
+    if (named == OID_P256[..]) {
+        return Some(KeyKind.EcP256);
+    }
+    if (named == OID_P384[..]) {
+        return Some(KeyKind.EcP384);
+    }
+    return Some(KeyKind.Rsa);
+}
+
+/// The modulus and public exponent of an RSAPrivateKey (version 0, two primes): the content of its second and
+/// third INTEGERs.
+fn rsaPublicPartsOf(der: Slice<u8>, at: usize, limit: usize) -> (Tlv, Tlv)? {
+    let key = expectTlv(der, at, limit, TAG_SEQUENCE) ?? { return null; };
+    let version = expectTlv(der, key.start, key.end, TAG_INTEGER) ?? { return null; };
+    let n = expectTlv(der, version.end, key.end, TAG_INTEGER) ?? { return null; };
+    let e = expectTlv(der, n.end, key.end, TAG_INTEGER) ?? { return null; };
+    return (n, e);
+}
+
+/// The modulus and exponent of an RSA public key in DER: a SubjectPublicKeyInfo on rsaEncryption, or a bare
+/// RSAPublicKey. Null for anything else, an EC key's SPKI included.
+fn rsaPublicKeyParts(der: Slice<u8>) -> (Tlv, Tlv)? {
+    let outer = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
+    if (outer.end != der.length) {
+        return null;
+    }
+    let first = readTlv(der, outer.start, outer.end) ?? { return null; };
+    var at = outer.start;
+    var limit = outer.end;
+    if (first.tag == TAG_SEQUENCE) {
+        // SubjectPublicKeyInfo
+        let oid = expectTlv(der, first.start, first.end, TAG_OID) ?? { return null; };
+        if (contentOf(der, oid) != OID_RSA[..]) {
+            return null;
+        }
+        let bits = expectTlv(der, first.end, outer.end, TAG_BIT_STRING) ?? { return null; };
+        if (bits.end == bits.start || der[bits.start] != 0 || bits.end != outer.end) {
+            return null;
+        }
+        let key = expectTlv(der, bits.start + 1, bits.end, TAG_SEQUENCE) ?? { return null; };
+        if (key.end != bits.end) {
+            return null;
+        }
+        at = key.start;
+        limit = key.end;
+    }
+    let n = expectTlv(der, at, limit, TAG_INTEGER) ?? { return null; };
+    let e = expectTlv(der, n.end, limit, TAG_INTEGER) ?? { return null; };
+    if (e.end != limit) {
+        return null;
+    }
+    return (n, e);
+}
+
+/// The curve and point of an EC SubjectPublicKeyInfo on P-256 or P-384; null for anything else.
+fn ecPublicKeyOf(der: Slice<u8>) -> (KeyKind, Tlv)? {
+    let outer = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
+    if (outer.end != der.length) {
+        return null;
+    }
+    let algorithm = expectTlv(der, outer.start, outer.end, TAG_SEQUENCE) ?? { return null; };
+    let oid = expectTlv(der, algorithm.start, algorithm.end, TAG_OID) ?? { return null; };
+    if (contentOf(der, oid) != OID_EC[..]) {
+        return null;
+    }
+    let curve = expectTlv(der, oid.end, algorithm.end, TAG_OID) ?? { return null; };
+    let named = contentOf(der, curve);
+    let kind = if (named == OID_P256[..]) KeyKind.EcP256 else if (named == OID_P384[..]) KeyKind.EcP384 else {
+        return null;
+    };
+    let bits = expectTlv(der, algorithm.end, outer.end, TAG_BIT_STRING) ?? { return null; };
+    if (bits.end == bits.start || der[bits.start] != 0 || bits.end != outer.end) {
+        return null;
+    }
+    return (kind, Tlv { tag: TAG_BIT_STRING, start: bits.start + 1, end: bits.end });
+}
+
+/// The bits of a big-endian unsigned integer.
+fn bitLength(value: Slice<u8>) -> usize {
+    var at: usize = 0;
+    while (at < value.length && value[at] == 0) {
+        at += 1;
+    }
+    if (at == value.length) {
+        return 0;
+    }
+    var bits = 8 * (value.length - at);
+    var top = value[at];
+    while (top < 0x80) {
+        top = top << 1;
+        bits -= 1;
+    }
+    return bits;
+}
+
+/// Zeroes a vector that held key material.
+fn wipeVector(v: borrow mut Vector<u8>) {
+    let bytes = v.viewMut();
+    Secret.wipe(mut bytes);
+}

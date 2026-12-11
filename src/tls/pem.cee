@@ -328,3 +328,16 @@ fn rsaKeyFromDer(der: Slice<u8>) -> RsaPrivateKey? {
     let wrapped = expectTlv(der, second.end, outer.end, TAG_OCTET_STRING) ?? { return null; };
     return rsaKeyFromPkcs1(der, wrapped.start, wrapped.end);
 }
+
+/// PEM (RFC 7468) for other packages, such as ceetls_pkey (ADR 0007).
+public struct Pem {
+    /// Every block of `pem` labelled `label` ("PRIVATE KEY", "CERTIFICATE", ...), decoded, in order, in place of
+    /// what `into` held. False when a block of that label does not decode or does not end. The base64 is decoded in time that does not depend on its
+    /// value, so private keys may pass through.
+    public fn blocks(
+        pem: Slice<u8>,
+        label: StringView,
+        into: borrow mut Vector<Vector<u8>>,
+    ) -> Result<bool, AllocError> =>
+        pemBlocks(pem, label, into);
+}

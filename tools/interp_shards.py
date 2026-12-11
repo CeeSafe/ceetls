@@ -32,7 +32,8 @@ SHARDS = [
     ["wycheproofRsaPkcs1Rsa8192Cases1", "wycheproofRsaPkcs1Rsa8192Cases2",  # 10 + 10
      "wycheproofRsaPkcs1Rsa4096", "wycheproofP384EcdsaDer"],       # 10 + 9
     ["wycheproofP256", "x25519", "wycheproofRsaSignCases1",        # 9 + 9 + 8
-     "wycheproofRsaPkcs1Rsa3072", "wycheproofRsaPkcs1Rsa2048"],    # 7 + 5
+     "wycheproofRsaPkcs1Rsa3072", "wycheproofRsaPkcs1Rsa2048",    # 7 + 5
+     "d25519", "rsaGenerat"],                                   # Ed25519 ~5, RSA key generation ~3.5 (ADR 0007)
     [],                                                            # half of the rest
     [],                                                            # the other half; the rest is some 64 min
 ]

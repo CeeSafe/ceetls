@@ -1,0 +1,406 @@
+// CeeSafeLibs' `pkey` API over ceetls (ADR 0007 §2.1): keys and signatures without OpenSSL. The same types,
+// methods and enum cases, with the same meanings; a consumer switches by changing its `pkey` dependency to this
+// package and its imports from `pkey.X` to `ceetls_pkey.X`.
+//
+// Where it differs from `pkey` (ADR 0007 §2.2):
+// - RSA private keys are 2048 to 8192 bits, two primes (`RsaPrivateKey`'s range). Verification takes RSA public keys
+//   from 1024 bits, as before; smaller ones are `WeakKey`.
+// - `generate` makes RSA keys of 2048, 3072 or 4096 bits; other sizes are `BadKey`.
+// - `fromDer` takes PKCS #8 only, as its documentation always said; `fromPem` also takes PKCS #1 (`RSA PRIVATE KEY`)
+//   and SEC 1 (`EC PRIVATE KEY`), and `der()` is then PKCS #8, as OpenSSL writes it.
+
+import ceetls;
+
+/// What went wrong with a key.
+public enum KeyError {
+    /// Not a private key this package can use (RSA, Ed25519, P-256 or P-384, in PKCS #8 DER or, for `fromPem`,
+    /// PEM).
+    BadKey,
+    OutOfMemory,
+    /// The key could not be made or used.
+    Failed,
+}
+
+/// The kinds of key.
+public enum KeyKind {
+    Rsa,
+    Ed25519,
+    /// ECDSA on NIST P-256 (secp256r1), signing with SHA-256.
+    EcP256,
+    /// ECDSA on NIST P-384 (secp384r1), signing with SHA-384.
+    EcP384,
+}
+
+fn grown<T>(r: Result<T, AllocError>) -> Result<T, KeyError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(KeyError.OutOfMemory),
+};
+
+/// The key a PrivateKeyInfo holds, made: what `sign` and `publicKey` use.
+enum Signer {
+    Rsa(RsaPrivateKey),
+    Ed25519(Ed25519PrivateKey),
+    P256(P256PrivateKey),
+    P384(P384PrivateKey),
+}
+
+/// The key of a PKCS #8 DER, checked; null when it is not one this package can use.
+fn signerOf(der: Slice<u8>) -> (KeyKind, Signer)? {
+    let info = readPkcs8(der) ?? { return null; };
+    let inner = info.privateKey;
+    match (info.kind) {
+        KeyKind.Rsa => {
+            let key = RsaPrivateKey.fromDer(der[inner.start..inner.end]) ?? { return null; };
+            return (KeyKind.Rsa, Signer.Rsa(key));
+        }
+        KeyKind.Ed25519 => {
+            let seed = expectTlv(der, inner.start, inner.end, TAG_OCTET_STRING) ?? { return null; };
+            if (seed.end != inner.end) {
+                return null;
+            }
+            let key = Ed25519PrivateKey.fromSeed(der[seed.start..seed.end]) ?? { return null; };
+            return (KeyKind.Ed25519, Signer.Ed25519(key));
+        }
+        KeyKind.EcP256 => {
+            var scalar = [0u8; 32];
+            if (!ecScalarOf(
+                der,
+                inner.start,
+                inner.end,
+                32,
+                mut scalar[..],
+            ) || !curveAgrees(der, inner, KeyKind.EcP256)) {
+                Secret.wipe(mut scalar);
+                return null;
+            }
+            let key = P256PrivateKey.fromBytes(scalar[..]);
+            Secret.wipe(mut scalar);
+            let k = key ?? { return null; };
+            return (KeyKind.EcP256, Signer.P256(k));
+        }
+        KeyKind.EcP384 => {
+            var scalar = [0u8; 48];
+            if (!ecScalarOf(
+                der,
+                inner.start,
+                inner.end,
+                48,
+                mut scalar[..],
+            ) || !curveAgrees(der, inner, KeyKind.EcP384)) {
+                Secret.wipe(mut scalar);
+                return null;
+            }
+            let key = P384PrivateKey.fromBytes(scalar[..]);
+            Secret.wipe(mut scalar);
+            let k = key ?? { return null; };
+            return (KeyKind.EcP384, Signer.P384(k));
+        }
+    }
+}
+
+/// Whether an ECPrivateKey's own [0] parameters, if it has them, name the same curve as the algorithm.
+fn curveAgrees(der: Slice<u8>, inner: Tlv, kind: KeyKind) -> bool =>
+    match (ecParametersOf(der, inner.start, inner.end)) {
+        null => true,
+        Some(KeyKind.EcP256) => kind == KeyKind.EcP256,
+        Some(KeyKind.EcP384) => kind == KeyKind.EcP384,
+        Some(_) => false,
+    };
+
+/// The PKCS #8 of a PEM private key: a PRIVATE KEY block as it is, an RSA PRIVATE KEY (PKCS #1) wrapped, an EC
+/// PRIVATE KEY (SEC 1, on P-256 or P-384) rewritten as OpenSSL writes PKCS #8. Exactly one block.
+fn pkcs8OfPem(pem: Slice<u8>) -> Result<Vector<u8>, KeyError> {
+    var pkcs8 = Vector<Vector<u8>>.create();
+    var pkcs1 = Vector<Vector<u8>>.create();
+    var sec1 = Vector<Vector<u8>>.create();
+    let good = grown(
+        Pem.blocks(pem, "PRIVATE KEY", mut pkcs8),
+    )? && grown(Pem.blocks(pem, "RSA PRIVATE KEY", mut pkcs1))? &&
+        grown(Pem.blocks(pem, "EC PRIVATE KEY", mut sec1))?;
+    let result: Result<Vector<u8>, KeyError> = if (!good || pkcs8.length + pkcs1.length + sec1.length != 1) Err(
+        KeyError.BadKey,
+    )
+        else if (pkcs8.length == 1) grown(copied(pkcs8[0].view()))
+        else if (pkcs1.length == 1) grown(pkcs8Of(KeyKind.Rsa, pkcs1[0].view()))
+        else sec1AsPkcs8(sec1[0].view());
+    wipeAll(mut pkcs8);
+    wipeAll(mut pkcs1);
+    wipeAll(mut sec1);
+    return result;
+}
+
+fn copied(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.withCapacity(bytes.length)?;
+    out.extend(bytes)?;
+    return Ok(out);
+}
+
+/// A SEC 1 ECPrivateKey with [0] parameters naming P-256 or P-384, as PKCS #8.
+fn sec1AsPkcs8(der: Slice<u8>) -> Result<Vector<u8>, KeyError> {
+    let kind = ecParametersOf(der, 0, der.length) ?? { return Err(KeyError.BadKey); };
+    match (kind) {
+        KeyKind.EcP256 => {
+            var scalar = [0u8; 32];
+            if (!ecScalarOf(der, 0, der.length, 32, mut scalar[..])) {
+                return Err(KeyError.BadKey);
+            }
+            let key = P256PrivateKey.fromBytes(scalar[..]) ?? {
+                Secret.wipe(mut scalar);
+                return Err(KeyError.BadKey);
+            };
+            let out = grown(ecPkcs8Of(KeyKind.EcP256, scalar[..], key.publicKey().toBytes()[..]));
+            Secret.wipe(mut scalar);
+            return out;
+        }
+        KeyKind.EcP384 => {
+            var scalar = [0u8; 48];
+            if (!ecScalarOf(der, 0, der.length, 48, mut scalar[..])) {
+                return Err(KeyError.BadKey);
+            }
+            let key = P384PrivateKey.fromBytes(scalar[..]) ?? {
+                Secret.wipe(mut scalar);
+                return Err(KeyError.BadKey);
+            };
+            let out = grown(ecPkcs8Of(KeyKind.EcP384, scalar[..], key.publicKey().toBytes()[..]));
+            Secret.wipe(mut scalar);
+            return out;
+        }
+        _ => { return Err(KeyError.BadKey); }
+    }
+}
+
+fn wipeAll(blocks: borrow mut Vector<Vector<u8>>) {
+    for (i in 0..blocks.length) {
+        let bytes = blocks[i].viewMut();
+        Secret.wipe(mut bytes);
+    }
+}
+
+/// `length` random bytes that `take` accepts as a scalar, drawn until it does: a P-256 or P-384 private key.
+fn randomScalar(out: SliceMut<u8>, kind: KeyKind) -> Result<void, KeyError> {
+    for (attempt in 0..64) {
+        if (Random.fill(mut out).isErr()) {
+            return Err(KeyError.Failed);
+        }
+        let taken = match (kind) {
+            KeyKind.EcP256 => P256PrivateKey.fromBytes(out).isSome(),
+            _ => P384PrivateKey.fromBytes(out).isSome(),
+        };
+        if (taken) {
+            return Ok();
+        }
+    }
+    return Err(KeyError.Failed);
+}
+
+/// The DER of `out` replaced by `bytes`.
+fn replaced(out: borrow mut Vector<u8>, bytes: Slice<u8>) -> Result<void, KeyError> {
+    out.clear();
+    return grown(out.extend(bytes));
+}
+
+/// A private key: PKCS #8 DER, RSA, Ed25519, P-256 or P-384. Store `der()`; keep it secret.
+@noncopy
+public struct PrivateKey {
+    bytes: Vector<u8>;
+    kind: KeyKind;
+
+    /// The key in `der` (PKCS #8), checked.
+    public fn fromDer(der: Slice<u8>) -> Result<PrivateKey, KeyError> {
+        let (kind, _) = signerOf(der) ?? { return Err(KeyError.BadKey); };
+        return Ok(PrivateKey { bytes: grown(copied(der))?, kind: kind });
+    }
+
+    /// A PEM private key (PKCS #8 `PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY`), as from another server or
+    /// openssl.
+    public fn fromPem(pem: Slice<u8>) -> Result<PrivateKey, KeyError> {
+        var der = pkcs8OfPem(pem)?;
+        let key = PrivateKey.fromDer(der.view());
+        wipeVector(mut der);
+        return key;
+    }
+
+    /// A new key: RSA of `bits` (2048, 3072 or 4096), or Ed25519, P-256 or P-384 (`bits` is ignored).
+    public fn generate(kind: KeyKind, bits: u32) -> Result<PrivateKey, KeyError> {
+        var der = match (kind) {
+            KeyKind.Rsa => {
+                if (bits != 2048 && bits != 3072 && bits != 4096) {
+                    return Err(KeyError.BadKey);
+                }
+                grown(generateRsaPkcs8(bits as usize))? ?? { return Err(KeyError.Failed); }
+            }
+            KeyKind.Ed25519 => {
+                var seed = [0u8; 32];
+                if (Random.fill(mut seed[..]).isErr()) {
+                    return Err(KeyError.Failed);
+                }
+                let out = grown(ed25519Pkcs8Of(seed[..]));
+                Secret.wipe(mut seed);
+                out?
+            }
+            KeyKind.EcP256 => {
+                var scalar = [0u8; 32];
+                randomScalar(mut scalar[..], kind)?;
+                let key = P256PrivateKey.fromBytes(scalar[..]) ?? { return Err(KeyError.Failed); };
+                let out = grown(ecPkcs8Of(kind, scalar[..], key.publicKey().toBytes()[..]));
+                Secret.wipe(mut scalar);
+                out?
+            }
+            KeyKind.EcP384 => {
+                var scalar = [0u8; 48];
+                randomScalar(mut scalar[..], kind)?;
+                let key = P384PrivateKey.fromBytes(scalar[..]) ?? { return Err(KeyError.Failed); };
+                let out = grown(ecPkcs8Of(kind, scalar[..], key.publicKey().toBytes()[..]));
+                Secret.wipe(mut scalar);
+                out?
+            }
+        };
+        let key = PrivateKey.fromDer(der.view());
+        wipeVector(mut der);
+        return key;
+    }
+
+    /// The PKCS #8 DER, to store.
+    public fn der(borrow this) -> Slice<u8> => this.bytes.view();
+
+    public fn isRsa(borrow this) -> bool => match (this.kind) {
+        KeyKind.Rsa => true,
+        _ => false,
+    };
+
+    /// Its kind.
+    public fn keyKind(borrow this) -> KeyKind => this.kind;
+
+    /// The public key: SubjectPublicKeyInfo DER for RSA and EC (DKIM's `p=` before base64, X.509's), the raw 32
+    /// bytes for Ed25519.
+    public fn publicKey(borrow this, out: borrow mut Vector<u8>) -> Result<void, KeyError> {
+        let der = this.bytes.view();
+        let (_, signer) = signerOf(der) ?? { return Err(KeyError.BadKey); };
+        match (signer) {
+            Signer.Rsa(_) => {
+                let info = readPkcs8(der) ?? { return Err(KeyError.BadKey); };
+                let (n, e) = rsaPublicPartsOf(der, info.privateKey.start, info.privateKey.end) ?? {
+                    return Err(KeyError.BadKey);
+                };
+                let rsa = grown(rsaPublicKeyOf(contentOf(der, n), contentOf(der, e)))?;
+                let spki = grown(spkiOf(KeyKind.Rsa, rsa.view()))?;
+                return replaced(out, spki.view());
+            }
+            Signer.Ed25519(k) => { return replaced(out, k.publicKey()[..]); }
+            Signer.P256(k) => {
+                let spki = grown(spkiOf(KeyKind.EcP256, k.publicKey().toBytes()[..]))?;
+                return replaced(out, spki.view());
+            }
+            Signer.P384(k) => {
+                let spki = grown(spkiOf(KeyKind.EcP384, k.publicKey().toBytes()[..]))?;
+                return replaced(out, spki.view());
+            }
+        }
+    }
+
+    /// Signs `data`: RSA PKCS #1 v1.5 over its SHA-256; ECDSA over its SHA-256 (P-256) or SHA-384 (P-384), as a DER
+    /// ECDSA-Sig-Value; or Ed25519 over `data` itself (DKIM's ed25519-sha256 passes the SHA-256 hash, RFC 8463).
+    public fn sign(borrow this, data: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, KeyError> {
+        let (_, signer) = signerOf(this.bytes.view()) ?? { return Err(KeyError.BadKey); };
+        match (signer) {
+            Signer.Rsa(k) => {
+                let digest = Sha256.of(data);
+                var signature = [0u8; 1024];
+                let length = k.modulusLength();
+                if (!k.signPkcs1(RsaHash.Sha256, digest[..], mut signature[..length])) {
+                    return Err(KeyError.Failed);
+                }
+                return replaced(out, signature[..length]);
+            }
+            Signer.Ed25519(k) => {
+                let signature = k.sign(data);
+                return replaced(out, signature[..]);
+            }
+            Signer.P256(k) => {
+                let raw = k.signSha256(Sha256.of(data));
+                var der = [0u8; 72];
+                let n = P256.signatureToDer(raw[..], mut der[..]) ?? { return Err(KeyError.Failed); };
+                return replaced(out, der[..n]);
+            }
+            Signer.P384(k) => {
+                let raw = k.signSha384(Sha384.of(data));
+                var der = [0u8; 104];
+                let n = P384.signatureToDer(raw[..], mut der[..]) ?? { return Err(KeyError.Failed); };
+                return replaced(out, der[..n]);
+            }
+        }
+    }
+
+    drop {
+        wipeVector(mut this.bytes);
+    }
+}
+
+/// What a verification found.
+public enum Verdict {
+    Good,
+    Bad,
+    /// The key could not be read, or is not the right kind.
+    BadKey,
+    /// An RSA key under 1024 bits, which RFC 8301 forbids.
+    WeakKey,
+    OutOfMemory,
+}
+
+fn verdictOf(good: bool) -> Verdict => if (good) Verdict.Good else Verdict.Bad;
+
+public struct Signatures {
+    /// Whether `signature` is `key`'s RSA PKCS #1 v1.5 signature of SHA-256(`data`). `key` is DER:
+    /// SubjectPublicKeyInfo or RSAPublicKey.
+    public fn verifyRsaSha256(key: Slice<u8>, data: Slice<u8>, signature: Slice<u8>) -> Verdict {
+        let (n, e) = rsaPublicKeyParts(key) ?? { return Verdict.BadKey; };
+        let modulus = contentOf(key, n);
+        if (bitLength(modulus) < 1024) {
+            return Verdict.WeakKey;
+        }
+        let rsa = RsaPublicKey.fromComponentsAtLeast(modulus, contentOf(key, e), 1024) ?? { return Verdict.BadKey; };
+        let digest = Sha256.of(data);
+        return verdictOf(rsa.verifyPkcs1(RsaHash.Sha256, digest[..], signature));
+    }
+
+    /// Whether `signature` is `key`'s Ed25519 signature of `data`. `key` is the raw 32-byte public key.
+    public fn verifyEd25519(key: Slice<u8>, data: Slice<u8>, signature: Slice<u8>) -> Verdict {
+        if (key.length != 32) {
+            return Verdict.BadKey;
+        }
+        return verdictOf(Ed25519.verify(key, data, signature));
+    }
+
+    /// Whether `signature` (DER ECDSA-Sig-Value) is `key`'s ECDSA signature of `data`: SHA-256 for a P-256 key,
+    /// SHA-384 for P-384. `key` is SubjectPublicKeyInfo DER.
+    public fn verifyEcdsa(key: Slice<u8>, data: Slice<u8>, signature: Slice<u8>) -> Verdict {
+        let (kind, point) = ecPublicKeyOf(key) ?? { return Verdict.BadKey; };
+        match (kind) {
+            KeyKind.EcP256 => {
+                let k = P256PublicKey.fromBytes(contentOf(key, point)) ?? { return Verdict.BadKey; };
+                let digest = Sha256.of(data);
+                return verdictOf(k.verifyDer(digest[..], signature));
+            }
+            _ => {
+                let k = P384PublicKey.fromBytes(contentOf(key, point)) ?? { return Verdict.BadKey; };
+                let digest = Sha384.of(data);
+                return verdictOf(k.verifyDer(digest[..], signature));
+            }
+        }
+    }
+}
+
+/// Whether a verdict is `Good`.
+public fn isGood(v: Verdict) -> bool => match (v) {
+    Verdict.Good => true,
+    _ => false,
+};
+
+/// An RSA key of `bits` in PKCS #8 (ceetls's `RsaPrivateKey.generateDer`, wrapped), or null when it could not be
+/// made.
+fn generateRsaPkcs8(bits: usize) -> Result<Vector<u8>?, AllocError> {
+    var pkcs1 = RsaPrivateKey.generateDer(bits)? ?? { return Ok(null); };
+    let out = pkcs8Of(KeyKind.Rsa, pkcs1.view());
+    wipeVector(mut pkcs1);
+    return Ok(Some(out?));
+}
