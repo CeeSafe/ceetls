@@ -40,12 +40,14 @@ public struct TlsConfig {
     /// `enableDane` was called.
     dane: bool;
 
-    /// A client configuration that verifies the server's certificate against the system's trusted roots and checks
-    /// the host name it was asked to connect to. TLS 1.2 or later. It reads the system's bundle: async code calls it
-    /// in `Async.blocking` (N0295).
+    /// A client configuration that verifies the server's certificate against the public roots and checks the host
+    /// name it was asked to connect to. TLS 1.2 or later. The roots are Mozilla's list built into ceetls (curl's
+    /// extract), which is what the systems' bundles are made from: it reads no file, so async code may call it, as it
+    /// called tls's. A CA added to the system only (a company's own) needs `trustSystem`, which reads the system's
+    /// bundle and so blocks, or `trustPem`.
     public fn client() -> Result<TlsConfig, TlsError> {
         var config = TlsConfig.clientWithoutRoots()?;
-        config.trustSystem()?;
+        config.trustMozilla()?;
         return Ok(config);
     }
 

@@ -36,9 +36,11 @@ against `tls` itself, both ways:
   - `describe` gives ceetls's words, with OpenSSL's wording for verification.
 - **`clone`.** It shares the settings as they are at that moment. A later change to either copy is that copy's
   alone. In `tls`, both copies share one OpenSSL context, so a change to one changes the other.
-- **`trustSystem`.** It reads the system's bundle in CeeSafe, so an `async fn` must call it inside
-  `Async.blocking` (N0295). It also adds Mozilla's built-in roots. `trustMozilla` is new: it adds Mozilla's roots
-  without reading any file.
+- **`client()` and `trustSystem`.** `client()` trusts Mozilla's roots built into ceetls (curl's extract), from which
+  the systems' bundles are made. It reads no file, so async code may call it, as it could call `tls`'s. A CA that
+  only the system's bundle has (a company's own) needs `trustSystem` or `trustPem`. `trustSystem` reads the bundle
+  in CeeSafe, so an `async fn` must call it inside `Async.blocking` (N0295); it adds Mozilla's roots as well.
+  `trustMozilla` is new: it adds Mozilla's roots alone.
 - **`trustPem`.** Certificates whose key ceetls cannot use are skipped. The call gives `TrustStore` if none is left.
 - **`verifyPeer` on a server.** Turned on with no trusted root, it refuses every client: `accept` gives `Config`.
 - **DANE.** Only DANE-TA(2) and DANE-EE(3) are used, as RFC 7672 asks for SMTP. A DANE-TA record that is a bare

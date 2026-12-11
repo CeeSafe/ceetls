@@ -289,3 +289,8 @@ About 2½ weeks.
     - `tls`'s whole test file now passes, its 5 DANE tests and hot reload included.
     - `tools/tls_against_tls` adds 7 DANE cases in which `ceetls_tls`'s client and `tls`'s (OpenSSL) client judge
       the same records against the same server, and agree in each. All 21 cases pass.
+- 2026-12-11: `TlsConfig.client()` trusts Mozilla's built-in roots, not the system's bundle. cee-proxy-6a found
+  that reading the bundle made `client()` blocking, so N0295 refused every async caller: sqlclient's
+  `MsSqlConfig.parse` in async code, and cee-proxy's `readKv`. `tls`'s OpenSSL read its default paths lazily, out
+  of the checker's sight. A CA found only in the system's bundle now needs an explicit `trustSystem`, which blocks,
+  or `trustPem`.
