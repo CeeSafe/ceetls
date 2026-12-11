@@ -81,6 +81,21 @@ jobs:
   # with the plain core pattern below it takes 5 minutes, as on macOS. Cores are not kept.
   # On a pull request only Linux's: macOS's sweep holds a macOS runner some 35 minutes, and pull requests waited
   # for one (or GitHub cancelled the job unstarted). macOS's sweep runs on main and by hand.
+  test-32:
+    # A 32-bit usize (ARMv7 Android tills, x86): the compiled tests as 32-bit x86 Linux (CeeSafe ADR 0192). RSA's
+    # montgomerySquare once shifted a usize by up to 63 and panicked there.
+    name: test (32-bit x86)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ceesafec and a 32-bit C library
+        run: |
+          curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+          sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - name: Tests, compiled for 32-bit x86
+        run: ceesafec test --target linux --arch x86 --cflag -m32 --jobs 4 --timeout 600
   sweep:
     name: sweep (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
