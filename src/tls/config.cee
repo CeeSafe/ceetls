@@ -357,6 +357,25 @@ public struct ServerConfig {
     public fn requestClientCertificates(borrow mut this, rootsPem: Slice<u8>) -> Result<usize, CertificateError> =>
         this.askClientCertificates(rootsPem, CLIENT_AUTH_REQUEST);
 
+    /// As `requireClientCertificates`, with the roots of `roots` (a copy): for roots that are not PEM, such as the
+    /// system's (`TrustStore.addSystem`). How many; an error, and nothing changed, for none.
+    public fn requireClientCertificatesFrom(
+        borrow mut this,
+        roots: borrow TrustStore,
+    ) -> Result<usize, CertificateError> {
+        if (roots.length() == 0) {
+            return Err(CertificateError.Malformed);
+        }
+        var id = Sha256.create();
+        id.update([CLIENT_AUTH_REQUIRE][..]);
+        id.update("roots".bytes());
+        id.update(roots.identity[..]);
+        this.clientRoots = roots.copy()?;
+        this.clientAuth = CLIENT_AUTH_REQUIRE;
+        this.clientAuthId = id.finish();
+        return Ok(roots.length());
+    }
+
     fn askClientCertificates(borrow mut this, rootsPem: Slice<u8>, mode: u8) -> Result<usize, CertificateError> {
         var roots = TrustStore.create();
         let n = roots.addPem(rootsPem, true)?;

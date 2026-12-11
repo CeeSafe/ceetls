@@ -1,0 +1,23 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceetls"
+source = "path+../.."
+
+[[package]]
+name = "ceetls_tls"
+source = "path+../../tls"
+
+[[package]]
+name = "pkey"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "75b68f0fe81f8f4052a5a5f420342611d21f6907"
+dir = "pkey"
+hash = "sha256:9ba1473a472bfe15db13dfd269744831f6e3a714f7f3d754d9d7ea21759c6313"
+
+[[package]]
+name = "tls"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "75b68f0fe81f8f4052a5a5f420342611d21f6907"
+dir = "tls"
+hash = "sha256:bfe533f16bc6f15a88049178022e1d086cfeee0425e08d3104796829e3f1d9ba"

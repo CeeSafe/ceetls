@@ -1,0 +1,39 @@
+# ceetls_tls
+
+CeeSafeLibs' `tls` API over ceetls: TLS 1.3 and 1.2 over an `AsyncTcpStream`, with no OpenSSL (ADR 0007). The types,
+methods and enum cases are `tls`'s, with the same meanings. A package switches by changing its dependency and its
+imports: `import tls.TlsStream;` becomes `import ceetls_tls.TlsStream;`.
+
+- `TlsConfig` has these constructors and methods:
+  - constructors: `client`, `clientWithoutRoots` and `server`;
+  - methods: `clone`, `isServer`, `useCertificate`, `trustSystem`, `trustPem`, `verifyPeer`, `minVersion`, `alpn`
+    and `addServerName`.
+- `TlsStream` has these:
+  - opening: `connect`, `accept`, `connectWithin` and `acceptWithin`;
+  - data: `read`, `write` and `shutdown`;
+  - details: `version`, `alpn`, `serverName`, `hasPeerCertificate` and `tcp`.
+- `TlsError`, `TlsErrors.describe` and `TlsVersion`.
+- Not yet: `TlsEngine` (step 4), `SharedTlsConfig`, `enableDane`, `connectDaneWithin` and `daneDepth` (step 5).
+
+`tests/tls_tests.cee` is `tls`'s own test file, with its fixtures. It leaves out hot reload and DANE, which come with
+step 5. `tools/tls_against_tls` runs this package against `tls` itself, both ways:
+- data and close_notify, by name and by IP address;
+- truncation;
+- mTLS, with a client certificate and without one;
+- an untrusted server, and `verifyPeer(false)`.
+
+## Where it differs from `tls`
+
+- **Error payloads (ADR 0007 §2.2).**
+  - `Handshake` and `Protocol` carry the TLS alert this side sent, or the peer's alert plus 256.
+  - `Verify` carries OpenSSL's X509_V_ERR number for ceetls's reason. Examples: 20 for an unknown issuer, 10 for
+    an expired certificate, 62 for a name the certificate lacks, and 65 for no DANE match.
+  - `describe` gives ceetls's words, with OpenSSL's wording for verification.
+- **`clone`.** It shares the settings as they are at that moment. A later change to either copy is that copy's
+  alone. In `tls`, both copies share one OpenSSL context, so a change to one changes the other.
+- **`trustSystem`.** It reads the system's bundle in CeeSafe, so an `async fn` must call it inside
+  `Async.blocking` (N0295). It also adds Mozilla's built-in roots. `trustMozilla` is new: it adds Mozilla's roots
+  without reading any file.
+- **`trustPem`.** Certificates whose key ceetls cannot use are skipped. The call gives `TrustStore` if none is left.
+- **`verifyPeer` on a server.** Turned on with no trusted root, it refuses every client: `accept` gives `Config`.
+- **Keys.** Server keys are P-256, P-384 or RSA from 2048 to 8192 bits. Client keys are P-256.

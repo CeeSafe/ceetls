@@ -237,3 +237,23 @@ About 2½ weeks.
     - `generate(Rsa, bits)` takes 2048, 3072 or 4096; other sizes give `BadKey`, as `pkey`'s tests expect for 512.
     - `fromDer` takes PKCS #8 only. `fromPem` converts PKCS #1 and SEC 1 keys to PKCS #8, as OpenSSL does.
   - **Made public in ceetls** for the new package: `Pem.blocks` and `RsaPublicKey.fromComponentsAtLeast`.
+- 2026-12-11: step 3 (`ceetls_tls`: `TlsConfig`, `TlsStream`, `TlsError`, `TlsErrors`, `TlsVersion`):
+  - **Over ceetls's core, not over `ceetls_web`.** This deviates from §2.1. `ceetls_web`'s configuration maps every
+    failure to web_core's `NetError` and brings web_core with it. `ceetls_tls` instead drives `ClientConnection`
+    and `ServerConnection` over an `AsyncTcpStream` itself, as `ceetls_web`'s transport does. So nats-ceesafe and
+    PostgresClient take no web package, and there is still only one TLS stack.
+  - **Two additions to the core:**
+    - `ClientConfig.setServerVerification(false)`, for `verifyPeer(false)`. PostgreSQL's `sslmode=require`,
+      opportunistic SMTP and nats' `insecure` option use it. Any chain and any name are taken, but the
+      handshake's signature is still checked against the leaf that was sent. Sessions made this way are bound
+      apart, so a client that verifies never resumes one.
+    - `ServerConfig.requireClientCertificatesFrom(TrustStore)`, for a server's `trustSystem` (nats' routes).
+  - **`Verify(n)` uses OpenSSL's X509_V_ERR numbers** for ceetls's reasons (20, 10, 62, and so on). §2.2 said
+    "ceetls's reason". The numbers keep the payloads consumers' logs already show, and DANE's 65 stays one of them.
+  - **Tests:**
+    - `tls`'s own test file passes against `ceetls_tls`: all 11 tests, leaving out hot reload and DANE (step 5)
+      and `TlsEngine` (step 4).
+    - 6 tests of its own.
+    - `tools/tls_against_tls` passes its 12 cases against `tls` itself (OpenSSL 3), both ways: data and
+      close_notify, by name and by IP address; truncation; mTLS with and without a client certificate; an
+      untrusted server; and `verifyPeer(false)`.

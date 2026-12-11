@@ -1,0 +1,331 @@
+// CeeSafeLibs tls's TlsConfig over ceetls's ClientConfig and ServerConfig (ADR 0007 §2.1). A configuration is shared
+// with its connections by `Arc`; a change makes a new one, so connections already made keep what they started with.
+import ceetls;
+
+/// The lowest protocol version a configuration accepts.
+public enum TlsVersion {
+    Tls12,
+    Tls13,
+}
+
+/// A server's certificate chain and key, as PEM, kept for `addServerName`. The key is wiped when it goes.
+struct CertificatePem {
+    chain: Vector<u8>;
+    key: Vector<u8>;
+
+    drop {
+        let k = this.key.viewMut();
+        Secret.wipe(mut k);
+    }
+}
+
+/// TLS settings for one side of a connection: a certificate, trusted roots, verification, ALPN and SNI.
+///
+/// Configure it with `borrow mut` methods, then share it: any number of connections may borrow it at once, on any
+/// thread. `clone` is cheap and shares the settings as they are; unlike `tls`'s, a change made to a clone afterwards
+/// is the clone's alone.
+@noncopy
+public struct TlsConfig {
+    /// A client's settings.
+    connecting: Arc<ClientConfig>?;
+    /// A server's settings without client certificates, and with them as `verifyPeer` and the roots ask: what
+    /// `accept` uses.
+    base: Arc<ServerConfig>?;
+    serving: Arc<ServerConfig>?;
+    certificate: Arc<CertificatePem>?;
+    /// A server's roots for client certificates.
+    roots: Arc<TrustStore>;
+    /// A server's `verifyPeer`.
+    verify: bool;
+
+    /// A client configuration that verifies the server's certificate against the system's trusted roots and checks
+    /// the host name it was asked to connect to. TLS 1.2 or later. It reads the system's bundle: async code calls it
+    /// in `Async.blocking` (N0295).
+    public fn client() -> Result<TlsConfig, TlsError> {
+        var config = TlsConfig.clientWithoutRoots()?;
+        config.trustSystem()?;
+        return Ok(config);
+    }
+
+    /// A client configuration that trusts nothing yet: add roots with `trustPem`, `trustSystem` or `trustMozilla`.
+    public fn clientWithoutRoots() -> Result<TlsConfig, TlsError> {
+        let c = grown(ClientConfig.create())?;
+        return Ok(TlsConfig {
+            connecting: Some(grown(Arc.create(c))?),
+            base: null,
+            serving: null,
+            certificate: null,
+            roots: grown(Arc.create(TrustStore.create()))?,
+            verify: false,
+        });
+    }
+
+    /// A server configuration presenting the PEM certificate chain `chainPem` (the leaf first, then any
+    /// intermediates) with the PEM private key `keyPem` (P-256, P-384 or RSA). Client certificates are not requested.
+    public fn server(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<TlsConfig, TlsError> {
+        let s = ServerConfig.create(chainPem, keyPem).mapErr(setupError)?;
+        let shared = grown(Arc.create(s))?;
+        return Ok(TlsConfig {
+            connecting: null,
+            base: Some(shared.clone()),
+            serving: Some(shared),
+            certificate: Some(grown(Arc.create(certificatePem(chainPem, keyPem)?))?),
+            roots: grown(Arc.create(TrustStore.create()))?,
+            verify: false,
+        });
+    }
+
+    /// Another reference to the same settings.
+    public fn clone(borrow this) -> TlsConfig => TlsConfig {
+        connecting: match (borrow this.connecting) {
+            Some(c) => Some(c.clone()),
+            null => null,
+        },
+        base: match (borrow this.base) {
+            Some(s) => Some(s.clone()),
+            null => null,
+        },
+        serving: match (borrow this.serving) {
+            Some(s) => Some(s.clone()),
+            null => null,
+        },
+        certificate: match (borrow this.certificate) {
+            Some(c) => Some(c.clone()),
+            null => null,
+        },
+        roots: this.roots.clone(),
+        verify: this.verify,
+    };
+
+    /// Whether this is a server configuration.
+    public fn isServer(borrow this) -> bool => this.base.isSome();
+
+    /// For a server, replaces the certificate chain and private key (PEM); for a client, sets the certificate it
+    /// presents when a server asks for one. Connections already made keep the old one.
+    public fn useCertificate(borrow mut this, chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<void, TlsError> {
+        match (borrow this.connecting) {
+            Some(c) => {
+                var next = grown(c.get().copy())?;
+                next.setCertificate(chainPem, keyPem).mapErr(setupError)?;
+                this.connecting = Some(grown(Arc.create(next))?);
+                return Ok();
+            }
+            null => {}
+        }
+        var next = grown(this.baseConfig().copy())?;
+        next.reload(chainPem, keyPem).mapErr(setupError)?;
+        this.certificate = Some(grown(Arc.create(certificatePem(chainPem, keyPem)?))?);
+        return this.serve(next);
+    }
+
+    /// Trusts the system's roots and Mozilla's list built in. It reads the system's bundle, so async code calls it in
+    /// `Async.blocking` (N0295). For a server, the roots client certificates are checked against.
+    public fn trustSystem(borrow mut this) -> Result<void, TlsError> {
+        match (borrow this.connecting) {
+            Some(c) => {
+                var next = grown(c.get().copy())?;
+                let added = next.trustSystem().ok() ?? { return Err(TlsError.TrustStore); };
+                if (added == 0 && next.rootCount() == 0) {
+                    return Err(TlsError.TrustStore);
+                }
+                this.connecting = Some(grown(Arc.create(next))?);
+                return Ok();
+            }
+            null => {}
+        }
+        var roots = this.roots.get().copy().ok() ?? { return Err(TlsError.OutOfMemory); };
+        let _ = roots.addSystem().ok() ?? { return Err(TlsError.TrustStore); };
+        let _ = roots.addMozilla().ok() ?? { return Err(TlsError.TrustStore); };
+        return this.trustRoots(roots);
+    }
+
+    /// Trusts Mozilla's list built in (curl's extract) and nothing from the system. It reads no file. Not in `tls`.
+    public fn trustMozilla(borrow mut this) -> Result<void, TlsError> {
+        match (borrow this.connecting) {
+            Some(c) => {
+                var next = grown(c.get().copy())?;
+                let _ = next.trustMozilla().ok() ?? { return Err(TlsError.TrustStore); };
+                this.connecting = Some(grown(Arc.create(next))?);
+                return Ok();
+            }
+            null => {}
+        }
+        var roots = this.roots.get().copy().ok() ?? { return Err(TlsError.OutOfMemory); };
+        let _ = roots.addMozilla().ok() ?? { return Err(TlsError.TrustStore); };
+        return this.trustRoots(roots);
+    }
+
+    /// Trusts every certificate in `pem` (one or more PEM blocks). Certificates whose key ceetls cannot use are left
+    /// out; `TrustStore` when none is left.
+    public fn trustPem(borrow mut this, pem: Slice<u8>) -> Result<void, TlsError> {
+        match (borrow this.connecting) {
+            Some(c) => {
+                var next = grown(c.get().copy())?;
+                match (next.trustPem(pem)) {
+                    Ok(0) => { return Err(TlsError.TrustStore); }
+                    Ok(_) => {}
+                    Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+                    Err(_) => { return Err(TlsError.TrustStore); }
+                }
+                this.connecting = Some(grown(Arc.create(next))?);
+                return Ok();
+            }
+            null => {}
+        }
+        var roots = this.roots.get().copy().ok() ?? { return Err(TlsError.OutOfMemory); };
+        match (roots.addPem(pem, true)) {
+            Ok(0) => { return Err(TlsError.TrustStore); }
+            Ok(_) => {}
+            Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(_) => { return Err(TlsError.TrustStore); }
+        }
+        return this.trustRoots(roots);
+    }
+
+    /// Whether the peer's certificate is verified. For a client (on by default), the server's chain and host name;
+    /// off, any chain is taken (`ClientConfig.setServerVerification`). For a server (off by default), a client
+    /// certificate is then required and verified against the trusted roots; with no roots, every client is refused.
+    public fn verifyPeer(borrow mut this, on: bool) {
+        match (borrow this.connecting) {
+            Some(c) => {
+                if (c.get().verifiesServer() == on) {
+                    return;
+                }
+                // Out of memory, the setting stays as it was: as `tls`'s, this call cannot fail. Connecting then
+                // verifies, which fails safe.
+                var next = c.get().copy().ok() ?? { return; };
+                next.setServerVerification(on);
+                let shared = Arc.create(next).ok() ?? { return; };
+                this.connecting = Some(shared);
+                return;
+            }
+            null => {}
+        }
+        this.verify = on;
+        let next = this.baseConfig().copy().ok() ?? {
+            this.serving = null; // accept refuses, rather than taking clients unverified
+            return;
+        };
+        if (this.serve(next).isErr()) {
+            this.serving = null;
+        }
+    }
+
+    /// The lowest protocol version accepted (TLS 1.2 by default).
+    public fn minVersion(borrow mut this, version: TlsVersion) -> Result<void, TlsError> {
+        let tls12 = match (version) {
+            TlsVersion.Tls12 => true,
+            TlsVersion.Tls13 => false,
+        };
+        match (borrow this.connecting) {
+            Some(c) => {
+                var next = grown(c.get().copy())?;
+                next.setTls12(tls12);
+                this.connecting = Some(grown(Arc.create(next))?);
+                return Ok();
+            }
+            null => {}
+        }
+        var next = grown(this.baseConfig().copy())?;
+        next.setTls12(tls12);
+        return this.serve(next);
+    }
+
+    /// The application protocols offered (a client) or accepted in order of preference (a server), such as
+    /// `["h2", "http/1.1"]`. A server that sets them refuses a client offering none of them (RFC 7301).
+    public fn alpn(borrow mut this, protocols: Slice<StringView>) -> Result<void, TlsError> {
+        for (p in protocols) {
+            if (p.length == 0 || p.length > 255) {
+                return Err(TlsError.Config);
+            }
+        }
+        match (borrow this.connecting) {
+            Some(c) => {
+                var next = grown(c.get().copy())?;
+                if (!grown(next.setAlpn(protocols))?) {
+                    return Err(TlsError.Config);
+                }
+                this.connecting = Some(grown(Arc.create(next))?);
+                return Ok();
+            }
+            null => {}
+        }
+        var next = grown(this.baseConfig().copy())?;
+        if (!grown(next.setAlpn(protocols))?) {
+            return Err(TlsError.Config);
+        }
+        return this.serve(next);
+    }
+
+    /// For a server: presents `certificate`'s chain to clients that ask for `name` with SNI. `name` is a host name or
+    /// a wildcard `*.example.com` (one label); exact names win over wildcards, and clients asking for any other
+    /// name, or none, get this configuration's own certificate. ALPN and verification stay this configuration's.
+    public fn addServerName(
+        borrow mut this,
+        name: StringView,
+        certificate: borrow TlsConfig,
+    ) -> Result<void, TlsError> {
+        if (!this.isServer()) {
+            return Err(TlsError.Config);
+        }
+        let pem = match (borrow certificate.certificate) {
+            Some(p) => p.clone(),
+            null => { return Err(TlsError.Config); },
+        };
+        var next = grown(this.baseConfig().copy())?;
+        let p = pem.get();
+        match (next.addName(name, p.chain.view(), p.key.view())) {
+            Ok() => {}
+            Err(TlsSetupError.BadName) => { return Err(TlsError.Config); }
+            Err(e) => { return Err(setupError(e)); }
+        }
+        return this.serve(next);
+    }
+
+    /// A client's settings, for its connections.
+    fn clientShared(borrow this) -> Arc<ClientConfig>? => match (borrow this.connecting) {
+        Some(c) => Some(c.clone()),
+        null => null,
+    };
+
+    /// A server's settings as `accept` uses them; null when `verifyPeer` could not be applied.
+    fn serverShared(borrow this) -> Arc<ServerConfig>? => match (borrow this.serving) {
+        Some(s) => Some(s.clone()),
+        null => null,
+    };
+
+    fn baseConfig(borrow this) -> borrow ServerConfig => match (borrow this.base) {
+        Some(s) => s.get(),
+        null => { panic("a server's configuration without its settings"); },
+    };
+
+    /// New roots for client certificates.
+    fn trustRoots(borrow mut this, roots: TrustStore) -> Result<void, TlsError> {
+        this.roots = grown(Arc.create(roots))?;
+        let next = grown(this.baseConfig().copy())?;
+        return this.serve(next);
+    }
+
+    /// Makes `next` the server's base, and what `accept` uses from it.
+    fn serve(borrow mut this, next: ServerConfig) -> Result<void, TlsError> {
+        var serving = grown(next.copy())?;
+        if (this.verify && this.roots.get().length() > 0) {
+            match (serving.requireClientCertificatesFrom(this.roots.get())) {
+                Ok(_) => {}
+                Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+                Err(_) => { return Err(TlsError.TrustStore); }
+            }
+        }
+        this.base = Some(grown(Arc.create(next))?);
+        this.serving = if (this.verify && this.roots.get().length() == 0) null else Some(grown(Arc.create(serving))?);
+        return Ok();
+    }
+}
+
+fn certificatePem(chain: Slice<u8>, key: Slice<u8>) -> Result<CertificatePem, TlsError> {
+    var c = Vector<u8>.create();
+    grown(c.extend(chain))?;
+    var k = Vector<u8>.create();
+    grown(k.extend(key))?;
+    return Ok(CertificatePem { chain: c, key: k });
+}

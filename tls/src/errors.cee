@@ -1,0 +1,174 @@
+// CeeSafeLibs tls's errors over ceetls (ADR 0007 §2.2, G7): the same cases; the payloads are ceetls's alerts, and
+// verification failures numbered as OpenSSL's X509_V_ERR codes, so that logs read as before.
+import ceetls;
+
+/// What went wrong in a TLS operation.
+public enum TlsError {
+    /// The socket failed, or the operation was cancelled or timed out.
+    Io(AsyncError),
+    /// Memory ran out.
+    OutOfMemory,
+    /// The certificate chain could not be read or used.
+    Certificate,
+    /// The private key could not be read or used.
+    PrivateKey,
+    /// The private key does not belong to the certificate.
+    KeyMismatch,
+    /// Trusted certificates could not be loaded.
+    TrustStore,
+    /// A setting was refused, such as an empty or oversized ALPN list or server name.
+    Config,
+    /// The handshake failed: the TLS alert this side sent (RFC 8446 §6), or the peer's plus 256; 0 when none was.
+    Handshake(u64),
+    /// The peer's certificate did not verify: OpenSSL's number for the reason (X509_V_ERR_*), such as 20 for an
+    /// unknown issuer, 10 for an expired certificate, 62 for a name it does not carry, and 65 for no DANE match.
+    Verify(i64),
+    /// The connection failed after the handshake: the alert this side sent, or the peer's plus 256.
+    Protocol(u64),
+    /// The peer closed the TCP connection without a TLS close_notify, so the data may be cut short.
+    Truncated,
+    /// The connection was already shut down or broken.
+    Closed,
+}
+
+/// Words for `TlsError`s.
+public struct TlsErrors {
+    /// Writes a description of `error` into `out` and returns its length (cut short to fit).
+    public fn describe(error: TlsError, out: SliceMut<u8>) -> usize {
+        match (error) {
+            TlsError.Handshake(code) => { return alertWords("TLS handshake failed", code, out); }
+            TlsError.Protocol(code) => { return alertWords("TLS protocol error", code, out); }
+            TlsError.Verify(code) => {
+                let n = put("certificate verify failed: ", out, 0);
+                return put(verifyText(code), out, n);
+            }
+            TlsError.Io(_) => { return put("socket error", out, 0); }
+            TlsError.OutOfMemory => { return put("out of memory", out, 0); }
+            TlsError.Certificate => { return put("bad certificate chain", out, 0); }
+            TlsError.PrivateKey => { return put("bad private key", out, 0); }
+            TlsError.KeyMismatch => { return put("private key does not match the certificate", out, 0); }
+            TlsError.TrustStore => { return put("could not load trusted certificates", out, 0); }
+            TlsError.Config => { return put("invalid TLS setting", out, 0); }
+            TlsError.Truncated => { return put("connection closed without close_notify", out, 0); }
+            TlsError.Closed => { return put("TLS connection is closed", out, 0); }
+        }
+    }
+}
+
+/// "what: alert sent: name" or "what: alert from the peer: name"; "what" alone for 0.
+fn alertWords(what: StringView, code: u64, out: SliceMut<u8>) -> usize {
+    var n = put(what, out, 0);
+    if (code == 0) {
+        return n;
+    }
+    if (code >= 256) {
+        n = put(": alert from the peer: ", out, n);
+        return put(alertName(truncate<u8>(code - 256)), out, n);
+    }
+    n = put(": alert sent: ", out, n);
+    return put(alertName(truncate<u8>(code)), out, n);
+}
+
+/// Appends as much of `text` as fits at `at`; the new length.
+fn put(text: StringView, out: SliceMut<u8>, at: usize) -> usize {
+    if (at >= out.length) {
+        return at.min(out.length);
+    }
+    let n = text.length.min(out.length - at);
+    out[at..at + n].copyFrom(text.bytes()[..n]);
+    return at + n;
+}
+
+/// ceetls's failure as a `TlsError`: before the handshake is done, `Handshake`; after it, `Protocol`.
+fn errorOf(e: ceetls.TlsError, handshaken: bool) -> TlsError {
+    let code: u64 = match (e) {
+        ceetls.TlsError.OutOfMemory => { return TlsError.OutOfMemory; },
+        ceetls.TlsError.Closed => { return TlsError.Closed; },
+        ceetls.TlsError.PeerCertificate(ChainError.OutOfMemory) => { return TlsError.OutOfMemory; },
+        ceetls.TlsError.PeerCertificate(ChainError.NoCertificate) => alertCode(
+            AlertDescription.CertificateRequired,
+        ) as u64,
+        ceetls.TlsError.PeerCertificate(c) => { return TlsError.Verify(verifyCode(c)); },
+        ceetls.TlsError.Alert(a) => alertCode(a) as u64,
+        ceetls.TlsError.PeerAlert(a) => 256 + (a as u64),
+    };
+    return if (handshaken) TlsError.Protocol(code) else TlsError.Handshake(code);
+}
+
+/// OpenSSL's X509_V_ERR number for a chain's refusal.
+fn verifyCode(e: ChainError) -> i64 => match (e) {
+    ChainError.UnknownIssuer => 20, // X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+    ChainError.BadSignature => 7,   // X509_V_ERR_CERT_SIGNATURE_FAILURE
+    ChainError.NotYetValid => 9,    // X509_V_ERR_CERT_NOT_YET_VALID
+    ChainError.Expired => 10,       // X509_V_ERR_CERT_HAS_EXPIRED
+    ChainError.TooLong => 22,       // X509_V_ERR_CERT_CHAIN_TOO_LONG
+    ChainError.NotCa => 24,         // X509_V_ERR_INVALID_CA
+    ChainError.PathTooLong => 25,   // X509_V_ERR_PATH_LENGTH_EXCEEDED
+    ChainError.Purpose => 26,       // X509_V_ERR_INVALID_PURPOSE
+    ChainError.KeyUsage => 26,
+    ChainError.NameConstraint => 47, // X509_V_ERR_PERMITTED_VIOLATION
+    ChainError.NameMismatch => 62,   // X509_V_ERR_HOSTNAME_MISMATCH
+    _ => 1,                          // X509_V_ERR_UNSPECIFIED: a certificate that cannot be read, and the rest
+};
+
+/// OpenSSL's words for the numbers `verifyCode` gives, and DANE's.
+fn verifyText(code: i64) -> StringView => match (code) {
+    7 => "certificate signature failure",
+    9 => "certificate is not yet valid",
+    10 => "certificate has expired",
+    20 => "unable to get local issuer certificate",
+    22 => "certificate chain too long",
+    24 => "invalid CA certificate",
+    25 => "path length constraint exceeded",
+    26 => "unsupported certificate purpose",
+    47 => "permitted subtree violation",
+    62 => "hostname mismatch",
+    65 => "no matching DANE TLSA records",
+    _ => "unspecified certificate verification error",
+};
+
+fn alertName(code: u8) -> StringView => match (code) {
+    0 => "close_notify",
+    10 => "unexpected_message",
+    20 => "bad_record_mac",
+    22 => "record_overflow",
+    40 => "handshake_failure",
+    42 => "bad_certificate",
+    43 => "unsupported_certificate",
+    44 => "certificate_revoked",
+    45 => "certificate_expired",
+    46 => "certificate_unknown",
+    47 => "illegal_parameter",
+    48 => "unknown_ca",
+    49 => "access_denied",
+    50 => "decode_error",
+    51 => "decrypt_error",
+    70 => "protocol_version",
+    71 => "insufficient_security",
+    80 => "internal_error",
+    86 => "inappropriate_fallback",
+    90 => "user_canceled",
+    109 => "missing_extension",
+    110 => "unsupported_extension",
+    112 => "unrecognized_name",
+    113 => "bad_certificate_status_response",
+    115 => "unknown_psk_identity",
+    116 => "certificate_required",
+    120 => "no_application_protocol",
+    _ => "an unknown alert",
+};
+
+/// An allocation's outcome as a `TlsError`.
+fn grown<T>(outcome: Result<T, AllocError>) -> Result<T, TlsError> => match (outcome) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(TlsError.OutOfMemory),
+};
+
+/// A setup failure as a `TlsError`.
+fn setupError(e: TlsSetupError) -> TlsError => match (e) {
+    TlsSetupError.BadPem => TlsError.Certificate,
+    TlsSetupError.UnsupportedKey => TlsError.PrivateKey,
+    TlsSetupError.BadCertificate => TlsError.KeyMismatch,
+    TlsSetupError.BadName => TlsError.Config,
+    TlsSetupError.OutOfMemory => TlsError.OutOfMemory,
+};
