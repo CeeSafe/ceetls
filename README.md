@@ -77,6 +77,19 @@ instead and importing it in place of `web_tls`. `quicContext` and `opensslVersio
 (ADR 0003 §2.1). In a server of your own, pass `TlsAcceptor.create(TlsConfig.server(chainPem, keyPem)?)` to
 `app.run` in place of `PlainAcceptor {}`. The interop run of ADR 0002 §3 is `tools/interop.sh` (OpenSSL 3, curl and h2load).
 
+When switching from `web_tls`, two things can stop a build that worked before:
+
+- **`trustSystem()` in async code fails with N0295.** `web_tls` read the system's root bundle in OpenSSL's C, where
+  the checker could not see the blocking file read. `ceetls_web` reads it in CeeSafe, so the checker refuses the call
+  inside an `async fn`, as it refuses any call that blocks there. Use one of these:
+  - `trustMozilla()`: Mozilla's list, built in, which reads no file and so may be called from async code. It does not
+    trust CAs that only the system's bundle has, such as ones a company or device management installs.
+  - Build the `TlsConfig` once, outside async code or in `Async.blocking`, and reuse it. This also saves reading the
+    bundle on every request.
+- **N0326, two revisions of `web_core` or `web_transport`.** `ceetls_web` depends on CeeSafe.Web at the revision that
+  `httpserver` uses, so the two share those packages (`web/ceesafe.toml`). A package that also depends on CeeSafe.Web
+  must pin that same revision, or a later one that `ceetls_web` moves to.
+
 `ceesafec` 0.95.77 or later, for its carrying add, value barrier and whole product (CeeSafe ADRs 0332, 0324 and
 0336), and lib/std's ChaCha20-Poly1305 (CeeSafe ADR 0339) and Montgomery multiplication (CeeSafe ADR 0340), which
 ceetls uses in place of its own. `ceetls_dtls`, `ceetls_quic` and `ceetls_http3` are checked and tested in their own directories, as `ceetls_web` is.
