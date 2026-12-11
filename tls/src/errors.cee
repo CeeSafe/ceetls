@@ -109,6 +109,7 @@ fn verifyCode(e: ChainError) -> i64 => match (e) {
     ChainError.KeyUsage => 26,
     ChainError.NameConstraint => 47, // X509_V_ERR_PERMITTED_VIOLATION
     ChainError.NameMismatch => 62,   // X509_V_ERR_HOSTNAME_MISMATCH
+    ChainError.NoDaneMatch => 65,    // X509_V_ERR_DANE_NO_MATCH
     _ => 1,                          // X509_V_ERR_UNSPECIFIED: a certificate that cannot be read, and the rest
 };
 

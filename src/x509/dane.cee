@@ -1,0 +1,132 @@
+// DANE for SMTP (RFC 7672, ADR 0007 §2.3 G4): a server's chain authenticated by TLSA records instead of by trusted
+// roots. Only DANE-TA(2) and DANE-EE(3) are used (RFC 7672 §3.1.3).
+
+/// A TLSA record (RFC 6698 §2.1).
+public struct DaneRecord {
+    /// 0 PKIX-TA, 1 PKIX-EE, 2 DANE-TA, 3 DANE-EE.
+    public usage: u8;
+    /// 0 the whole certificate, 1 its SubjectPublicKeyInfo.
+    public selector: u8;
+    /// 0 the selected bytes themselves, 1 their SHA-256, 2 their SHA-512.
+    public matching: u8;
+    /// The certificate association data.
+    public data: Vector<u8>;
+
+    /// Whether SMTP can use the record (RFC 7672 §3.1): DANE-TA or DANE-EE, a known selector, and a known matching
+    /// type whose data has the digest's length.
+    public fn usableForSmtp(borrow this) -> bool {
+        if ((this.usage != 2 && this.usage != 3) || this.selector > 1) {
+            return false;
+        }
+        return match (this.matching) {
+            0 => this.data.length > 0,
+            1 => this.data.length == 32,
+            2 => this.data.length == 64,
+            _ => false,
+        };
+    }
+
+    /// A copy.
+    public fn copy(borrow this) -> Result<DaneRecord, AllocError> {
+        var data = Vector<u8>.create();
+        data.extend(this.data.view())?;
+        return Ok(DaneRecord { usage: this.usage, selector: this.selector, matching: this.matching, data: data });
+    }
+
+    /// Whether the record's data is `certificate` (DER), or its `publicKeyInfo`, as its selector and matching type say.
+    fn matches(borrow this, certificate: Slice<u8>, publicKeyInfo: Slice<u8>) -> bool {
+        let selected = if (this.selector == 0) certificate else publicKeyInfo;
+        let data = this.data.view();
+        return match (this.matching) {
+            0 => selected == data,
+            1 => Sha256.of(selected)[..] == data,
+            2 => Sha512.of(selected)[..] == data,
+            _ => false,
+        };
+    }
+}
+
+/// Authenticates `chain`, the server's certificates in DER with its leaf first, by `records` at `now`, for `host`
+/// (the TLSA base domain), as RFC 7672 §3.1 asks:
+/// - a DANE-EE record matching the leaf authenticates it, with no check of its names or dates;
+/// - a DANE-TA record matching a certificate of the chain makes it the trust anchor of the path below it, which is
+///   then checked as any chain is, the leaf naming `host`;
+/// - a DANE-TA record that is a bare key (2 1 0) not in the chain anchors the certificate it signed.
+///
+/// The depth of the certificate matched (for a bare key, of the one it signed), or `NoDaneMatch`, or why a matched
+/// path did not verify. Unusable records are passed over.
+public fn daneVerify(
+    chain: Slice<Vector<u8>>,
+    records: Slice<DaneRecord>,
+    now: i64,
+    host: StringView,
+) -> Result<usize, ChainError> {
+    if (chain.length == 0) {
+        return Err(ChainError.NoCertificate);
+    }
+    if (chain.length > CHAIN_MAX_PEER) {
+        return Err(ChainError.TooLong);
+    }
+    let leaf = match (Certificate.parse(chain[0].view())) {
+        Ok(c) => c,
+        Err(CertificateError.OutOfMemory) => { return Err(ChainError.OutOfMemory); }
+        Err(e) => { return Err(ChainError.BadCertificate(e)); }
+    };
+    for (r in records) {
+        if (r.usableForSmtp() && r.usage == 3 && r.matches(chain[0].view(), leaf.publicKeyInfo())) {
+            return Ok(0);
+        }
+    }
+    var failure: ChainError? = null;
+    for (i in 0..chain.length) {
+        let der = chain[i].view();
+        let certificate = match (Certificate.parseAnchor(der)) {
+            Ok(c) => c,
+            Err(CertificateError.OutOfMemory) => { return Err(ChainError.OutOfMemory); }
+            Err(_) => { continue; } // one the path does not need may be anything
+        };
+        for (r in records) {
+            if (!r.usableForSmtp() || r.usage != 2) {
+                continue;
+            }
+            let matched = r.matches(der, certificate.publicKeyInfo());
+            let signedByKey = !matched && r.selector == 1 && r.matching == 0 &&
+                certificate.isSignedByKey(r.data.view());
+            if (!matched && !signedByKey) {
+                continue;
+            }
+            // A bare key's certificate is not an anchor itself: its own dates are checked too.
+            let checked = if (signedByKey && i > 0) checkValidity(certificate, now) else Ok();
+            let below = match (checked) {
+                Ok() => verifyBelowAnchor(chain, i, now, host),
+                Err(e) => Err(e),
+            };
+            match (below) {
+                Ok() => { return Ok(i); }
+                Err(ChainError.OutOfMemory) => { return Err(ChainError.OutOfMemory); }
+                Err(e) => { failure = Some(e); }
+            }
+        }
+    }
+    return Err(failure ?? ChainError.NoDaneMatch);
+}
+
+/// The chain below `chain[top]`, which is trusted as it is: the leaf's own checks when it is the leaf, else a path
+/// from the leaf to it.
+fn verifyBelowAnchor(chain: Slice<Vector<u8>>, top: usize, now: i64, host: StringView) -> Result<void, ChainError> {
+    if (top == 0) {
+        let leaf = match (Certificate.parse(chain[0].view())) {
+            Ok(c) => c,
+            Err(CertificateError.OutOfMemory) => { return Err(ChainError.OutOfMemory); }
+            Err(e) => { return Err(ChainError.BadCertificate(e)); }
+        };
+        return checkLeaf(leaf, now, ChainPurpose.ServerAuth, host);
+    }
+    var anchor = TrustStore.create();
+    match (anchor.addDer(chain[top].view())) {
+        Ok() => {}
+        Err(CertificateError.OutOfMemory) => { return Err(ChainError.OutOfMemory); }
+        Err(e) => { return Err(ChainError.BadCertificate(e)); }
+    }
+    return anchor.verify(chain[..top], now, ChainPurpose.ServerAuth, host);
+}

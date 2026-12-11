@@ -16,14 +16,16 @@ imports: `import tls.TlsStream;` becomes `import ceetls_tls.TlsStream;`.
 - `TlsEngine`, a client with no I/O of its own, for TDS (sqlclient): `client`, `handshake`, `feed`, `pendingOutput`,
   `takeOutput`, `takeAllOutput`, `read`, `write`, `shutdown`, `peerCertificate`, `version` and `alpn`; and
   `TlsCertificates.der`.
-- Not yet: `SharedTlsConfig`, `enableDane`, `connectDaneWithin` and `daneDepth` (step 5).
+- DANE (RFC 7672): `Tlsa`, `TlsConfig.enableDane`, `TlsStream.connectDaneWithin` and `daneDepth`.
+- `SharedTlsConfig`: `create`, `replace` and `current`, for certificate renewal.
 
-`tests/tls_tests.cee` is `tls`'s own test file, with its fixtures. It leaves out hot reload and DANE, which come with
-step 5. `tools/tls_against_tls` runs this package against `tls` itself, both ways:
+`tests/tls_tests.cee` is `tls`'s own test file, whole, with its fixtures. `tools/tls_against_tls` runs this package
+against `tls` itself, both ways:
 - data and close_notify, by name and by IP address, and through `TlsEngine`;
 - truncation;
 - mTLS, with a client certificate and without one;
-- an untrusted server, and `verifyPeer(false)`.
+- an untrusted server, and `verifyPeer(false)`;
+- DANE: the same TLSA records judged by this package's client and by `tls`'s, which agree.
 
 ## Where it differs from `tls`
 
@@ -42,6 +44,8 @@ step 5. `tools/tls_against_tls` runs this package against `tls` itself, both way
   `trustMozilla` is new: it adds Mozilla's roots alone.
 - **`trustPem`.** Certificates whose key ceetls cannot use are skipped. The call gives `TrustStore` if none is left.
 - **`verifyPeer` on a server.** Turned on with no trusted root, it refuses every client: `accept` gives `Config`.
+- **DANE.** Only DANE-TA(2) and DANE-EE(3) are used, as RFC 7672 asks for SMTP. A DANE-TA record that is a bare
+  key anchors the certificate it signed. `enableDane` only marks the configuration; it never fails for a client.
 - **`TlsEngine.feed`.** It processes the bytes at once, so a handshake failure is reported by `feed` as well as by
   the next `handshake`. In `tls`, only `handshake` reports it.
 - **Keys.** Server keys are P-256, P-384 or RSA from 2048 to 8192 bits. Client keys are P-256.

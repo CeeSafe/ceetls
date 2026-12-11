@@ -493,10 +493,12 @@ public struct ClientConnection {
     serverGroup12: u16;
     serverShare12: Vector<u8>;
     ticketDue12: bool;
-    messages12: Vector<u8>; // the handshake's messages until the client's flight, for its CertificateVerify
-    quic: QuicState;        // QUIC's mode (quic.cee), off over TCP
-    earlyOffered: bool;     // the first ClientHello offers 0-RTT
-    earlyAccepted: bool;    // the server accepted it
+    messages12: Vector<u8>;   // the handshake's messages until the client's flight, for its CertificateVerify
+    quic: QuicState;          // QUIC's mode (quic.cee), off over TCP
+    earlyOffered: bool;       // the first ClientHello offers 0-RTT
+    earlyAccepted: bool;      // the server accepted it
+    dane: Vector<DaneRecord>; // DANE's TLSA records, in place of the roots when there are any (`setDaneRecords`)
+    daneMatched: i32;         // the depth a record matched, or -1
 
     /// A connection to `host` (a DNS name, sent as SNI, or an IP address), with its ClientHello waiting in the
     /// output. The server's certificate must name `host`; an empty `host` checks no name. `session`, when it is
@@ -613,6 +615,8 @@ public struct ClientConnection {
             quic: quic,
             earlyOffered: false,
             earlyAccepted: false,
+            dane: Vector<DaneRecord>.create(),
+            daneMatched: -1,
         };
         conn.earlyOffered = match (borrow conn.session) {
             Some(s) => {
@@ -684,6 +688,61 @@ public struct ClientConnection {
     /// Whether the server accepted the 0-RTT data, known at its EncryptedExtensions. When it did not, the data is
     /// lost and goes again at the 1-RTT level (RFC 9001 §4.6.2).
     public fn earlyDataAccepted(borrow this) -> bool => this.earlyAccepted;
+
+    /// Authenticates the server by DANE (RFC 7672, x509/dane.cee) in place of the configuration's roots: its chain
+    /// must match one of `records`, with the host given to `create` as the TLSA base domain. Before the server's
+    /// Certificate is fed. A chain none matches fails with `PeerCertificate(NoDaneMatch)`. Sessions this connection
+    /// receives never resume a connection that is not DANE's.
+    public fn setDaneRecords(borrow mut this, records: Vector<DaneRecord>) {
+        this.dane = records;
+    }
+
+    /// After a DANE handshake, the depth in the server's chain of the certificate a record matched (0 for the
+    /// server's own; for a bare trust-anchor key, the certificate it signed); -1 otherwise.
+    public fn daneDepth(borrow this) -> i32 => this.daneMatched;
+
+    /// The server's chain, checked by DANE's records when there are any, else against the roots (unless the
+    /// configuration does not verify).
+    fn verifyServerChain(borrow mut this) -> Result<void, TlsError> {
+        let config = this.config.clone();
+        let cfg = config.get();
+        if (this.dane.length == 0 && !cfg.verifyServer) {
+            return Ok();
+        }
+        let now = truncate<i64>(cfg.now() / 1000);
+        let host = StringView.fromUtf8(this.host.view()) ?? {
+            return Err(TlsError.Alert(AlertDescription.InternalError));
+        };
+        let checked: Result<void, ChainError> = if (this.dane.length > 0) match (daneVerify(
+            this.peerChain.view(),
+            this.dane.view(),
+            now,
+            host,
+        )) {
+            Ok(depth) => {
+                this.daneMatched = checkedTruncate<i32>(depth) ?? 0;
+                Ok()
+            }
+            Err(e) => Err(e),
+        } else cfg.roots.verify(this.peerChain.view(), now, ChainPurpose.ServerAuth, host);
+        return match (checked) {
+            Ok() => Ok(),
+            Err(ChainError.OutOfMemory) => Err(TlsError.OutOfMemory),
+            Err(e) => Err(TlsError.PeerCertificate(e)),
+        };
+    }
+
+    /// What this connection's sessions are bound to: the configuration's roots, or apart from them under DANE.
+    fn sessionBinding(borrow this) -> [u8; 32] {
+        let roots = this.config.get().sessionBinding();
+        if (this.dane.length == 0) {
+            return roots;
+        }
+        var h = Sha256.create();
+        h.update("ceetls DANE session".bytes());
+        h.update(roots[..]);
+        return h.finish();
+    }
 
     // ---- The caller's side ----
 
@@ -1799,16 +1858,8 @@ public struct ClientConnection {
         }
         let config = this.config.clone();
         let cfg = config.get();
-        if (cfg.replayServerKey.length == 0 && cfg.verifyServer) {
-            let now = truncate<i64>(cfg.now() / 1000);
-            let host = StringView.fromUtf8(this.host.view()) ?? {
-                return Err(TlsError.Alert(AlertDescription.InternalError));
-            };
-            match (cfg.roots.verify(this.peerChain.view(), now, ChainPurpose.ServerAuth, host)) {
-                Ok(_) => {}
-                Err(ChainError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
-                Err(e) => { return Err(TlsError.PeerCertificate(e)); }
-            }
+        if (cfg.replayServerKey.length == 0) {
+            this.verifyServerChain()?;
         }
         this.transcript.update(message);
         this.state = ClientState.ExpectCertificateVerify;
@@ -1954,7 +2005,7 @@ public struct ClientConnection {
             protocol: memory(copyBytes(this.chosenAlpn.view()))?,
             maxEarlyData: maxEarlyData,
             quicParameters: memory(copyBytes(this.quic.peer.view()))?,
-            rootsId: config.get().sessionBinding(),
+            rootsId: this.sessionBinding(),
         };
         return memory(this.sessions.push(session));
     }

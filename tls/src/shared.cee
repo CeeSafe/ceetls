@@ -1,0 +1,46 @@
+// tls's SharedTlsConfig (ADR 0007 §2.4, G6): a server configuration replaced while connections use it.
+
+/// A server configuration that can be replaced while connections use it, for certificate renewal. Share it across
+/// tasks and threads with an `Arc`. `replace` affects connections accepted afterwards; established ones keep the
+/// configuration they started with.
+@noncopy
+public struct SharedTlsConfig {
+    slot: Mutex<TlsConfig>;
+    serverSide: bool;
+
+    /// A holder starting with `config`.
+    public fn create(config: TlsConfig) -> Result<SharedTlsConfig, TlsError> {
+        let server = config.isServer();
+        return Ok(SharedTlsConfig { slot: grown(Mutex.create(config))?, serverSide: server });
+    }
+
+    /// Makes `config` the current configuration. It must be the same kind (server or client) as the first.
+    public fn replace(borrow this, config: TlsConfig) -> Result<void, TlsError> {
+        if (config.isServer() != this.serverSide) {
+            return Err(TlsError.Config);
+        }
+        var old: TlsConfig? = null; // declared before the guard, so dropped after the lock is let go
+        var guard = locked(this.slot);
+        let slot = guard.data();
+        old = Some(slot.clone());
+        slot = config;
+        return Ok();
+    }
+
+    /// The current configuration.
+    public fn current(borrow this) -> TlsConfig {
+        var guard = locked(this.slot);
+        return guard.data().clone();
+    }
+}
+
+/// The lock, taken by trying until it is free: its holders only swap or clone a configuration.
+fn locked(m: borrow Mutex<TlsConfig>) -> MutexGuard<TlsConfig> {
+    while (true) {
+        match (m.tryLock()) {
+            Some(g) => { return g; }
+            null => {}
+        }
+    }
+    panic("unreachable");
+}

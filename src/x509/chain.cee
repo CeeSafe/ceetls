@@ -42,6 +42,8 @@ public enum ChainError {
     TooLong,
     /// A version 1 certificate other than a trust anchor.
     UnsupportedVersion,
+    /// DANE (dane.cee): no TLSA record matched the chain (OpenSSL's X509_V_ERR_DANE_NO_MATCH).
+    NoDaneMatch,
     /// No memory.
     OutOfMemory,
 }
@@ -178,33 +180,7 @@ public struct TrustStore {
                 }
             }
         }
-        if (peer[0].f.version != 3) {
-            return Err(ChainError.UnsupportedVersion);
-        }
-        checkValidity(peer[0], now)?;
-        if (!allowsPurpose(peer[0], purpose)) {
-            return Err(ChainError.Purpose);
-        }
-        if (peer[0].f.hasKeyUsage && (peer[0].f.keyUsage & KEY_USAGE_DIGITAL_SIGNATURE) == 0) {
-            return Err(ChainError.KeyUsage);
-        }
-        // keyCertSign only with CA:TRUE (RFC 5280 §4.2.1.3), and name constraints only in a CA's certificate
-        // (§4.2.1.10).
-        let isCa = peer[0].f.hasBasicConstraints && peer[0].f.ca;
-        if (peer[0].f.hasKeyUsage && (peer[0].f.keyUsage & KEY_USAGE_KEY_CERT_SIGN) != 0 && !isCa) {
-            return Err(ChainError.KeyUsage);
-        }
-        if (peer[0].f.hasNameConstraints && !isCa) {
-            return Err(ChainError.NameConstraint);
-        }
-        if (host.length > 0) {
-            var address = [0u8; 16];
-            let length = parseIpAddress(host.bytes(), mut address[..]);
-            let named = if (length > 0) peer[0].matchesIp(address[..length]) else peer[0].matchesHost(host);
-            if (!named) {
-                return Err(ChainError.NameMismatch);
-            }
-        }
+        checkLeaf(peer[0], now, purpose, host)?;
         // A self-issued leaf that is itself an anchor: a self-signed certificate trusted as it is, as OpenSSL takes it.
         for (r in 0..this.roots.length) {
             if (peer[0].subjectDer() == peer[0].issuerDer() && this.roots[r].der() == peer[0].der()) {
@@ -230,6 +206,39 @@ public struct TrustStore {
         }
         return Err(search.error);
     }
+}
+
+/// The checks on the leaf alone: version 3, valid at `now`, for `purpose`, its key usages, and naming `host` (a DNS
+/// name or an IP address's text) when it is not empty.
+fn checkLeaf(leaf: borrow Certificate, now: i64, purpose: ChainPurpose, host: StringView) -> Result<void, ChainError> {
+    if (leaf.f.version != 3) {
+        return Err(ChainError.UnsupportedVersion);
+    }
+    checkValidity(leaf, now)?;
+    if (!allowsPurpose(leaf, purpose)) {
+        return Err(ChainError.Purpose);
+    }
+    if (leaf.f.hasKeyUsage && (leaf.f.keyUsage & KEY_USAGE_DIGITAL_SIGNATURE) == 0) {
+        return Err(ChainError.KeyUsage);
+    }
+    // keyCertSign only with CA:TRUE (RFC 5280 §4.2.1.3), and name constraints only in a CA's certificate
+    // (§4.2.1.10).
+    let isCa = leaf.f.hasBasicConstraints && leaf.f.ca;
+    if (leaf.f.hasKeyUsage && (leaf.f.keyUsage & KEY_USAGE_KEY_CERT_SIGN) != 0 && !isCa) {
+        return Err(ChainError.KeyUsage);
+    }
+    if (leaf.f.hasNameConstraints && !isCa) {
+        return Err(ChainError.NameConstraint);
+    }
+    if (host.length > 0) {
+        var address = [0u8; 16];
+        let length = parseIpAddress(host.bytes(), mut address[..]);
+        let named = if (length > 0) leaf.matchesIp(address[..length]) else leaf.matchesHost(host);
+        if (!named) {
+            return Err(ChainError.NameMismatch);
+        }
+    }
+    return Ok();
 }
 
 /// The state of the search: the path so far (indexes into the peer's certificates; 0 is the leaf), which of the
