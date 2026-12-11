@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
-  # The release stage 4b needs: lib/std's AES block cipher (CeeSafe ADR 0329), for QUIC's header protection.
-  CEESAFE_VERSION: v0.95.77
+  # The ceesafec release CI builds with: the latest (the manifests ask for 0.95.77 or later, ADR 0006).
+  CEESAFE_VERSION: v0.95.80
 
 defaults:
   run:
