@@ -52,6 +52,7 @@ fn reason(e: ChainError) -> StringView => match (e) {
         CertificateError.OutOfMemory => "BadCertificate(OutOfMemory)",
     },
     ChainError.UnknownIssuer => "UnknownIssuer",
+    ChainError.NoDaneMatch => "NoDaneMatch",
     ChainError.BadSignature => "BadSignature",
     ChainError.Expired => "Expired",
     ChainError.NotYetValid => "NotYetValid",
