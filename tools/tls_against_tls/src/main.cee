@@ -120,6 +120,89 @@ async fn ceetlsClient(
     return if (got.view() == sent.view()) Ok() else Err(Fail.Mismatch);
 }
 
+/// The client as a `TlsEngine` over a plain socket, as sqlclient drives it: the same exchange as `ceetlsClient`.
+async fn engineClient(port: u16, config: borrow ceetls_tls.TlsConfig, name: StringView) -> Result<void, Fail> {
+    let tcp = (await AsyncTcpStream.connect("127.0.0.1", port)).ok() ?? { return Err(Fail.Io); };
+    var engine = ceetls_tls.TlsEngine.client(config, name).mapErr((e) => Fail.Ceetls(e))?;
+    var buffer = [0u8; 16384];
+    var out = Vector<u8>.create();
+    loop {
+        let done = engine.handshake().mapErr((e) => Fail.Ceetls(e))?;
+        out.clear();
+        engine.takeAllOutput(mut out).mapErr((e) => Fail.Ceetls(e))?;
+        if (out.length > 0) {
+            if ((await tcp.write(out.view())).isErr()) {
+                return Err(Fail.Io);
+            }
+        }
+        if (done) {
+            break;
+        }
+        let n = (await tcp.read(mut buffer[..])).ok() ?? { return Err(Fail.Io); };
+        if (n == 0) {
+            return Err(Fail.Io);
+        }
+        engine.feed(buffer[..n]).mapErr((e) => Fail.Ceetls(e))?;
+    }
+    let sent = pattern(BYTES);
+    engine.write(sent.view()).mapErr((e) => Fail.Ceetls(e))?;
+    engine.shutdown().mapErr((e) => Fail.Ceetls(e))?;
+    out.clear();
+    engine.takeAllOutput(mut out).mapErr((e) => Fail.Ceetls(e))?;
+    if ((await tcp.write(out.view())).isErr()) {
+        return Err(Fail.Io);
+    }
+    var got = Vector<u8>.create();
+    loop {
+        match (engine.read(mut buffer[..]).mapErr((e) => Fail.Ceetls(e))?) {
+            Some(0) => { break; }
+            Some(n) => { got.extend(buffer[..n])!; }
+            null => {
+                let n = (await tcp.read(mut buffer[..])).ok() ?? { return Err(Fail.Io); };
+                if (n == 0) {
+                    return Err(Fail.Ceetls(ceetls_tls.TlsError.Truncated));
+                }
+                engine.feed(buffer[..n]).mapErr((e) => Fail.Ceetls(e))?;
+                // A TLS 1.3 key update or ticket may want nothing sent; anything queued goes now.
+                out.clear();
+                engine.takeAllOutput(mut out).mapErr((e) => Fail.Ceetls(e))?;
+                if (out.length > 0) {
+                    if ((await tcp.write(out.view())).isErr()) {
+                        return Err(Fail.Io);
+                    }
+                }
+            }
+        }
+    }
+    return if (got.view() == sent.view()) Ok() else Err(Fail.Mismatch);
+}
+
+/// A tls server and a ceetls_tls engine.
+async fn openSslServesEngine(
+    server: borrow tls.TlsConfig,
+    client: borrow ceetls_tls.TlsConfig,
+    name: StringView,
+    results: borrow mut Vector<Result<void, Fail>>,
+) -> Result<void, Fail> {
+    let listener = AsyncTcpListener.bind("127.0.0.1", 0)!;
+    let port = listener.port()!;
+    var a: Result<void, Fail> = Err(Fail.Io);
+    var b: Result<void, Fail> = Err(Fail.Io);
+    await Async.scope(Fail.Io, (s) => {
+        s.spawn(async () => {
+            a = await openSslServer(listener, server, Ending.Exchange);
+            return Ok();
+        });
+        s.spawn(async () => {
+            b = await engineClient(port, client, name);
+            return Ok();
+        });
+    })?;
+    results.push(a)!;
+    results.push(b)!;
+    return Ok();
+}
+
 // ── tls's side, the same over OpenSSL ──
 
 async fn openSslServer(
@@ -372,6 +455,17 @@ fn main() -> i32 {
         var q = Vector<Result<void, Fail>>.create();
         Async.run(openSslServes(openSslServer, ceetlsOther, "other.example", Ending.Exchange, mut q))!;
         failed += if (report("ceetls client, verifyPeer(false), takes it", q, true)) 0 else 1;
+    }
+    // TlsEngine (sqlclient's TDS): the caller moves the bytes; verified, and not (TrustServerCertificate).
+    {
+        var r = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServesEngine(openSslServer, ceetlsClient, "localhost", mut r))!;
+        failed += if (report("tls server, ceetls TlsEngine client", r, true)) 0 else 1;
+        var trusting = ceetls_tls.TlsConfig.clientWithoutRoots()!;
+        trusting.verifyPeer(false);
+        var q = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServesEngine(openSslServer, trusting, "db.example.org", mut q))!;
+        failed += if (report("tls server, ceetls TlsEngine client, verifyPeer(false)", q, true)) 0 else 1;
     }
     return if (failed == 0) 0 else 1;
 }

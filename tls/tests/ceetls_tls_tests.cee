@@ -142,6 +142,35 @@ fn minVersionTls13() -> Result<void, TestFailure> {
     return Check.isTrue(r.isOk(), "TLS 1.3 only");
 }
 
+/// `TlsCertificates.der` takes DER as it is, and takes PEM's first certificate.
+@test
+fn certificatesFromPemOrDer() -> Result<void, TestFailure> {
+    var fromPem = Vector<u8>.create();
+    TlsCertificates.der(fixture("localhost.pem").view(), mut fromPem)!;
+    var fromDer = Vector<u8>.create();
+    TlsCertificates.der(fromPem.view(), mut fromDer)!;
+    Check.equalBytes(fromDer.view(), fromPem.view())?;
+    // DER cut short is not a certificate.
+    return Check.isTrue(TlsCertificates.der(fromPem.view()[..100], mut fromDer).isErr(), "a cut certificate");
+}
+
+/// An engine whose configuration does not verify (SQL Server's TrustServerCertificate) takes any chain, for any
+/// name; it still sees the server's certificate, to pin it.
+@test
+fn engineWithoutVerification() -> Result<void, TestFailure> {
+    let server = serverConfig("localhost");
+    var client = TlsConfig.clientWithoutRoots()!;
+    client.verifyPeer(false);
+    var seen = RoundTrip { reply: [0u8; 17], version: 0, peerCertificate: false, peerDer: Vector<u8>.create() };
+    var result: Result<void, TlsError> = Err(TlsError.Closed);
+    let outcome = Async.run(engineRoundTrip(server, client, "db.example.org", "ping".bytes(), mut seen, mut result));
+    expectOk(borrow outcome, "the scenario runs")?;
+    expectOk(borrow result, "the engine's exchange succeeds")?;
+    var pinned = Vector<u8>.create();
+    TlsCertificates.der(fixture("localhost.pem").view(), mut pinned)!;
+    return Check.isTrue(seen.peerDer.view() == pinned.view(), "the server's certificate, to pin");
+}
+
 /// `TlsConfig.client` blocks on nothing, so async code makes one, as with tls (N0295 would refuse this file
 /// otherwise); it trusts the public roots.
 async fn clientInAsyncCode() -> Result<bool, TlsError> {
