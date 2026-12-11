@@ -257,3 +257,14 @@ About 2½ weeks.
     - `tools/tls_against_tls` passes its 12 cases against `tls` itself (OpenSSL 3), both ways: data and
       close_notify, by name and by IP address; truncation; mTLS with and without a client certificate; an
       untrusted server; and `verifyPeer(false)`.
+- 2026-12-11: step 4 (G5, `TlsEngine` and `TlsCertificates.der`):
+  - The engine is a thin layer over `ClientConnection`, which already does no I/O. It keeps the handshake and
+    close events, and the failure that ended the session.
+  - **One difference from `tls`.** `feed` processes what it is given, so a handshake failure is reported by
+    `feed` as well as by the next `handshake`.
+  - **Tests:**
+    - `tls`'s 2 engine tests pass.
+    - 2 more: DER input to `TlsCertificates.der`, and an engine without verification that still pins the
+      certificate.
+    - `tools/tls_against_tls` adds 2 engine cases against `tls`'s server (OpenSSL), verified and unverified. All
+      14 cases pass.

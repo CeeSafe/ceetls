@@ -1,0 +1,192 @@
+// CeeSafeLibs tls's TlsEngine over ceetls's ClientConnection (ADR 0007 §2.4, G5): ceetls's connections already do no
+// I/O, so the engine passes bytes through and keeps the events.
+import ceetls;
+
+/// A TLS client session that does no I/O of its own (a "sans-I/O" engine): the caller moves the ciphertext.
+///
+/// `TlsStream` reads and writes an `AsyncTcpStream` itself. Some protocols carry TLS inside their own framing
+/// instead, or use it for part of a session only: TDS (SQL Server) wraps the handshake in PRELOGIN packets and may
+/// drop TLS again after the login. For them, an engine:
+///
+/// ```ceesafe
+/// var engine = TlsEngine.client(config, "db.example.org")?;
+/// while (!engine.handshake()?) {
+///     // send engine.takeOutput(…) to the peer, framed as the protocol wants; feed what comes back
+///     engine.feed(received)?;
+/// }
+/// engine.write(plaintext)?;          // then send takeOutput's ciphertext
+/// engine.feed(ciphertext)?;          // then read the plaintext
+/// let n = engine.read(mut buffer[..])?;   // null: more ciphertext is needed
+/// ```
+///
+/// Every function returns at once. After any of them, `pendingOutput()` may be above 0: those bytes go to the peer.
+@noncopy
+public struct TlsEngine {
+    conn: ClientConnection;
+    handshaken: bool;
+    peerClosed: bool;
+    /// The failure that ended the session, reported again by `handshake`, `read` and `write`.
+    failure: TlsError?;
+
+    /// A client session for `serverName`, which is sent with SNI (unless it is an IP address) and, when `config`
+    /// verifies peers, checked against the server's certificate. An empty `serverName` sends no SNI and checks no
+    /// name. The ClientHello waits in the output from the start.
+    public fn client(config: borrow TlsConfig, serverName: StringView) -> Result<TlsEngine, TlsError> {
+        if (serverName.length > 253) {
+            return Err(TlsError.Config);
+        }
+        let shared = config.clientShared() ?? { return Err(TlsError.Config); };
+        let conn = match (ClientConnection.create(shared, serverName, null)) {
+            Ok(c) => c,
+            Err(e) => { return Err(errorOf(e, false)); }
+        };
+        return Ok(TlsEngine { conn: conn, handshaken: false, peerClosed: false, failure: null });
+    }
+
+    /// Whether the handshake is complete: true once it is, false while it waits for bytes from the peer (send
+    /// `takeOutput` first). A failure is `Verify(code)` for a certificate the configuration does not accept, else
+    /// `Handshake(code)`; the alert telling the peer why may still be in the output.
+    public fn handshake(borrow mut this) -> Result<bool, TlsError> {
+        match (this.failure) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        if (this.peerClosed && !this.handshaken) {
+            return this.fail<bool>(TlsError.Handshake(0));
+        }
+        return Ok(this.handshaken);
+    }
+
+    /// Gives the engine ciphertext received from the peer; it keeps all of it. A failure is reported here and by
+    /// every later call; the alert telling the peer why is in the output.
+    public fn feed(borrow mut this, bytes: Slice<u8>) -> Result<void, TlsError> {
+        match (this.failure) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        if (bytes.length == 0) {
+            return Ok();
+        }
+        match (this.conn.feed(bytes)) {
+            Ok() => {}
+            Err(e) => { return this.fail<void>(errorOf(e, this.handshaken)); }
+        }
+        while (true) {
+            match (this.conn.next()) {
+                Some(TlsEvent.HandshakeDone) => { this.handshaken = true; }
+                Some(TlsEvent.PeerClosed) => { this.peerClosed = true; }
+                null => { break; }
+            }
+        }
+        return Ok();
+    }
+
+    /// How many bytes of ciphertext wait to be sent to the peer.
+    public fn pendingOutput(borrow this) -> usize => this.conn.pendingOutput();
+
+    /// Moves up to `out.length` bytes of ciphertext for the peer into `out`: how many.
+    public fn takeOutput(borrow mut this, out: SliceMut<u8>) -> usize => this.conn.takeOutput(out);
+
+    /// Appends every byte of ciphertext waiting for the peer to `out`.
+    public fn takeAllOutput(borrow mut this, out: borrow mut Vector<u8>) -> Result<void, TlsError> {
+        let pending = this.conn.pendingOutput();
+        if (pending == 0) {
+            return Ok();
+        }
+        let at = out.length;
+        grown(out.resize(at + pending, 0))?;
+        let room = out.viewMut();
+        let n = this.conn.takeOutput(mut room[at..]);
+        out.truncate(at + n);
+        return Ok();
+    }
+
+    /// Decrypts into `buffer`: how many bytes, at least 1; 0 once the peer has closed the session cleanly
+    /// (close_notify); `null` when the engine needs more ciphertext first (`feed`). An empty `buffer` reads 0.
+    public fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize?, TlsError> {
+        if (buffer.length == 0) {
+            return Ok(Some(0));
+        }
+        let n = this.conn.read(buffer);
+        if (n > 0) {
+            return Ok(Some(n));
+        }
+        if (this.peerClosed) {
+            return Ok(Some(0));
+        }
+        match (this.failure) {
+            Some(_) => { return Err(TlsError.Closed); }
+            null => {}
+        }
+        return Ok(null);
+    }
+
+    /// Encrypts all of `bytes`; the ciphertext waits in the output (`takeOutput`). Only once the handshake is done.
+    public fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, TlsError> {
+        if (this.failure.isSome() || !this.handshaken) {
+            return Err(TlsError.Closed);
+        }
+        match (this.conn.write(bytes)) {
+            Ok() => { return Ok(); }
+            Err(e) => { return this.fail<void>(errorOf(e, true)); }
+        }
+    }
+
+    /// Queues close_notify in the output, ending this side of the session.
+    public fn shutdown(borrow mut this) -> Result<void, TlsError> {
+        if (this.failure.isNull()) {
+            this.conn.close();
+        }
+        return Ok();
+    }
+
+    /// The peer's certificate as DER, put in `out` (replacing what it held); false when the peer sent none (before
+    /// the handshake). Compare it with a pinned one, as SQL Server's `ServerCertificate` does; `TlsCertificates.der`
+    /// turns a PEM file into DER.
+    public fn peerCertificate(borrow this, out: borrow mut Vector<u8>) -> Result<bool, TlsError> {
+        out.clear();
+        let chain = this.conn.peerCertificates();
+        if (chain.length == 0) {
+            return Ok(false);
+        }
+        grown(out.extend(chain[0].view()))?;
+        return Ok(true);
+    }
+
+    /// The negotiated protocol version: `0x0303` for TLS 1.2, `0x0304` for TLS 1.3.
+    public fn version(borrow this) -> u16 => this.conn.version();
+
+    /// The ALPN protocol agreed on, copied into `out`: its length, or 0 when none was.
+    public fn alpn(borrow this, out: SliceMut<u8>) -> usize {
+        let agreed = this.conn.alpn();
+        let n = agreed.length.min(out.length);
+        out[..n].copyFrom(agreed[..n]);
+        return agreed.length;
+    }
+
+    fn fail<T>(borrow mut this, e: TlsError) -> Result<T, TlsError> {
+        this.failure = Some(e);
+        return Err(e);
+    }
+}
+
+/// Certificates outside a session.
+public struct TlsCertificates {
+    /// The first certificate of `bytes` (PEM, with its `-----BEGIN CERTIFICATE-----` line, or DER) as DER, put in
+    /// `out`. `Certificate` when `bytes` holds none.
+    public fn der(bytes: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, TlsError> {
+        out.clear();
+        var blocks = Vector<Vector<u8>>.create();
+        if (grown(Pem.blocks(bytes, "CERTIFICATE", mut blocks))? && blocks.length > 0) {
+            grown(out.extend(blocks[0].view()))?;
+            return Ok();
+        }
+        match (Certificate.parse(bytes)) {
+            Ok(_) => {}
+            Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(_) => { return Err(TlsError.Certificate); }
+        }
+        grown(out.extend(bytes))?;
+        return Ok();
+    }
+}
