@@ -170,6 +170,24 @@ public struct TlsEngine {
     }
 }
 
+/// The names of the cipher suites ceetls negotiates.
+public struct TlsCipherSuites {
+    /// The IANA name of the suite with code `code` (`TlsStream.cipherSuite`), as Go's `tls.CipherSuiteName` and the
+    /// registry write it; empty for a code ceetls does not negotiate.
+    public fn name(code: u16) -> StringView => match (code) {
+        0x1301 => "TLS_AES_128_GCM_SHA256",
+        0x1302 => "TLS_AES_256_GCM_SHA384",
+        0x1303 => "TLS_CHACHA20_POLY1305_SHA256",
+        0xc02b => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        0xc02c => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        0xcca9 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        0xc02f => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        0xc030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        0xcca8 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        _ => "",
+    };
+}
+
 /// Certificates outside a session.
 public struct TlsCertificates {
     /// The first certificate of `bytes` (PEM, with its `-----BEGIN CERTIFICATE-----` line, or DER) as DER, put in
@@ -188,5 +206,16 @@ public struct TlsCertificates {
         }
         grown(out.extend(bytes))?;
         return Ok();
+    }
+
+    /// The subject of the certificate `der` (DER) in RFC 2253's form, as OpenSSL and Go's `pkix.Name.String` write it
+    /// ("CN=test client,O=Example"), appended to `out`. `Certificate` when `der` is not one.
+    public fn subject(der: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, TlsError> {
+        let c = match (Certificate.parse(der)) {
+            Ok(c) => c,
+            Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(_) => { return Err(TlsError.Certificate); }
+        };
+        return grown(c.subjectText(out));
     }
 }
