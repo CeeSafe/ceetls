@@ -84,6 +84,7 @@ fn errorOf(e: ceetls.TlsError, handshaken: bool) -> TlsError {
     let code: u64 = match (e) {
         ceetls.TlsError.OutOfMemory => { return TlsError.OutOfMemory; },
         ceetls.TlsError.Closed => { return TlsError.Closed; },
+        ceetls.TlsError.NotTls => 0, // no alert was sent
         ceetls.TlsError.PeerCertificate(ChainError.OutOfMemory) => { return TlsError.OutOfMemory; },
         ceetls.TlsError.PeerCertificate(ChainError.NoCertificate) => alertCode(
             AlertDescription.CertificateRequired,

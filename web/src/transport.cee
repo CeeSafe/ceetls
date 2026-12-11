@@ -364,6 +364,7 @@ fn engineLeaf(e: borrow Engine) -> Slice<u8> {
 fn netError(e: TlsError, handshaken: bool) -> NetError => match (e) {
     TlsError.OutOfMemory => NetError.OutOfMemory,
     TlsError.Closed => NetError.Closed,
+    TlsError.NotTls => NetError.Tls(TlsReason.Handshake),
     TlsError.PeerAlert(_) => NetError.Tls(TlsReason.Alert),
     TlsError.PeerCertificate(_) => if (handshaken) NetError.Tls(TlsReason.Protocol) else NetError.Tls(
         TlsReason.Certificate,
@@ -377,6 +378,7 @@ fn describe(out: borrow mut Vector<u8>, e: TlsError) -> Result<void, AllocError>
     match (e) {
         TlsError.OutOfMemory => { out.extend("out of memory".bytes())?; }
         TlsError.Closed => { out.extend("the connection is closed".bytes())?; }
+        TlsError.NotTls => { out.extend("the peer does not speak TLS".bytes())?; }
         TlsError.PeerAlert(code) => {
             out.extend("alert from the peer: ".bytes())?;
             out.extend(alertText(code).bytes())?;

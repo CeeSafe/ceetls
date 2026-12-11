@@ -219,3 +219,71 @@ fn clientIsMadeInAsyncCode() -> Result<void, TestFailure> {
     };
     return Check.isTrue(made, "a client configuration from async code");
 }
+
+/// A plaintext client, as nats-server tests one (INFO, then `CONNECT` in the clear): what it reads before the end.
+async fn plaintextScenario(
+    server: borrow TlsConfig,
+    heard: borrow mut usize,
+    result: borrow mut Result<void, TlsError>,
+) -> Result<void, TlsError> {
+    let listener = listen();
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            let tcp = await acceptTcp(listener)?;
+            result = match (await TlsStream.acceptWithin(tcp, server, 5000)) {
+                Ok(_) => Ok(),
+                Err(e) => Err(e),
+            };
+            return Ok();
+        });
+        s.spawn(async () => {
+            var tcp = match (await AsyncTcpStream.connect("127.0.0.1", port)) {
+                Ok(t) => t,
+                Err(e) => { return Err(TlsError.Io(e)); }
+            };
+            let hello = "CONNECT {}\r\nPING\r\n".bytes();
+            match (await tcp.write(hello)) {
+                Ok(_) => {}
+                Err(e) => { return Err(TlsError.Io(e)); }
+            }
+            var buffer = [0u8; 64];
+            loop {
+                let n = match (await tcp.read(mut buffer[..])) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if (n == 0) {
+                    break;
+                }
+                heard += n;
+            }
+            return Ok();
+        });
+    })?;
+    return Ok();
+}
+
+/// A client that sends plaintext hears nothing before the end, no alert, as from tls's OpenSSL and Go's servers;
+/// the server's accept fails with `Handshake(0)`, no alert sent.
+@test
+fn plaintextClientHearsNothing() -> Result<void, TestFailure> {
+    let server = serverConfig("localhost");
+    var heard: usize = 0;
+    var result: Result<void, TlsError> = Ok();
+    match (Async.run(plaintextScenario(server, mut heard, mut result))) {
+        Ok() => {}
+        Err(_) => { return Check.fail("the scenario"); }
+    }
+    Check.isTrue(heard == 0, "no byte heard, no alert")?;
+    return Check.isTrue(
+        match (result) {
+            Err(TlsError.Handshake(0)) => true,
+            _ => false,
+        },
+        "Handshake(0)",
+    );
+}
