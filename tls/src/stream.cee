@@ -92,16 +92,7 @@ public struct TlsStream {
         match (done) {
             Ok() => { return Ok(tls); }
             Err(e) => {
-                match (borrow tls.engine) {
-                    Engine.Server(s) => {
-                        for (der in s.peerCertificates()) {
-                            var copy = Vector<u8>.create();
-                            grown(copy.extend(der.view()))?;
-                            grown(presented.push(copy))?;
-                        }
-                    }
-                    Engine.Client(_) => {}
-                }
+                keepPresented(borrow tls, presented)?;
                 return Err(e);
             }
         }
@@ -124,6 +115,33 @@ public struct TlsStream {
         match (done) {
             Ok() => { return Ok(tls); }
             Err(e) => { return Err(e); }
+        }
+    }
+
+    /// As `connectWithin`; when the handshake fails, `presented` holds the certificates the server sent (DER, the leaf
+    /// first), unverified: none if the handshake ended before them. A client names them in its log when a `Verify`
+    /// error refused them, as Go's `CertificateVerificationError` does (`TlsCertificates.subject`). `presented` is
+    /// emptied first.
+    public async fn connectWithinReporting(
+        stream: AsyncTcpStream,
+        config: borrow TlsConfig,
+        serverName: StringView,
+        timeoutMs: u64,
+        presented: borrow mut Vector<Vector<u8>>,
+    ) -> Result<TlsStream, TlsError> {
+        presented.clear();
+        var tls = TlsStream.client(stream, config, serverName)?;
+        let done: Result<void, TlsError> = await Async.timeout(
+            timeoutMs,
+            TlsError.Io(AsyncError.TimedOut),
+            async () => await tls.handshake(),
+        );
+        match (done) {
+            Ok() => { return Ok(tls); }
+            Err(e) => {
+                keepPresented(borrow tls, presented)?;
+                return Err(e);
+            }
         }
     }
 
@@ -367,6 +385,20 @@ public struct TlsStream {
     /// The underlying TCP stream, for its addresses and socket options. Reading or writing it directly would corrupt
     /// the TLS session.
     public fn tcp(borrow this) -> borrow AsyncTcpStream => borrow this.stream;
+}
+
+/// The certificates the peer of a failed handshake presented, copied into `presented` (the reporting handshakes).
+fn keepPresented(tls: borrow TlsStream, presented: borrow mut Vector<Vector<u8>>) -> Result<void, TlsError> {
+    let chain = match (borrow tls.engine) {
+        Engine.Server(s) => s.peerCertificates(),
+        Engine.Client(c) => c.peerCertificates(),
+    };
+    for (der in chain) {
+        var copy = Vector<u8>.create();
+        grown(copy.extend(der.view()))?;
+        grown(presented.push(copy))?;
+    }
+    return Ok();
 }
 
 fn copyOut(bytes: Slice<u8>, out: SliceMut<u8>) -> usize {
