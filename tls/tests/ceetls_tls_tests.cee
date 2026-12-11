@@ -14,9 +14,9 @@ fn verificationPayloadsAreOpenSsls() -> Result<void, TestFailure> {
     let other = fixture("otherca.pem");
     untrusting.trustPem(other.view())!;
     let unknown = handshakeWith(server, untrusting, "localhost");
-    Check.equalI64(verifyCodeOf(borrow unknown), 20)?; // X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+    Check.equalI64(20, verifyCodeOf(borrow unknown))?; // X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
     let misnamed = handshakeWith(server, testClient(), "mail.example.org");
-    return Check.equalI64(verifyCodeOf(borrow misnamed), 62); // X509_V_ERR_HOSTNAME_MISMATCH
+    return Check.equalI64(62, verifyCodeOf(borrow misnamed)); // X509_V_ERR_HOSTNAME_MISMATCH
 }
 
 /// `verifyPeer(false)` on a client takes a chain from a CA it does not trust, for a name the certificate lacks.
@@ -169,4 +169,37 @@ fn engineWithoutVerification() -> Result<void, TestFailure> {
     var pinned = Vector<u8>.create();
     TlsCertificates.der(fixture("localhost.pem").view(), mut pinned)!;
     return Check.isTrue(seen.peerDer.view() == pinned.view(), "the server's certificate, to pin");
+}
+
+/// No record matching is `Verify(65)`, as tls documents it; DANE without `enableDane` is `Config`.
+@test
+fn daneNoMatchIs65() -> Result<void, TestFailure> {
+    var records = Vector<Tlsa>.create();
+    records.push(tlsa(3, 1, 1, LOCALHOST_CERT_SHA256))!; // the certificate's digest, not the key's
+    var depth: i32 = -2;
+    let r = daneWith("localhost", records, mut depth);
+    Check.equalI64(65, verifyCodeOf(borrow r))?;
+    let server = serverConfig("localhost");
+    let plain = testClient();
+    var result: Result<void, TlsError> = Ok();
+    match (Async.run(daneScenario(server, plain, "localhost", records, mut result, mut depth))) {
+        Ok() => {}
+        Err(_) => { return Check.fail("the scenario"); }
+    }
+    return Check.isTrue(
+        match (result) {
+            Err(TlsError.Config) => true,
+            _ => false,
+        },
+        "enableDane first",
+    );
+}
+
+/// A shared server configuration takes only server configurations.
+@test
+fn sharedConfigKeepsItsKind() -> Result<void, TestFailure> {
+    let shared = SharedTlsConfig.create(serverConfig("a"))!;
+    Check.isTrue(shared.replace(testClient()).isErr(), "a client's refused")?;
+    Check.isTrue(shared.replace(serverConfig("b")).isOk(), "a server's taken")?;
+    return Check.isTrue(shared.current().isServer(), "the current one");
 }

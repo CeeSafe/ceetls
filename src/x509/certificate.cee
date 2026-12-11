@@ -316,8 +316,9 @@ struct CertificateFields {
     validFrom: i64; // seconds since 1970-01-01 UTC
     validUntil: i64;
     kind: CertificateKeyKind;
-    key: Span;      // the EC point, or the RSAPublicKey's modulus
-    exponent: Span; // the RSA exponent
+    key: Span;           // the EC point, or the RSAPublicKey's modulus
+    publicKeyInfo: Span; // the whole SubjectPublicKeyInfo, tag included (DANE's selector 1)
+    exponent: Span;      // the RSA exponent
     subjectKeyId: Span;
     authorityKeyId: Span;
     hasBasicConstraints: bool;
@@ -345,6 +346,7 @@ struct CertificateFields {
         validUntil: 0,
         kind: CertificateKeyKind.P256,
         key: Span.empty(),
+        publicKeyInfo: Span.empty(),
         exponent: Span.empty(),
         subjectKeyId: Span.empty(),
         authorityKeyId: Span.empty(),
@@ -437,6 +439,7 @@ struct CertificateFields {
         this.subject = Span { start: subject.at, end: subject.next };
         let spki = derExpect(der, subject.next, tbs.end, DER_SEQUENCE) ?? { return Err(bad); };
         this.readPublicKey(der, spki)?;
+        this.publicKeyInfo = Span { start: spki.at, end: spki.next };
         at = spki.next;
         // issuerUniqueID [1] and subjectUniqueID [2], read past.
         if (this.version == 3 && at < tbs.end && der[at] == 0x81) {
@@ -789,41 +792,37 @@ public struct Certificate {
     }
 
     /// Whether `signature` over `message` was made by this certificate's key with `algorithm`.
-    fn verifyWith(borrow this, algorithm: borrow SignatureAlgorithm, message: Slice<u8>, signature: Slice<u8>) -> bool {
+    fn verifyWith(
+        borrow this,
+        algorithm: borrow SignatureAlgorithm,
+        message: Slice<u8>,
+        signature: Slice<u8>,
+    ) -> bool =>
+        verifyByKey(this.f, this.bytes.view(), algorithm, message, signature);
+
+    /// The SubjectPublicKeyInfo, DER (DANE's selector 1).
+    public fn publicKeyInfo(borrow this) -> Slice<u8> =>
+        this.bytes.view()[this.f.publicKeyInfo.start..this.f.publicKeyInfo.end];
+
+    /// Whether this certificate's signature was made by the key in `spki`, a SubjectPublicKeyInfo in DER: DANE-TA's
+    /// bare trust-anchor key (RFC 7671 §5.2.2). A key ceetls does not take is false.
+    fn isSignedByKey(borrow this, spki: Slice<u8>) -> bool {
+        let top = derExpect(spki, 0, spki.length, DER_SEQUENCE) ?? { return false; };
+        if (top.next != spki.length) {
+            return false;
+        }
+        var key = CertificateFields.empty();
+        if (key.readPublicKey(spki, top).isErr()) {
+            return false;
+        }
         let der = this.bytes.view();
-        var digest = [0u8; 64];
-        let empty: Slice<u8> = [];
-        rsaHashOf(algorithm.hash, message, empty, empty, mut digest[..]);
-        let length = rsaHashLength(algorithm.hash);
-        let key = der[this.f.key.start..this.f.key.end];
-        return match (this.f.kind) {
-            CertificateKeyKind.P256 => {
-                if (algorithm.kind != SignatureKind.Ecdsa) {
-                    return false;
-                }
-                let k = P256PublicKey.fromBytes(key) ?? { return false; };
-                k.verifyDer(digest[..length], signature)
-            }
-            CertificateKeyKind.P384 => {
-                if (algorithm.kind != SignatureKind.Ecdsa) {
-                    return false;
-                }
-                let k = P384PublicKey.fromBytes(key) ?? { return false; };
-                k.verifyDer(digest[..length], signature)
-            }
-            CertificateKeyKind.Rsa => {
-                let k = RsaPublicKey.fromComponents(key, der[this.f.exponent.start..this.f.exponent.end]) ?? {
-                    return false;
-                };
-                if (algorithm.kind == SignatureKind.RsaPkcs1) {
-                    k.verifyPkcs1(algorithm.hash, digest[..length], signature)
-                } else if (algorithm.kind == SignatureKind.RsaPss) {
-                    k.verifyPss(algorithm.hash, digest[..length], signature, algorithm.salt)
-                } else {
-                    false
-                }
-            }
-        };
+        return verifyByKey(
+            key,
+            spki,
+            this.f.signatureAlgorithm,
+            der[this.f.tbs.start..this.f.tbs.end],
+            der[this.f.signature.start..this.f.signature.end],
+        );
     }
 
     /// Whether this certificate's signature was made by `issuer`'s key.
@@ -871,4 +870,47 @@ public struct Certificate {
         }
         return false;
     }
+}
+
+/// Whether `signature` over `message` was made by the key `f` read from `der`, with `algorithm`.
+fn verifyByKey(
+    f: borrow CertificateFields,
+    der: Slice<u8>,
+    algorithm: borrow SignatureAlgorithm,
+    message: Slice<u8>,
+    signature: Slice<u8>,
+) -> bool {
+    var digest = [0u8; 64];
+    let empty: Slice<u8> = [];
+    rsaHashOf(algorithm.hash, message, empty, empty, mut digest[..]);
+    let length = rsaHashLength(algorithm.hash);
+    let key = der[f.key.start..f.key.end];
+    return match (f.kind) {
+        CertificateKeyKind.P256 => {
+            if (algorithm.kind != SignatureKind.Ecdsa) {
+                return false;
+            }
+            let k = P256PublicKey.fromBytes(key) ?? { return false; };
+            k.verifyDer(digest[..length], signature)
+        }
+        CertificateKeyKind.P384 => {
+            if (algorithm.kind != SignatureKind.Ecdsa) {
+                return false;
+            }
+            let k = P384PublicKey.fromBytes(key) ?? { return false; };
+            k.verifyDer(digest[..length], signature)
+        }
+        CertificateKeyKind.Rsa => {
+            let k = RsaPublicKey.fromComponents(key, der[f.exponent.start..f.exponent.end]) ?? {
+                return false;
+            };
+            if (algorithm.kind == SignatureKind.RsaPkcs1) {
+                k.verifyPkcs1(algorithm.hash, digest[..length], signature)
+            } else if (algorithm.kind == SignatureKind.RsaPss) {
+                k.verifyPss(algorithm.hash, digest[..length], signature, algorithm.salt)
+            } else {
+                false
+            }
+        }
+    };
 }

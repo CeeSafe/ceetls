@@ -5,6 +5,7 @@ kind = "executable"
 out-of-memory = "panic"
 
 [dependencies]
+ceetls = { path = "../.." }
 ceetls_tls = { path = "../../tls" }
 # CeeSafeLibs' tls, over OpenSSL: the package ceetls_tls takes the place of (ADR 0007 §3).
 tls = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "75b68f0", dir = "tls" }

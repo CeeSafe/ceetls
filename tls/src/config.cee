@@ -37,6 +37,8 @@ public struct TlsConfig {
     roots: Arc<TrustStore>;
     /// A server's `verifyPeer`.
     verify: bool;
+    /// `enableDane` was called.
+    dane: bool;
 
     /// A client configuration that verifies the server's certificate against the system's trusted roots and checks
     /// the host name it was asked to connect to. TLS 1.2 or later. It reads the system's bundle: async code calls it
@@ -57,6 +59,7 @@ public struct TlsConfig {
             certificate: null,
             roots: grown(Arc.create(TrustStore.create()))?,
             verify: false,
+            dane: false,
         });
     }
 
@@ -72,6 +75,7 @@ public struct TlsConfig {
             certificate: Some(grown(Arc.create(certificatePem(chainPem, keyPem)?))?),
             roots: grown(Arc.create(TrustStore.create()))?,
             verify: false,
+            dane: false,
         });
     }
 
@@ -95,6 +99,7 @@ public struct TlsConfig {
         },
         roots: this.roots.clone(),
         verify: this.verify,
+        dane: this.dane,
     };
 
     /// Whether this is a server configuration.
@@ -210,6 +215,18 @@ public struct TlsConfig {
             this.serving = null;
         }
     }
+
+    /// Lets this client configuration's connections authenticate servers with DANE (`TlsStream.connectDaneWithin`).
+    /// `Config` for a server's.
+    public fn enableDane(borrow mut this) -> Result<void, TlsError> {
+        if (this.isServer()) {
+            return Err(TlsError.Config);
+        }
+        this.dane = true;
+        return Ok();
+    }
+
+    fn daneEnabled(borrow this) -> bool => this.dane;
 
     /// The lowest protocol version accepted (TLS 1.2 by default).
     public fn minVersion(borrow mut this, version: TlsVersion) -> Result<void, TlsError> {

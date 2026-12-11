@@ -4,6 +4,7 @@
 //     tools/tls_against_tls/out/tls_against_tls tls/tests/fixtures
 //
 // Prints one line a case and exits with 1 if any failed.
+import ceetls;
 import ceetls_tls;
 import tls;
 
@@ -273,6 +274,145 @@ async fn openSslClient(
     return if (got.view() == sent.view()) Ok() else Err(Fail.Mismatch);
 }
 
+// ── DANE: the same records judged by both clients ──
+
+async fn ceetlsDane(
+    port: u16,
+    config: borrow ceetls_tls.TlsConfig,
+    name: StringView,
+    records: borrow Vector<ceetls_tls.Tlsa>,
+) -> Result<void, Fail> {
+    let tcp = (await AsyncTcpStream.connect("127.0.0.1", port)).ok() ?? { return Err(Fail.Io); };
+    var t = (await ceetls_tls.TlsStream.connectDaneWithin(tcp, config, name, records, 10000)).mapErr(
+        (e) => Fail.Ceetls(e),
+    )?;
+    (await t.shutdown()).mapErr((e) => Fail.Ceetls(e))?;
+    return Ok();
+}
+
+async fn openSslDane(
+    port: u16,
+    config: borrow tls.TlsConfig,
+    name: StringView,
+    records: borrow Vector<tls.Tlsa>,
+) -> Result<void, Fail> {
+    let tcp = (await AsyncTcpStream.connect("127.0.0.1", port)).ok() ?? { return Err(Fail.Io); };
+    var t = (await tls.TlsStream.connectDaneWithin(tcp, config, name, records, 10000)).mapErr((e) => Fail.OpenSsl(e))?;
+    (await t.shutdown()).mapErr((e) => Fail.OpenSsl(e))?;
+    return Ok();
+}
+
+/// Accepts one connection with tls's server and ignores how it ends.
+async fn acceptOne(listener: borrow AsyncTcpListener, server: borrow tls.TlsConfig) -> Result<void, Fail> {
+    let tcp = (await listener.accept()).ok() ?? { return Err(Fail.Io); };
+    match (await tls.TlsStream.acceptWithin(tcp, server, 10000)) {
+        Ok(stream) => {
+            var t = stream;
+            var buffer = [0u8; 16];
+            let _ = await t.read(mut buffer[..]);
+        }
+        Err(_) => {}
+    }
+    return Ok();
+}
+
+/// How each client ends against tls's server with the records `(usage, selector, matching, data)`: [ceetls, OpenSSL].
+async fn daneBoth(
+    server: borrow tls.TlsConfig,
+    name: StringView,
+    usage: u8,
+    selector: u8,
+    matching: u8,
+    data: Slice<u8>,
+    results: borrow mut Vector<Result<void, Fail>>,
+) -> Result<void, Fail> {
+    var mine = Vector<ceetls_tls.Tlsa>.create();
+    var bytes = Vector<u8>.create();
+    bytes.extend(data)!;
+    mine.push(ceetls_tls.Tlsa { usage: usage, selector: selector, matching: matching, data: bytes })!;
+    var theirs = Vector<tls.Tlsa>.create();
+    var copy = Vector<u8>.create();
+    copy.extend(data)!;
+    theirs.push(tls.Tlsa { usage: usage, selector: selector, matching: matching, data: copy })!;
+    var ceetlsClient = ceetls_tls.TlsConfig.clientWithoutRoots()!;
+    ceetlsClient.enableDane()!;
+    var openSslClient = tls.TlsConfig.clientWithoutRoots()!;
+    openSslClient.enableDane()!;
+    for (round in 0..2) {
+        let listener = AsyncTcpListener.bind("127.0.0.1", 0)!;
+        let port = listener.port()!;
+        var outcome: Result<void, Fail> = Err(Fail.Io);
+        await Async.scope(Fail.Io, (s) => {
+            s.spawn(async () => await acceptOne(listener, server));
+            s.spawn(async () => {
+                outcome = if (round == 0) await ceetlsDane(port, ceetlsClient, name, mine) else await openSslDane(
+                    port,
+                    openSslClient,
+                    name,
+                    theirs,
+                );
+                return Ok();
+            });
+        })?;
+        results.push(outcome)!;
+    }
+    return Ok();
+}
+
+fn spkiOf(pem: Slice<u8>) -> Vector<u8> {
+    var der = Vector<u8>.create();
+    ceetls_tls.TlsCertificates.der(pem, mut der)!;
+    let c = Certificate.parse(der.view())!;
+    var out = Vector<u8>.create();
+    out.extend(c.publicKeyInfo())!;
+    return out;
+}
+
+fn certificateOf(pem: Slice<u8>) -> Vector<u8> {
+    var der = Vector<u8>.create();
+    ceetls_tls.TlsCertificates.der(pem, mut der)!;
+    return der;
+}
+
+/// Prints the case: ceetls's client and OpenSSL's ended alike.
+fn agree(name: StringView, results: borrow Vector<Result<void, Fail>>) -> bool {
+    let same = results[0].isOk() == results[1].isOk();
+    Console.write(if (same) "ok      " else "FAILED  ");
+    Console.write(name);
+    Console.write(if (results[0].isOk()) "  [both accept]" else "  [both refuse]");
+    if (!same) {
+        Console.write(
+            if (results[0].isOk()) " (ceetls accepts, OpenSSL refuses)" else " (ceetls refuses, OpenSSL accepts)",
+        );
+    }
+    Console.writeLine("");
+    return same;
+}
+
+/// One DANE case: the record's data is `subject` itself, or its SHA-256 or SHA-512 as `matching` says. 1 when the
+/// two clients disagree.
+fn daneCase(
+    server: borrow tls.TlsConfig,
+    label: StringView,
+    name: StringView,
+    usage: u8,
+    selector: u8,
+    matching: u8,
+    subject: Slice<u8>,
+) -> i32 {
+    var data = Vector<u8>.create();
+    if (matching == 0) {
+        data.extend(subject)!;
+    } else if (matching == 1) {
+        data.extend(Sha256.of(subject)[..])!;
+    } else {
+        data.extend(Sha512.of(subject)[..])!;
+    }
+    var r = Vector<Result<void, Fail>>.create();
+    Async.run(daneBoth(server, name, usage, selector, matching, data.view(), mut r))!;
+    return if (agree(label, r)) 0 else 1;
+}
+
 // ── The cases ──
 
 /// A ceetls_tls server and a tls client: how each side ended.
@@ -466,6 +606,29 @@ fn main() -> i32 {
         var q = Vector<Result<void, Fail>>.create();
         Async.run(openSslServesEngine(openSslServer, trusting, "db.example.org", mut q))!;
         failed += if (report("tls server, ceetls TlsEngine client, verifyPeer(false)", q, true)) 0 else 1;
+    }
+    // DANE (RFC 7672): the same TLSA record judged by ceetls's client and by OpenSSL's, against tls's server.
+    {
+        let leafSpki = spkiOf(chain.view());
+        let leafDer = certificateOf(chain.view());
+        let caSpki = spkiOf(ca.view());
+        let caDer = certificateOf(ca.view());
+        let s = openSslServer;
+        failed += daneCase(s, "DANE-EE 3 1 1 of the server's key", "localhost", 3, 1, 1, leafSpki.view());
+        failed += daneCase(s, "DANE-EE 3 0 1 of its certificate", "localhost", 3, 0, 1, leafDer.view());
+        failed += daneCase(s, "DANE-EE 3 1 2 of its key, another name", "mx.other.example", 3, 1, 2, leafSpki.view());
+        failed += daneCase(s, "DANE-EE 3 1 1 of the certificate (mismatch)", "localhost", 3, 1, 1, leafDer.view());
+        failed += daneCase(s, "DANE-TA 2 1 0 the CA's bare key", "localhost", 2, 1, 0, caSpki.view());
+        failed += daneCase(
+            s,
+            "DANE-TA 2 1 0 the CA's bare key, another name",
+            "mail.example.org",
+            2,
+            1,
+            0,
+            caSpki.view(),
+        );
+        failed += daneCase(s, "DANE-TA 2 0 1 the CA's certificate, not sent", "localhost", 2, 0, 1, caDer.view());
     }
     return if (failed == 0) 0 else 1;
 }

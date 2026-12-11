@@ -1,0 +1,185 @@
+// DANE (x509/dane.cee, ADR 0007 §2.3 G4; RFC 7672): the web test chain (tests/x509_certs.cee), its leaf for
+// localhost signed by the web test CA, authenticated by TLSA records with no root trusted: DANE-EE by the leaf's
+// certificate or key, and DANE-TA by the CA's certificate in the chain or by its bare key; names, dates and
+// mismatches; TLS 1.3 and 1.2; and sessions kept apart.
+
+fn record(usage: u8, selector: u8, matching: u8, data: Slice<u8>) -> DaneRecord {
+    var bytes = Vector<u8>.create();
+    bytes.extend(data)!;
+    return DaneRecord { usage: usage, selector: selector, matching: matching, data: bytes };
+}
+
+fn leafDer() -> Vector<u8> => certificateDerOf(webServerPem());
+
+fn caDer() -> Vector<u8> => certificateDerOf(webCaPem());
+
+fn spkiOf(der: Slice<u8>) -> Vector<u8> {
+    let c = Certificate.parse(der)!;
+    var out = Vector<u8>.create();
+    out.extend(c.publicKeyInfo())!;
+    return out;
+}
+
+/// The chain the server sends: the leaf, then the CA when `withCa`.
+fn daneChainOf(withCa: bool) -> Vector<Vector<u8>> {
+    var chain = Vector<Vector<u8>>.create();
+    chain.push(leafDer())!;
+    if (withCa) {
+        chain.push(caDer())!;
+    }
+    return chain;
+}
+
+const NOW: i64 = 1800000000;
+
+fn depthOf(r: Result<usize, ChainError>) -> i64 => match (r) {
+    Ok(d) => checkedTruncate<i64>(d) ?? -1,
+    Err(_) => -1,
+};
+
+/// DANE-EE by each selector and matching type gives depth 0, for any name; a digest of something else matches
+/// nothing.
+@test
+fn daneEeEveryForm() -> Result<void, TestFailure> {
+    let leaf = leafDer();
+    let spki = spkiOf(leaf.view());
+    let chain = daneChainOf(false);
+    let forms = [
+        record(3, 0, 0, leaf.view()),
+        record(3, 0, 1, Sha256.of(leaf.view())[..]),
+        record(3, 0, 2, Sha512.of(leaf.view())[..]),
+        record(3, 1, 0, spki.view()),
+        record(3, 1, 1, Sha256.of(spki.view())[..]),
+        record(3, 1, 2, Sha512.of(spki.view())[..]),
+    ];
+    for (i in 0..forms.length) {
+        Check.equalI64(0, depthOf(daneVerify(chain.view(), forms[i..i + 1], NOW, "mx.other.example")))?;
+    }
+    // DANE-EE ignores dates too (RFC 7672 §3.1.1): long after the leaf's notAfter.
+    Check.equalI64(0, depthOf(daneVerify(chain.view(), forms[4..5], 9000000000, "localhost")))?;
+    let wrong = [record(3, 1, 1, Sha256.of(leaf.view())[..])];
+    return Check.isTrue(
+        match (daneVerify(chain.view(), wrong[..], NOW, "localhost")) {
+            Err(ChainError.NoDaneMatch) => true,
+            _ => false,
+        },
+        "no match",
+    );
+}
+
+/// DANE-TA by the CA's certificate or key in the chain gives its depth, 1; by its bare key with the CA left out of
+/// the chain, the depth of the certificate it signed, 0. Either way the leaf must name the host and be in date.
+@test
+fn daneTaInChainAndBareKey() -> Result<void, TestFailure> {
+    let ca = caDer();
+    let caSpki = spkiOf(ca.view());
+    let withCa = daneChainOf(true);
+    let leafOnly = daneChainOf(false);
+    let byCertificate = [record(2, 0, 1, Sha256.of(ca.view())[..])];
+    Check.equalI64(1, depthOf(daneVerify(withCa.view(), byCertificate[..], NOW, "localhost")))?;
+    let byKey = [record(2, 1, 1, Sha256.of(caSpki.view())[..])];
+    Check.equalI64(1, depthOf(daneVerify(withCa.view(), byKey[..], NOW, "localhost")))?;
+    let bare = [record(2, 1, 0, caSpki.view())];
+    Check.equalI64(0, depthOf(daneVerify(leafOnly.view(), bare[..], NOW, "localhost")))?;
+    // A record for the CA does not match a chain without it, unless it is the bare key.
+    Check.equalI64(-1, depthOf(daneVerify(leafOnly.view(), byKey[..], NOW, "localhost")))?;
+    Check.isTrue(
+        match (daneVerify(withCa.view(), byCertificate[..], NOW, "mail.example.org")) {
+            Err(ChainError.NameMismatch) => true,
+            _ => false,
+        },
+        "DANE-TA checks the name",
+    )?;
+    Check.isTrue(
+        match (daneVerify(leafOnly.view(), bare[..], 9000000000, "localhost")) {
+            Err(ChainError.Expired) => true,
+            _ => false,
+        },
+        "and the dates",
+    )?;
+    // A key that signed nothing here (the P-384 test certificate's). The leaf's own key would match the leaf, a
+    // trust anchor at depth 0, as OpenSSL takes it.
+    let otherSpki = spkiOf(certificateDerOf(PEM_P384_CRT).view());
+    let other = [record(2, 1, 0, otherSpki.view())];
+    return Check.equalI64(-1, depthOf(daneVerify(leafOnly.view(), other[..], NOW, "localhost")));
+}
+
+/// PKIX usages (0, 1) and malformed records are passed over (RFC 7672 §3.1.3).
+@test
+fn daneSkipsUnusableRecords() -> Result<void, TestFailure> {
+    let leaf = leafDer();
+    let chain = daneChainOf(false);
+    let records = [
+        record(1, 0, 1, Sha256.of(leaf.view())[..]),
+        record(3, 0, 1, Sha256.of(leaf.view())[..16]),
+        record(3, 2, 0, leaf.view()),
+        record(3, 0, 3, leaf.view()),
+    ];
+    for (i in 0..records.length) {
+        Check.isTrue(!records[i].usableForSmtp(), "unusable")?;
+    }
+    return Check.equalI64(-1, depthOf(daneVerify(chain.view(), records[..], NOW, "localhost")));
+}
+
+/// A client with no roots that authenticates the server by DANE, over TLS 1.3 or 1.2 alone.
+fn daneClient(tls12: bool) -> Result<Arc<ClientConfig>, AllocError> {
+    var config = ClientConfig.create()?;
+    config.clockMillis = 1800000000000;
+    config.offer13 = !tls12;
+    return Arc.create(config);
+}
+
+fn daneHandshake(tls12: bool, version: u64) -> Result<void, TestFailure> {
+    let server = webServer(webServerPem(), webServerKey())!;
+    let spki = spkiOf(leafDer().view());
+    var p = pairOf(daneClient(tls12)!, "localhost", null, server.clone())!;
+    var records = Vector<DaneRecord>.create();
+    records.push(record(3, 1, 1, Sha256.of(spki.view())[..]))!;
+    p.client.setDaneRecords(records);
+    Check.isTrue(pumped(mut p), "the DANE handshake")?;
+    Check.equalU64(p.client.version() as u64, version)?;
+    Check.equalI64(0, p.client.daneDepth() as i64)?;
+    exchange(mut p)?;
+    // A record of something else: refused with NoDaneMatch.
+    var q = pairOf(daneClient(tls12)!, "localhost", null, server.clone())!;
+    var wrong = Vector<DaneRecord>.create();
+    wrong.push(record(3, 1, 1, Sha256.of(leafDer().view())[..]))!;
+    q.client.setDaneRecords(wrong);
+    Check.isTrue(!pumped(mut q), "no match")?;
+    return Check.isTrue(
+        match (q.client.error()) {
+            Some(TlsError.PeerCertificate(ChainError.NoDaneMatch)) => true,
+            _ => false,
+        },
+        "NoDaneMatch",
+    );
+}
+
+@test
+fn daneClientTls13() -> Result<void, TestFailure> => daneHandshake(false, 0x0304);
+
+@test
+fn daneClientTls12() -> Result<void, TestFailure> => daneHandshake(true, 0x0303);
+
+/// A session from a DANE connection does not resume a connection without DANE on the same configuration.
+@test
+fn daneSessionsStayApart() -> Result<void, TestFailure> {
+    let server = webServer(webServerPem(), webServerKey())!;
+    var trusting = ClientConfig.create()!;
+    trusting.clockMillis = 1800000000000;
+    match (trusting.trustPem(webCaPem().bytes())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the root"); }
+    }
+    let client = Arc.create(trusting)!;
+    let spki = spkiOf(leafDer().view());
+    var first = pairOf(client.clone(), "localhost", null, server.clone())!;
+    var records = Vector<DaneRecord>.create();
+    records.push(record(3, 1, 1, Sha256.of(spki.view())[..]))!;
+    first.client.setDaneRecords(records);
+    Check.isTrue(pumped(mut first), "the DANE handshake")?;
+    let session = first.client.takeSession() ?? { return Check.fail("no ticket"); };
+    var plain = pairOf(client.clone(), "localhost", session, server.clone())!;
+    Check.isTrue(pumped(mut plain), "a full handshake by the roots")?;
+    return Check.isTrue(!plain.client.resumed(), "not resumed from DANE's session");
+}

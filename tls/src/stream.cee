@@ -92,6 +92,48 @@ public struct TlsStream {
         }
     }
 
+    /// As `connectWithin`, authenticating the server by DANE (RFC 6698; RFC 7672 for SMTP) instead of by trusted
+    /// roots: the handshake succeeds only if a certificate in the server's chain matches one of `records`, with
+    /// `serverName` (an MX host's name) as the TLSA base domain. A chain no record matches is `Verify(65)`
+    /// (X509_V_ERR_DANE_NO_MATCH). `records` must hold at least one record usable for SMTP (`Config` otherwise),
+    /// and the configuration must have had `enableDane`.
+    public async fn connectDaneWithin(
+        stream: AsyncTcpStream,
+        config: borrow TlsConfig,
+        serverName: StringView,
+        records: borrow Vector<Tlsa>,
+        timeoutMs: u64,
+    ) -> Result<TlsStream, TlsError> {
+        if (!config.daneEnabled()) {
+            return Err(TlsError.Config);
+        }
+        let usable = daneRecordsOf(records)?;
+        if (usable.length == 0) {
+            return Err(TlsError.Config);
+        }
+        var tls = TlsStream.client(stream, config, serverName)?;
+        match (borrow mut tls.engine) {
+            Engine.Client(c) => { c.setDaneRecords(usable); }
+            Engine.Server(_) => { return Err(TlsError.Config); }
+        }
+        let done: Result<void, TlsError> = await Async.timeout(
+            timeoutMs,
+            TlsError.Io(AsyncError.TimedOut),
+            async () => await tls.handshake(),
+        );
+        match (done) {
+            Ok() => { return Ok(tls); }
+            Err(e) => { return Err(e); }
+        }
+    }
+
+    /// After a DANE handshake: the depth in the server's chain of the certificate a TLSA record matched (0 for the
+    /// server's own; for a bare trust-anchor key, the certificate it signed), or -1 when DANE did not authenticate it.
+    public fn daneDepth(borrow this) -> i32 => match (borrow this.engine) {
+        Engine.Client(c) => c.daneDepth(),
+        Engine.Server(_) => -1,
+    };
+
     fn client(stream: AsyncTcpStream, config: borrow TlsConfig, name: StringView) -> Result<TlsStream, TlsError> {
         if (name.length > 253) {
             return Err(TlsError.Config);

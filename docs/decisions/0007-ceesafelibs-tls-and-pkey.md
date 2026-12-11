@@ -268,3 +268,24 @@ About 2½ weeks.
       certificate.
     - `tools/tls_against_tls` adds 2 engine cases against `tls`'s server (OpenSSL), verified and unverified. All
       14 cases pass.
+- 2026-12-11: step 5 (G4 DANE, G6 `SharedTlsConfig`):
+  - **Core, `x509/dane.cee`:** `DaneRecord` and `daneVerify`.
+    - A DANE-EE record matching the leaf authenticates it, with no check of names or dates.
+    - A DANE-TA record matching a certificate in the chain makes that certificate the anchor of the path below it.
+      That path is checked as any chain is, with the name checked against the TLSA base domain.
+    - A bare DANE-TA key (2 1 0) whose certificate is not sent anchors the certificate it signed. That
+      certificate's dates are checked too.
+    - Unusable records are passed over. No match is the new `ChainError.NoDaneMatch`, which `ceetls_tls` reports as
+      `Verify(65)`.
+  - **Core, `ClientConnection`:** `setDaneRecords` and `daneDepth`, for TLS 1.3 and 1.2. Sessions from a DANE
+    connection are bound apart, so they never resume one that verifies by roots.
+  - **Supporting changes:** `TrustStore.verify`'s leaf checks are now `checkLeaf`, which DANE shares.
+    `Certificate.publicKeyInfo` is public, and `isSignedByKey` checks a signature against a bare SPKI.
+  - **`ceetls_tls`:** `Tlsa`, `enableDane`, `connectDaneWithin`, `daneDepth`, and `SharedTlsConfig` (a mutex over a
+    `TlsConfig`).
+  - **Tests:**
+    - Core: 6 tests, covering every selector and matching type, DANE-TA in the chain and as a bare key, names
+      and dates, unusable records, TLS 1.3 and 1.2, and sessions.
+    - `tls`'s whole test file now passes, its 5 DANE tests and hot reload included.
+    - `tools/tls_against_tls` adds 7 DANE cases in which `ceetls_tls`'s client and `tls`'s (OpenSSL) client judge
+      the same records against the same server, and agree in each. All 21 cases pass.
