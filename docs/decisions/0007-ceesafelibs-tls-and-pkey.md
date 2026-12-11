@@ -262,3 +262,10 @@ About 2½ weeks.
   `MsSqlConfig.parse` in async code, and cee-proxy's `readKv`. `tls`'s OpenSSL read its default paths lazily, out
   of the checker's sight. A CA found only in the system's bundle now needs an explicit `trustSystem`, which blocks,
   or `trustPem`.
+- 2026-12-11: a server's first record that no TLS peer sends (a content type outside 20 to 23, or a version other
+  than 3.x: plaintext, an SSL 2 hello) gets no alert: the new `TlsError.NotTls`, with nothing written, as Go's and
+  OpenSSL's servers do. A TLS-shaped first record (an early ChangeCipherSpec, alert or data) keeps the alert
+  tlsfuzzer expects. Found by
+  nats-ceesafe-92: nats's conformance case "a plaintext CONNECT is dropped" expected zero bytes, and ceetls wrote
+  a decode_error alert. `ceetls_tls` reports it as `Handshake(0)`, its documented "no alert sent". Alerts after a
+  TLS-shaped first record are unchanged.

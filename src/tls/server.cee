@@ -40,6 +40,10 @@ public enum TlsError {
     PeerCertificate(ChainError),
     /// The connection is closed: by an error before, or by `close`.
     Closed,
+    /// A server's first record was none a TLS peer sends: a content type TLS lacks, or a version other than 3.x (a
+    /// plaintext protocol, an SSL 2 hello). No alert was sent, as Go's and OpenSSL's servers send none to what does
+    /// not speak TLS.
+    NotTls,
 }
 
 /// What happened, in order, as `next` gives it out.
@@ -128,6 +132,7 @@ public struct ServerConnection {
     quic: QuicState;          // QUIC's mode (quic.cee), off over TCP
     earlyContext: Vector<u8>; // QUIC's early data context, which a 0-RTT ticket must have been issued with
     earlyAccepted: bool;      // the ClientHello's early data was accepted
+    sawRecord: bool;          // a TLS-shaped record has come: alerts may be sent from now on
 
     /// A connection that waits for a ClientHello.
     public fn create(config: Arc<ServerConfig>) -> ServerConnection {
@@ -196,6 +201,7 @@ public struct ServerConnection {
             quic: QuicState.off(),
             earlyContext: Vector<u8>.create(),
             earlyAccepted: false,
+            sawRecord: false,
         };
     }
 
@@ -503,6 +509,14 @@ public struct ServerConnection {
         while (this.input.length >= at + RECORD_HEADER && !this.isClosed() && !this.peerClosed) {
             let contentType = this.input[at];
             let length = (this.input.view()[at..].readBE<u16>(3)) as usize;
+            // A first record no TLS peer sends (a content type TLS lacks, a version other than 3.x: plaintext, an
+            // SSL 2 hello) is from what does not speak TLS, and gets no alert. A TLS-shaped one keeps its alert.
+            if (!this.sawRecord &&
+                (contentType < CONTENT_CHANGE_CIPHER_SPEC || contentType > CONTENT_APPLICATION_DATA ||
+                    this.input[at + 1] != 3)) {
+                return Err(TlsError.NotTls);
+            }
+            this.sawRecord = true;
             if (this.input[at + 1] != 3) {
                 return Err(TlsError.Alert(AlertDescription.DecodeError));
             }
