@@ -67,8 +67,11 @@ public struct TlsConfig {
 
     /// A server configuration presenting the PEM certificate chain `chainPem` (the leaf first, then any
     /// intermediates) with the PEM private key `keyPem` (P-256, P-384 or RSA). Client certificates are not requested.
+    /// A TLS 1.2 client without the extended master secret is taken, as `tls`'s OpenSSL took it
+    /// (`requireExtendedMasterSecret`).
     public fn server(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<TlsConfig, TlsError> {
-        let s = ServerConfig.create(chainPem, keyPem).mapErr(setupError)?;
+        var s = ServerConfig.create(chainPem, keyPem).mapErr(setupError)?;
+        s.setRequireExtendedMasterSecret(false);
         let shared = grown(Arc.create(s))?;
         return Ok(TlsConfig {
             connecting: null,
@@ -247,6 +250,19 @@ public struct TlsConfig {
         }
         var next = grown(this.baseConfig().copy())?;
         next.setTls12(tls12);
+        return this.serve(next);
+    }
+
+    /// For a server: whether a TLS 1.2 client must offer the extended master secret (RFC 7627). Off at first, as with
+    /// `tls`'s OpenSSL and Go's crypto/tls, so that clients which cannot send it (LibreSSL before 3.6: macOS's curl
+    /// and Python) connect; such a session uses RFC 5246's master secret and is never resumed (ADR 0003 §2.8,
+    /// amendment 1). On, they are refused with handshake_failure. `Config` for a client's configuration.
+    public fn requireExtendedMasterSecret(borrow mut this, on: bool) -> Result<void, TlsError> {
+        if (!this.isServer()) {
+            return Err(TlsError.Config);
+        }
+        var next = grown(this.baseConfig().copy())?;
+        next.setRequireExtendedMasterSecret(on);
         return this.serve(next);
     }
 

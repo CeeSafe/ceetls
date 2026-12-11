@@ -869,6 +869,13 @@ public struct ClientConnection {
     /// The suite the server chose (valid once the handshake is done).
     public fn cipherSuite(borrow this) -> CipherSuite => this.suite;
 
+    /// The suite agreed, as its code on the wire (IANA's registry): a TLS 1.3 one such as 0x1301, or for TLS 1.2 the
+    /// ECDHE suite such as 0xc02b; 0 before one is agreed.
+    public fn cipherSuiteCode(borrow this) -> u16 {
+        let v = this.version();
+        return if (v == 0) 0 else if (this.tls12) this.suite12 else suiteCode(this.suite);
+    }
+
     /// The version agreed: 0x0304 (TLS 1.3) or 0x0303 (TLS 1.2); 0 before the ServerHello.
     public fn version(borrow this) -> u16 {
         if (this.tls12) {

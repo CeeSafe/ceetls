@@ -301,3 +301,22 @@ About 2½ weeks.
   nats-ceesafe-92: nats's conformance case "a plaintext CONNECT is dropped" expected zero bytes, and ceetls wrote
   a decode_error alert. `ceetls_tls` reports it as `Handshake(0)`, its documented "no alert sent". Alerts after a
   TLS-shaped first record are unchanged.
+- 2026-12-11: what a server can report of a handshake, and TLS 1.2 clients without the extended master secret.
+  Both found by nats-ceesafe's step 28, which writes nats-server's lines for a client's failed TLS handshake.
+  - **The extended master secret (RFC 7627).** `TlsConfig.server()` no longer requires it of TLS 1.2 clients.
+    `tls`'s OpenSSL did not require it, and neither does Go's crypto/tls. Requiring it refused LibreSSL before 3.6
+    (macOS's own Python and curl), which nats-server and nats-ceesafe 1.0.0 take. Such a session uses RFC 5246's
+    master secret and is never resumed (ADR 0003 §2.8, amendment 1). `TlsConfig.requireExtendedMasterSecret(true)`
+    turns the requirement back on. `ceetls_web` keeps it on.
+  - **The cipher suite.** `TlsStream.cipherSuite()` gives the suite's code on the wire, and
+    `TlsCipherSuites.name` its IANA name, as Go's `tls.CipherSuiteName` writes it. In the core,
+    `ServerConnection.cipherSuiteCode` and `ClientConnection.cipherSuiteCode` give the code for TLS 1.3 and 1.2.
+  - **A refused client's certificates.** `TlsStream.acceptWithinReporting` is `acceptWithin` that, when the
+    handshake fails, hands back the certificates the client presented, unverified (the core's
+    `peerCertificates()` keeps them after a `PeerCertificate` failure). `TlsCertificates.subject` writes a
+    certificate's subject in RFC 2253's form. With them, a server can name the certificates verification refused,
+    as Go's `CertificateVerificationError` does.
+  - **Tests:** `ceetls_tls` adds 3. One sends the ClientHello of macOS's Python (LibreSSL 2.8.3, captured, in
+    `tls/tests/fixtures`), which gets a ServerHello by default and a handshake_failure alert when the extended
+    master secret is required. The others cover the suite and its name, and a refused client's reported
+    certificate and subject.

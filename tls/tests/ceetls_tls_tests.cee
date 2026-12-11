@@ -1,5 +1,7 @@
 // What ceetls_tls does beyond tls's own tests (tls_tests.cee): a client that does not verify, the errors' payloads
-// and words (ADR 0007 §2.2), and a server that verifies peers but trusts no root.
+// and words (ADR 0007 §2.2), a server that verifies peers but trusts no root, and what a server can report of a
+// handshake: its cipher suite, and the certificates a refused client presented. And a TLS 1.2 client without the
+// extended master secret, which the server takes as tls's OpenSSL did.
 
 /// The payload of a `Verify` error, or -1.
 fn verifyCodeOf(r: borrow Result<void, TlsError>) -> i64 => match (r) {
@@ -286,4 +288,179 @@ fn plaintextClientHearsNothing() -> Result<void, TestFailure> {
         },
         "Handshake(0)",
     );
+}
+
+/// What a scenario's server saw: how the handshake ended, the suite, and the certificates the client presented.
+struct Accepted {
+    result: Result<void, TlsError>;
+    suite: u16;
+    presented: Vector<Vector<u8>>;
+}
+
+/// Accepts one connection with `acceptWithinReporting`, the client presenting `client`'s certificate if it has one.
+async fn reportingScenario(
+    server: borrow TlsConfig,
+    client: borrow TlsConfig,
+    seen: borrow mut Accepted,
+) -> Result<void, TlsError> {
+    let listener = listen();
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            let tcp = await acceptTcp(listener)?;
+            var presented = Vector<Vector<u8>>.create();
+            var suite: u16 = 0;
+            let result: Result<void, TlsError> = match (await TlsStream.acceptWithinReporting(
+                tcp,
+                server,
+                5000,
+                mut presented,
+            )) {
+                Ok(tls) => {
+                    suite = tls.cipherSuite();
+                    var t = tls;
+                    var buffer = [0u8; 16];
+                    match (await t.read(mut buffer[..])) {
+                        Ok(_) => Ok(),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            seen = Accepted { result: result, suite: suite, presented: presented };
+            return Ok();
+        });
+        s.spawn(async () => {
+            let _ = await connectNamed(port, client, "localhost");
+            return Ok();
+        });
+    })?;
+    return Ok();
+}
+
+fn acceptReporting(server: borrow TlsConfig, client: borrow TlsConfig) -> Accepted {
+    var seen = Accepted { result: Err(TlsError.Closed), suite: 0, presented: Vector<Vector<u8>>.create() };
+    match (Async.run(reportingScenario(server, client, mut seen))) {
+        Ok() => {}
+        Err(e) => { seen.result = Err(e); }
+    }
+    return seen;
+}
+
+/// A client with the test client's certificate, trusting the test CA.
+fn certifiedClient() -> TlsConfig {
+    var client = testClient();
+    let chain = fixture("client.pem");
+    let key = fixture("client.key");
+    client.useCertificate(chain.view(), key.view())!;
+    return client;
+}
+
+/// The suite of an accepted connection, and its name.
+@test
+fn cipherSuiteIsReported() -> Result<void, TestFailure> {
+    let seen = acceptReporting(serverConfig("localhost"), testClient());
+    Check.isTrue(seen.result.isOk(), "the handshake")?;
+    Check.equalU64(seen.suite as u64, 0x1301)?;
+    Check.equalBytes(TlsCipherSuites.name(seen.suite).bytes(), "TLS_AES_128_GCM_SHA256".bytes())?;
+    Check.equalBytes(
+        TlsCipherSuites.name(0xcca9).bytes(),
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256".bytes(),
+    )?;
+    return Check.equalU64(TlsCipherSuites.name(0x0035).length as u64, 0);
+}
+
+/// A server verifying clients against another CA refuses the test client, and reports the certificate it presented;
+/// a client it takes leaves the list empty.
+@test
+fn refusedClientsCertificatesAreReported() -> Result<void, TestFailure> {
+    var server = serverConfig("localhost");
+    server.verifyPeer(true);
+    let other = fixture("otherca.pem");
+    server.trustPem(other.view())!;
+    let refused = acceptReporting(server, certifiedClient());
+    Check.isTrue(isVerifyError(borrow refused.result), "refused by verification")?;
+    Check.equalU64(refused.presented.length as u64, 1)?;
+    var leaf = Vector<u8>.create();
+    TlsCertificates.der(fixture("client.pem").view(), mut leaf)!;
+    Check.equalBytes(refused.presented[0].view(), leaf.view())?;
+    var subject = Vector<u8>.create();
+    TlsCertificates.subject(refused.presented[0].view(), mut subject)!;
+    Check.equalBytes(subject.view(), "CN=test client".bytes())?;
+    // Trusting the test CA, the same client is taken.
+    var trusting = serverConfig("localhost");
+    trusting.verifyPeer(true);
+    let ca = fixture("ca.pem");
+    trusting.trustPem(ca.view())!;
+    let taken = acceptReporting(trusting, certifiedClient());
+    Check.isTrue(taken.result.isOk(), "taken")?;
+    return Check.equalU64(taken.presented.length as u64, 0);
+}
+
+/// Sends `hello` (a ClientHello record) to a server and keeps the first bytes of its answer in `answer`.
+async fn helloScenario(
+    server: borrow TlsConfig,
+    hello: Slice<u8>,
+    answer: borrow mut Vector<u8>,
+) -> Result<void, TlsError> {
+    let listener = listen();
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            let tcp = await acceptTcp(listener)?;
+            let _ = await TlsStream.acceptWithin(tcp, server, 2000);
+            return Ok();
+        });
+        s.spawn(async () => {
+            var tcp = await connectTcp(port)?;
+            match (await tcp.write(hello)) {
+                Ok(_) => {}
+                Err(e) => { return Err(TlsError.Io(e)); }
+            }
+            var buffer = [0u8; 16];
+            while (answer.length < 6) {
+                let n = match (await tcp.read(mut buffer[..])) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if (n == 0) {
+                    break;
+                }
+                grown(answer.extend(buffer[0..n]))?;
+            }
+            return Ok();
+        });
+    })?;
+    return Ok();
+}
+
+fn answerTo(server: borrow TlsConfig, hello: Slice<u8>) -> Vector<u8> {
+    var answer = Vector<u8>.create();
+    let _ = Async.run(helloScenario(server, hello, mut answer));
+    return answer;
+}
+
+/// The ClientHello of macOS's Python (LibreSSL 2.8.3): TLS 1.2, without the extended master secret. The server
+/// answers it with a ServerHello; with the extended master secret required, with a handshake_failure alert.
+@test
+fn clientWithoutExtendedMasterSecretIsTaken() -> Result<void, TestFailure> {
+    let hello = fixture("libressl-2.8.3-hello.bin");
+    var server = serverConfig("localhost");
+    let taken = answerTo(server, hello.view());
+    Check.isTrue(taken.length >= 6, "an answer")?;
+    Check.equalU64(taken[0] as u64, 22)?; // a handshake record
+    Check.equalU64(taken[5] as u64, 2)?;  // ServerHello
+    server.requireExtendedMasterSecret(true)!;
+    let refused = answerTo(server, hello.view());
+    Check.isTrue(refused.length >= 6, "an alert")?;
+    Check.equalU64(refused[0] as u64, 21)?; // an alert record
+    Check.equalU64(refused[6] as u64, 40)?; // handshake_failure
+    var client = testClient();
+    return Check.isTrue(client.requireExtendedMasterSecret(true).isErr(), "a client's configuration");
 }

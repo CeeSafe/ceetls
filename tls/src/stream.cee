@@ -72,6 +72,41 @@ public struct TlsStream {
         }
     }
 
+    /// As `acceptWithin`; when the handshake fails, `presented` holds the certificates the client sent (DER, the leaf
+    /// first), unverified: none if it sent none or the handshake ended before them. A server names them in its log
+    /// when a `Verify` error refused them, as Go's `CertificateVerificationError` does (`TlsCertificates.subject`).
+    /// `presented` is emptied first.
+    public async fn acceptWithinReporting(
+        stream: AsyncTcpStream,
+        config: borrow TlsConfig,
+        timeoutMs: u64,
+        presented: borrow mut Vector<Vector<u8>>,
+    ) -> Result<TlsStream, TlsError> {
+        presented.clear();
+        var tls = TlsStream.server(stream, config)?;
+        let done: Result<void, TlsError> = await Async.timeout(
+            timeoutMs,
+            TlsError.Io(AsyncError.TimedOut),
+            async () => await tls.handshake(),
+        );
+        match (done) {
+            Ok() => { return Ok(tls); }
+            Err(e) => {
+                match (borrow tls.engine) {
+                    Engine.Server(s) => {
+                        for (der in s.peerCertificates()) {
+                            var copy = Vector<u8>.create();
+                            grown(copy.extend(der.view()))?;
+                            grown(presented.push(copy))?;
+                        }
+                    }
+                    Engine.Client(_) => {}
+                }
+                return Err(e);
+            }
+        }
+    }
+
     /// As `connect`, giving up after `timeoutMs` with `Io(TimedOut)`: a client's handshake timeout, so a server that
     /// stalls mid-handshake cannot hold a connection (an SMTP relay's STARTTLS, for one).
     public async fn connectWithin(
@@ -298,6 +333,13 @@ public struct TlsStream {
     public fn version(borrow this) -> u16 => match (borrow this.engine) {
         Engine.Server(s) => s.version(),
         Engine.Client(c) => c.version(),
+    };
+
+    /// The cipher suite agreed, as its code on the wire (IANA's TLS Cipher Suites registry): `0x1301` for
+    /// TLS_AES_128_GCM_SHA256, `0xc02b` for TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256. `TlsCipherSuites.name` names it.
+    public fn cipherSuite(borrow this) -> u16 => match (borrow this.engine) {
+        Engine.Server(s) => s.cipherSuiteCode(),
+        Engine.Client(c) => c.cipherSuiteCode(),
     };
 
     /// The ALPN protocol agreed on, copied into `out`: its length, or 0 when none was. A protocol longer than `out` is

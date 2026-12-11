@@ -262,6 +262,13 @@ public struct ServerConnection {
     /// The suite the handshake chose: the AEAD and hash of QUIC's packet protection.
     public fn cipherSuite(borrow this) -> CipherSuite => this.suite;
 
+    /// The suite agreed, as its code on the wire (IANA's registry): a TLS 1.3 one such as 0x1301, or for TLS 1.2 the
+    /// ECDHE suite such as 0xc02b; 0 before one is agreed.
+    public fn cipherSuiteCode(borrow this) -> u16 {
+        let v = this.version();
+        return if (v == 0) 0 else if (this.tls12) this.suite12 else suiteCode(this.suite);
+    }
+
     // ---- The caller's side ----
 
     /// Takes bytes from the peer. On an error the alert to send is already in the output, and every later call
@@ -404,7 +411,8 @@ public struct ServerConnection {
     public fn resumed(borrow this) -> bool => this.pskAccepted;
 
     /// The client's certificates (DER, the leaf first), verified; none for an anonymous client. After a resumption,
-    /// the leaf of the connection that issued the ticket.
+    /// the leaf of the connection that issued the ticket. After a handshake that failed with `PeerCertificate`,
+    /// the chain as the client sent it, unverified: what to name in the log.
     public fn peerCertificates(borrow this) -> Slice<Vector<u8>> => this.clientChain.view();
 
     /// The error that closed the connection, if one did.
