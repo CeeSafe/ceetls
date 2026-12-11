@@ -1,0 +1,227 @@
+// What ceetls_tls does beyond tls's own tests (tls_tests.cee): a client that does not verify, the errors' payloads
+// and words (ADR 0007 §2.2), and a server that verifies peers but trusts no root.
+
+/// The payload of a `Verify` error, or -1.
+fn verifyCodeOf(r: borrow Result<void, TlsError>) -> i64 => match (r) {
+    Err(TlsError.Verify(code)) => code,
+    _ => -1,
+};
+
+@test
+fn verificationPayloadsAreOpenSsls() -> Result<void, TestFailure> {
+    let server = serverConfig("localhost");
+    var untrusting = TlsConfig.clientWithoutRoots()!;
+    let other = fixture("otherca.pem");
+    untrusting.trustPem(other.view())!;
+    let unknown = handshakeWith(server, untrusting, "localhost");
+    Check.equalI64(verifyCodeOf(borrow unknown), 20)?; // X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+    let misnamed = handshakeWith(server, testClient(), "mail.example.org");
+    return Check.equalI64(verifyCodeOf(borrow misnamed), 62); // X509_V_ERR_HOSTNAME_MISMATCH
+}
+
+/// `verifyPeer(false)` on a client takes a chain from a CA it does not trust, for a name the certificate lacks.
+@test
+fn unverifiedClientConnects() -> Result<void, TestFailure> {
+    let server = serverConfig("localhost");
+    var client = TlsConfig.clientWithoutRoots()!;
+    client.verifyPeer(false);
+    let r = handshakeWith(server, client, "mail.example.org");
+    Check.isTrue(r.isOk(), "the handshake without verification")?;
+    // A clone made before turning it back on keeps it off; the configuration itself verifies again.
+    let before = client.clone();
+    client.verifyPeer(true);
+    let refused = handshakeWith(server, client, "mail.example.org");
+    Check.isTrue(isVerifyError(borrow refused), "verifying again")?;
+    let still = handshakeWith(server, before, "mail.example.org");
+    return Check.isTrue(still.isOk(), "the clone as it was");
+}
+
+/// Accepts one connection, storing how its handshake ended in `result`; the client's end is ignored.
+async fn acceptScenario(
+    server: borrow TlsConfig,
+    client: borrow TlsConfig,
+    result: borrow mut Result<void, TlsError>,
+) -> Result<void, TlsError> {
+    let listener = listen();
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            let tcp = await acceptTcp(listener)?;
+            result = match (await TlsStream.acceptWithin(tcp, server, 5000)) {
+                Ok(tls) => {
+                    var t = tls;
+                    var buffer = [0u8; 16];
+                    match (await t.read(mut buffer[..])) {
+                        Ok(_) => Ok(),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            return Ok();
+        });
+        s.spawn(async () => {
+            let _ = await connectNamed(port, client, "localhost");
+            return Ok();
+        });
+    })?;
+    return Ok();
+}
+
+fn acceptWith(server: borrow TlsConfig, client: borrow TlsConfig) -> Result<void, TlsError> {
+    var result: Result<void, TlsError> = Ok();
+    match (Async.run(acceptScenario(server, client, mut result))) {
+        Ok() => { return result; }
+        Err(e) => { return Err(e); }
+    }
+}
+
+/// A server that verifies peers with no root to verify them against accepts nobody.
+@test
+fn verifyingServerWithoutRootsRefuses() -> Result<void, TestFailure> {
+    var server = serverConfig("localhost");
+    server.verifyPeer(true);
+    let r = acceptWith(server, testClient());
+    Check.isTrue(
+        match (r) {
+            Err(TlsError.Config) => true,
+            _ => false,
+        },
+        "no client gets in",
+    )?;
+    // Roots given afterwards take effect: a client without a certificate is then refused, with certificate_required.
+    let ca = fixture("ca.pem");
+    server.trustPem(ca.view())!;
+    let anonymous = acceptWith(server, testClient());
+    return Check.isTrue(
+        match (anonymous) {
+            Err(TlsError.Handshake(116)) => true,
+            _ => false,
+        },
+        "a client without a certificate",
+    );
+}
+
+fn described(e: TlsError) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.resize(200, 0)!;
+    let n = TlsErrors.describe(e, out.viewMut());
+    out.truncate(n);
+    return out;
+}
+
+@test
+fn describesErrors() -> Result<void, TestFailure> {
+    Check.equalBytes(described(TlsError.Handshake(48)).view(), "TLS handshake failed: alert sent: unknown_ca".bytes())?;
+    Check.equalBytes(
+        described(TlsError.Handshake(256 + 40)).view(),
+        "TLS handshake failed: alert from the peer: handshake_failure".bytes(),
+    )?;
+    Check.equalBytes(described(TlsError.Protocol(0)).view(), "TLS protocol error".bytes())?;
+    Check.equalBytes(
+        described(TlsError.Verify(65)).view(),
+        "certificate verify failed: no matching DANE TLSA records".bytes(),
+    )?;
+    Check.equalBytes(described(TlsError.Truncated).view(), "connection closed without close_notify".bytes())?;
+    // Cut short to fit.
+    var small = [0u8; 9];
+    Check.equalU64(TlsErrors.describe(TlsError.Verify(10), mut small[..]) as u64, 9)?;
+    return Check.equalBytes(small[..], "certifica".bytes());
+}
+
+@test
+fn minVersionTls13() -> Result<void, TestFailure> {
+    var server = serverConfig("localhost");
+    server.minVersion(TlsVersion.Tls13)!;
+    var client = testClient();
+    client.minVersion(TlsVersion.Tls13)!;
+    let r = handshakeWith(server, client, "localhost");
+    return Check.isTrue(r.isOk(), "TLS 1.3 only");
+}
+
+/// `TlsConfig.client` blocks on nothing, so async code makes one, as with tls (N0295 would refuse this file
+/// otherwise); it trusts the public roots.
+async fn clientInAsyncCode() -> Result<bool, TlsError> {
+    let config = TlsConfig.client()?;
+    return Ok(!config.isServer());
+}
+
+@test
+fn clientIsMadeInAsyncCode() -> Result<void, TestFailure> {
+    let made = match (Async.run(clientInAsyncCode())) {
+        Ok(b) => b,
+        Err(_) => false,
+    };
+    return Check.isTrue(made, "a client configuration from async code");
+}
+
+/// A plaintext client, as nats-server tests one (INFO, then `CONNECT` in the clear): what it reads before the end.
+async fn plaintextScenario(
+    server: borrow TlsConfig,
+    heard: borrow mut usize,
+    result: borrow mut Result<void, TlsError>,
+) -> Result<void, TlsError> {
+    let listener = listen();
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            let tcp = await acceptTcp(listener)?;
+            result = match (await TlsStream.acceptWithin(tcp, server, 5000)) {
+                Ok(_) => Ok(),
+                Err(e) => Err(e),
+            };
+            return Ok();
+        });
+        s.spawn(async () => {
+            var tcp = match (await AsyncTcpStream.connect("127.0.0.1", port)) {
+                Ok(t) => t,
+                Err(e) => { return Err(TlsError.Io(e)); }
+            };
+            let hello = "CONNECT {}\r\nPING\r\n".bytes();
+            match (await tcp.write(hello)) {
+                Ok(_) => {}
+                Err(e) => { return Err(TlsError.Io(e)); }
+            }
+            var buffer = [0u8; 64];
+            loop {
+                let n = match (await tcp.read(mut buffer[..])) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if (n == 0) {
+                    break;
+                }
+                heard += n;
+            }
+            return Ok();
+        });
+    })?;
+    return Ok();
+}
+
+/// A client that sends plaintext hears nothing before the end, no alert, as from tls's OpenSSL and Go's servers;
+/// the server's accept fails with `Handshake(0)`, no alert sent.
+@test
+fn plaintextClientHearsNothing() -> Result<void, TestFailure> {
+    let server = serverConfig("localhost");
+    var heard: usize = 0;
+    var result: Result<void, TlsError> = Ok();
+    match (Async.run(plaintextScenario(server, mut heard, mut result))) {
+        Ok() => {}
+        Err(_) => { return Check.fail("the scenario"); }
+    }
+    Check.isTrue(heard == 0, "no byte heard, no alert")?;
+    return Check.isTrue(
+        match (result) {
+            Err(TlsError.Handshake(0)) => true,
+            _ => false,
+        },
+        "Handshake(0)",
+    );
+}

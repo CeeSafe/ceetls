@@ -1,0 +1,377 @@
+// ceetls_tls against CeeSafeLibs' tls (OpenSSL), over loopback, both ways (ADR 0007 §3): each case runs a server of
+// one package and a client of the other, moves data both ways, and ends with close_notify, or checks a refusal.
+//
+//     tools/tls_against_tls/out/tls_against_tls tls/tests/fixtures
+//
+// Prints one line a case and exits with 1 if any failed.
+import ceetls_tls;
+import tls;
+
+const BYTES: usize = 300000;
+
+enum Fail {
+    Ceetls(ceetls_tls.TlsError),
+    OpenSsl(tls.TlsError),
+    Io,
+    Mismatch,
+}
+
+/// How a case ends on one side.
+enum Ending {
+    /// Data both ways, then close_notify.
+    Exchange,
+    /// The server writes one byte and drops the socket without close_notify: the client must see `Truncated`.
+    Truncate,
+}
+
+fn fixture(dir: StringView, name: StringView) -> Vector<u8> {
+    var path = String.create();
+    path.append(dir)!;
+    path.append("/")!;
+    path.append(name)!;
+    var file = File.open(path.view())!;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        out.extend(buffer[..n])!;
+    }
+    return out;
+}
+
+fn pattern(n: usize) -> Vector<u8> {
+    var v = Vector<u8>.withCapacity(n)!;
+    for (i in 0..n) {
+        v.push(truncate<u8>(i * 7 + i / 251))!;
+    }
+    return v;
+}
+
+// ── ceetls_tls's side ──
+
+async fn ceetlsServer(
+    listener: borrow AsyncTcpListener,
+    config: borrow ceetls_tls.TlsConfig,
+    ending: Ending,
+) -> Result<void, Fail> {
+    let tcp = (await listener.accept()).ok() ?? { return Err(Fail.Io); };
+    var t = (await ceetls_tls.TlsStream.acceptWithin(tcp, config, 10000)).mapErr((e) => Fail.Ceetls(e))?;
+    match (ending) {
+        Ending.Truncate => {
+            (await t.write("x".bytes())).mapErr((e) => Fail.Ceetls(e))?;
+            return Ok(); // dropped: the socket closes without close_notify
+        }
+        Ending.Exchange => {}
+    }
+    var got = Vector<u8>.create();
+    var buffer = [0u8; 16384];
+    loop {
+        let n = (await t.read(mut buffer[..])).mapErr((e) => Fail.Ceetls(e))?;
+        if (n == 0) {
+            break;
+        }
+        got.extend(buffer[..n])!;
+    }
+    if (got.view() != pattern(BYTES).view()) {
+        return Err(Fail.Mismatch);
+    }
+    (await t.write(got.view())).mapErr((e) => Fail.Ceetls(e))?;
+    (await t.shutdown()).mapErr((e) => Fail.Ceetls(e))?;
+    return Ok();
+}
+
+async fn ceetlsClient(
+    port: u16,
+    config: borrow ceetls_tls.TlsConfig,
+    name: StringView,
+    ending: Ending,
+) -> Result<void, Fail> {
+    let tcp = (await AsyncTcpStream.connect("127.0.0.1", port)).ok() ?? { return Err(Fail.Io); };
+    var t = (await ceetls_tls.TlsStream.connectWithin(tcp, config, name, 10000)).mapErr((e) => Fail.Ceetls(e))?;
+    var buffer = [0u8; 16384];
+    match (ending) {
+        Ending.Truncate => {
+            let n = (await t.read(mut buffer[..])).mapErr((e) => Fail.Ceetls(e))?;
+            if (n != 1) {
+                return Err(Fail.Mismatch);
+            }
+            return match (await t.read(mut buffer[..])) {
+                Err(ceetls_tls.TlsError.Truncated) => Ok(),
+                Err(e) => Err(Fail.Ceetls(e)),
+                Ok(_) => Err(Fail.Mismatch),
+            };
+        }
+        Ending.Exchange => {}
+    }
+    let sent = pattern(BYTES);
+    (await t.write(sent.view())).mapErr((e) => Fail.Ceetls(e))?;
+    (await t.shutdown()).mapErr((e) => Fail.Ceetls(e))?;
+    var got = Vector<u8>.create();
+    loop {
+        let n = (await t.read(mut buffer[..])).mapErr((e) => Fail.Ceetls(e))?;
+        if (n == 0) {
+            break;
+        }
+        got.extend(buffer[..n])!;
+    }
+    return if (got.view() == sent.view()) Ok() else Err(Fail.Mismatch);
+}
+
+// ── tls's side, the same over OpenSSL ──
+
+async fn openSslServer(
+    listener: borrow AsyncTcpListener,
+    config: borrow tls.TlsConfig,
+    ending: Ending,
+) -> Result<void, Fail> {
+    let tcp = (await listener.accept()).ok() ?? { return Err(Fail.Io); };
+    var t = (await tls.TlsStream.acceptWithin(tcp, config, 10000)).mapErr((e) => Fail.OpenSsl(e))?;
+    match (ending) {
+        Ending.Truncate => {
+            (await t.write("x".bytes())).mapErr((e) => Fail.OpenSsl(e))?;
+            return Ok();
+        }
+        Ending.Exchange => {}
+    }
+    var got = Vector<u8>.create();
+    var buffer = [0u8; 16384];
+    loop {
+        let n = (await t.read(mut buffer[..])).mapErr((e) => Fail.OpenSsl(e))?;
+        if (n == 0) {
+            break;
+        }
+        got.extend(buffer[..n])!;
+    }
+    if (got.view() != pattern(BYTES).view()) {
+        return Err(Fail.Mismatch);
+    }
+    (await t.write(got.view())).mapErr((e) => Fail.OpenSsl(e))?;
+    (await t.shutdown()).mapErr((e) => Fail.OpenSsl(e))?;
+    return Ok();
+}
+
+async fn openSslClient(
+    port: u16,
+    config: borrow tls.TlsConfig,
+    name: StringView,
+    ending: Ending,
+) -> Result<void, Fail> {
+    let tcp = (await AsyncTcpStream.connect("127.0.0.1", port)).ok() ?? { return Err(Fail.Io); };
+    var t = (await tls.TlsStream.connectWithin(tcp, config, name, 10000)).mapErr((e) => Fail.OpenSsl(e))?;
+    var buffer = [0u8; 16384];
+    match (ending) {
+        Ending.Truncate => {
+            let n = (await t.read(mut buffer[..])).mapErr((e) => Fail.OpenSsl(e))?;
+            if (n != 1) {
+                return Err(Fail.Mismatch);
+            }
+            return match (await t.read(mut buffer[..])) {
+                Err(tls.TlsError.Truncated) => Ok(),
+                Err(e) => Err(Fail.OpenSsl(e)),
+                Ok(_) => Err(Fail.Mismatch),
+            };
+        }
+        Ending.Exchange => {}
+    }
+    let sent = pattern(BYTES);
+    (await t.write(sent.view())).mapErr((e) => Fail.OpenSsl(e))?;
+    (await t.shutdown()).mapErr((e) => Fail.OpenSsl(e))?;
+    var got = Vector<u8>.create();
+    loop {
+        let n = (await t.read(mut buffer[..])).mapErr((e) => Fail.OpenSsl(e))?;
+        if (n == 0) {
+            break;
+        }
+        got.extend(buffer[..n])!;
+    }
+    return if (got.view() == sent.view()) Ok() else Err(Fail.Mismatch);
+}
+
+// ── The cases ──
+
+/// A ceetls_tls server and a tls client: how each side ended.
+async fn ceetlsServes(
+    server: borrow ceetls_tls.TlsConfig,
+    client: borrow tls.TlsConfig,
+    name: StringView,
+    ending: Ending,
+    results: borrow mut Vector<Result<void, Fail>>,
+) -> Result<void, Fail> {
+    let listener = AsyncTcpListener.bind("127.0.0.1", 0)!;
+    let port = listener.port()!;
+    var a: Result<void, Fail> = Err(Fail.Io);
+    var b: Result<void, Fail> = Err(Fail.Io);
+    await Async.scope(Fail.Io, (s) => {
+        s.spawn(async () => {
+            a = await ceetlsServer(listener, server, ending);
+            return Ok();
+        });
+        s.spawn(async () => {
+            b = await openSslClient(port, client, name, ending);
+            return Ok();
+        });
+    })?;
+    results.push(a)!;
+    results.push(b)!;
+    return Ok();
+}
+
+/// A tls server and a ceetls_tls client.
+async fn openSslServes(
+    server: borrow tls.TlsConfig,
+    client: borrow ceetls_tls.TlsConfig,
+    name: StringView,
+    ending: Ending,
+    results: borrow mut Vector<Result<void, Fail>>,
+) -> Result<void, Fail> {
+    let listener = AsyncTcpListener.bind("127.0.0.1", 0)!;
+    let port = listener.port()!;
+    var a: Result<void, Fail> = Err(Fail.Io);
+    var b: Result<void, Fail> = Err(Fail.Io);
+    await Async.scope(Fail.Io, (s) => {
+        s.spawn(async () => {
+            a = await openSslServer(listener, server, ending);
+            return Ok();
+        });
+        s.spawn(async () => {
+            b = await ceetlsClient(port, client, name, ending);
+            return Ok();
+        });
+    })?;
+    results.push(a)!;
+    results.push(b)!;
+    return Ok();
+}
+
+fn describe(f: borrow Fail) {
+    var out = [0u8; 200];
+    let n = match (f) {
+        Fail.Ceetls(e) => ceetls_tls.TlsErrors.describe(e, mut out[..]),
+        Fail.OpenSsl(e) => tls.TlsErrors.describe(e, mut out[..]),
+        Fail.Io => 0,
+        Fail.Mismatch => 0,
+    };
+    let who = match (f) {
+        Fail.Ceetls(_) => "ceetls_tls: ",
+        Fail.OpenSsl(_) => "tls: ",
+        Fail.Io => "socket",
+        Fail.Mismatch => "the bytes differ",
+    };
+    Console.write(who);
+    Console.write(StringView.fromUtf8(out[..n.min(200)]) ?? "?");
+}
+
+/// Prints the case; whether it went as expected: both sides fine, or, when `refusedBy` is 0 or 1, that side (server,
+/// client) failed.
+fn report(name: StringView, results: borrow Vector<Result<void, Fail>>, expectOk: bool) -> bool {
+    let server = borrow results[0];
+    let client = borrow results[1];
+    let good = if (expectOk) server.isOk() && client.isOk() else server.isErr() || client.isErr();
+    Console.write(if (good) "ok      " else "FAILED  ");
+    Console.write(name);
+    for (i in 0..2) {
+        match (borrow results[i]) {
+            Err(f) => {
+                Console.write(if (i == 0) "  [server " else "  [client ");
+                describe(f);
+                Console.write("]");
+            }
+            Ok() => {}
+        }
+    }
+    Console.writeLine("");
+    return good;
+}
+
+fn main() -> i32 {
+    let dir = Process.argument(1) ?? "tls/tests/fixtures";
+    let ca = fixture(dir, "ca.pem");
+    let otherCa = fixture(dir, "otherca.pem");
+    let chain = fixture(dir, "localhost.pem");
+    let key = fixture(dir, "localhost.key");
+    let clientChain = fixture(dir, "client.pem");
+    let clientKey = fixture(dir, "client.key");
+
+    let ceetlsServer = ceetls_tls.TlsConfig.server(chain.view(), key.view())!;
+    let openSslServer = tls.TlsConfig.server(chain.view(), key.view())!;
+    var ceetlsClient = ceetls_tls.TlsConfig.clientWithoutRoots()!;
+    ceetlsClient.trustPem(ca.view())!;
+    var openSslClient = tls.TlsConfig.clientWithoutRoots()!;
+    openSslClient.trustPem(ca.view())!;
+
+    var failed = 0;
+    // Data both ways and close_notify, by name and by IP address.
+    for (name in ["localhost", "127.0.0.1"]) {
+        var r = Vector<Result<void, Fail>>.create();
+        Async.run(ceetlsServes(ceetlsServer, openSslClient, name, Ending.Exchange, mut r))!;
+        if (!report(
+            if (name == "localhost") "ceetls server, tls client, localhost" else "ceetls server, tls client, 127.0.0.1",
+            r,
+            true,
+        )) {
+            failed += 1;
+        }
+        var q = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServes(openSslServer, ceetlsClient, name, Ending.Exchange, mut q))!;
+        if (!report(
+            if (name == "localhost") "tls server, ceetls client, localhost" else "tls server, ceetls client, 127.0.0.1",
+            q,
+            true,
+        )) {
+            failed += 1;
+        }
+    }
+    // Truncation: the server drops the socket without close_notify.
+    {
+        var r = Vector<Result<void, Fail>>.create();
+        Async.run(ceetlsServes(ceetlsServer, openSslClient, "localhost", Ending.Truncate, mut r))!;
+        failed += if (report("ceetls server truncates, tls client sees it", r, true)) 0 else 1;
+        var q = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServes(openSslServer, ceetlsClient, "localhost", Ending.Truncate, mut q))!;
+        failed += if (report("tls server truncates, ceetls client sees it", q, true)) 0 else 1;
+    }
+    // mTLS: each server requires a client certificate from the test CA.
+    {
+        var ceetlsMutual = ceetls_tls.TlsConfig.server(chain.view(), key.view())!;
+        ceetlsMutual.trustPem(ca.view())!;
+        ceetlsMutual.verifyPeer(true);
+        var openSslMutual = tls.TlsConfig.server(chain.view(), key.view())!;
+        openSslMutual.trustPem(ca.view())!;
+        openSslMutual.verifyPeer(true);
+        var ceetlsWithCert = ceetlsClient.clone();
+        ceetlsWithCert.useCertificate(clientChain.view(), clientKey.view())!;
+        // Not `openSslClient.clone()`: tls's clone shares OpenSSL's context, so the certificate would be both's.
+        var openSslWithCert = tls.TlsConfig.clientWithoutRoots()!;
+        openSslWithCert.trustPem(ca.view())!;
+        openSslWithCert.useCertificate(clientChain.view(), clientKey.view())!;
+
+        var r = Vector<Result<void, Fail>>.create();
+        Async.run(ceetlsServes(ceetlsMutual, openSslWithCert, "localhost", Ending.Exchange, mut r))!;
+        failed += if (report("mTLS: ceetls server, tls client with a certificate", r, true)) 0 else 1;
+        var q = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServes(openSslMutual, ceetlsWithCert, "localhost", Ending.Exchange, mut q))!;
+        failed += if (report("mTLS: tls server, ceetls client with a certificate", q, true)) 0 else 1;
+        var r2 = Vector<Result<void, Fail>>.create();
+        Async.run(ceetlsServes(ceetlsMutual, openSslClient, "localhost", Ending.Exchange, mut r2))!;
+        failed += if (report("mTLS: ceetls server refuses a tls client without one", r2, false)) 0 else 1;
+        var q2 = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServes(openSslMutual, ceetlsClient, "localhost", Ending.Exchange, mut q2))!;
+        failed += if (report("mTLS: tls server refuses a ceetls client without one", q2, false)) 0 else 1;
+    }
+    // Verification: a CA the client does not trust is refused; verifyPeer(false) takes it, for any name.
+    {
+        var ceetlsOther = ceetls_tls.TlsConfig.clientWithoutRoots()!;
+        ceetlsOther.trustPem(otherCa.view())!;
+        var r = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServes(openSslServer, ceetlsOther, "localhost", Ending.Exchange, mut r))!;
+        failed += if (report("ceetls client refuses an untrusted tls server", r, false)) 0 else 1;
+        ceetlsOther.verifyPeer(false);
+        var q = Vector<Result<void, Fail>>.create();
+        Async.run(openSslServes(openSslServer, ceetlsOther, "other.example", Ending.Exchange, mut q))!;
+        failed += if (report("ceetls client, verifyPeer(false), takes it", q, true)) 0 else 1;
+    }
+    return if (failed == 0) 0 else 1;
+}

@@ -272,10 +272,12 @@ fn handleCertificate12(c: borrow mut ClientConnection, message: Slice<u8>) -> Re
     let cfg = config.get();
     let now = truncate<i64>(cfg.now() / 1000);
     let host = StringView.fromUtf8(c.host.view()) ?? { return Err(TlsError.Alert(AlertDescription.InternalError)); };
-    match (cfg.roots.verify(c.peerChain.view(), now, ChainPurpose.ServerAuth, host)) {
-        Ok(_) => {}
-        Err(ChainError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
-        Err(e) => { return Err(TlsError.PeerCertificate(e)); }
+    if (cfg.verifyServer) {
+        match (cfg.roots.verify(c.peerChain.view(), now, ChainPurpose.ServerAuth, host)) {
+            Ok(_) => {}
+            Err(ChainError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(e) => { return Err(TlsError.PeerCertificate(e)); }
+        }
     }
     let leaf = match (Certificate.parse(c.peerChain[0].view())) {
         Ok(l) => l,
@@ -539,7 +541,7 @@ fn handleTicket12(c: borrow mut ClientConnection, message: Slice<u8>) -> Result<
         protocol: memory(copyBytes(c.chosenAlpn.view()))?,
         maxEarlyData: 0,
         quicParameters: Vector<u8>.create(),
-        rootsId: config.get().roots.identity,
+        rootsId: config.get().sessionBinding(),
     };
     return memory(c.sessions.push(session));
 }

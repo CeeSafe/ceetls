@@ -196,6 +196,8 @@ public struct ClientConfig {
     offer13: bool;
     /// QUIC's 0-RTT: a resumption whose ticket allows it offers early data.
     earlyData: bool;
+    /// Whether the server's chain and name are checked against the roots (on at first); `setServerVerification`.
+    verifyServer: bool;
 
     /// A configuration that trusts no root yet: add some with `trustPem` or `trustDer`.
     public fn create() -> Result<ClientConfig, AllocError> {
@@ -226,6 +228,7 @@ public struct ClientConfig {
             tls12: true,
             offer13: true,
             earlyData: false,
+            verifyServer: true,
         });
     }
 
@@ -360,7 +363,32 @@ public struct ClientConfig {
             tls12: this.tls12,
             offer13: this.offer13,
             earlyData: this.earlyData,
+            verifyServer: this.verifyServer,
         });
+    }
+
+    /// Whether the server's certificate chain is verified against the trusted roots and the host name, on at first.
+    /// Off, any chain is taken, so an active attacker can read and change the connection: only for what asks for
+    /// that knowingly, such as PostgreSQL's `sslmode=require`, opportunistic SMTP (RFC 7435), or a test. The
+    /// handshake is still signed by the key in the leaf the server sent, so a passive eavesdropper learns nothing.
+    /// Sessions made with it off never resume a connection made with it on.
+    public fn setServerVerification(borrow mut this, on: bool) {
+        this.verifyServer = on;
+    }
+
+    /// Whether the server's chain is verified (`setServerVerification`).
+    public fn verifiesServer(borrow this) -> bool => this.verifyServer;
+
+    /// What a session is bound to: the roots, and whether they were used. Unverified sessions get a value no roots
+    /// have, so that a verifying configuration never resumes one.
+    fn sessionBinding(borrow this) -> [u8; 32] {
+        if (this.verifyServer) {
+            return this.roots.identity;
+        }
+        var h = Sha256.create();
+        h.update("ceetls unverified session".bytes());
+        h.update(this.roots.identity[..]);
+        return h.finish();
     }
 
     /// Turns middlebox compatibility mode (RFC 8446 §D.4) on, the default, or off.
@@ -522,7 +550,7 @@ public struct ClientConnection {
                 }
                 let version = if (quicOn) s.tls12Suite == 0 else s.tls12Suite == 0 || c.tls12;
                 if (known && version && s.usable(now) && s.serverName.view() == host.bytes() &&
-                    s.rootsId[..] == c.roots.identity[..]) {
+                    s.rootsId[..] == c.sessionBinding()[..]) {
                     offer = s;
                 }
             }
@@ -1771,7 +1799,7 @@ public struct ClientConnection {
         }
         let config = this.config.clone();
         let cfg = config.get();
-        if (cfg.replayServerKey.length == 0) {
+        if (cfg.replayServerKey.length == 0 && cfg.verifyServer) {
             let now = truncate<i64>(cfg.now() / 1000);
             let host = StringView.fromUtf8(this.host.view()) ?? {
                 return Err(TlsError.Alert(AlertDescription.InternalError));
@@ -1926,7 +1954,7 @@ public struct ClientConnection {
             protocol: memory(copyBytes(this.chosenAlpn.view()))?,
             maxEarlyData: maxEarlyData,
             quicParameters: memory(copyBytes(this.quic.peer.view()))?,
-            rootsId: config.get().roots.identity,
+            rootsId: config.get().sessionBinding(),
         };
         return memory(this.sessions.push(session));
     }
