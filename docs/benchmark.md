@@ -9,18 +9,27 @@
 - GnuTLS;
 - Go's crypto/tls.
 
-Two runs are recorded. The first, on 2026-12-08 on an Apple M1, found the gaps that ADRs 0005 and 0006 set out
-to close. The latest, on 2026-12-10 after both, ran on the M1 and on an x86-64 machine.
+Three runs are recorded, all on an Apple M1 and the last two also on an x86-64 machine:
 
-**In short, the latest run:** ceetls is within 2× of OpenSSL 3.6.4 in every row on both machines except two:
+- [The first run](#the-first-run-2026-12-08), on 2026-12-08, found the gaps that ADRs 0005 and 0006 set out to
+  close.
+- [The full run after ADR 0006's first steps](#the-full-run-after-adr-0006s-first-steps-2026-12-10), on
+  2026-12-10, measured all eight implementations. Two rows were still more than 2× behind OpenSSL 3.6.4: the
+  RSA-2048 server and ChaCha20-Poly1305.
+- [The latest run](#the-latest-run-2026-12-10-after-ceesafe-adr-0340), later on 2026-12-10, measured only ceetls
+  and OpenSSL. It ran after ceetls took ChaCha20-Poly1305 (CeeSafe ADR 0339) and RSA's Montgomery arithmetic
+  (CeeSafe ADR 0340) from lib/std.
 
-- **RSA-2048 server** (signing): 2.1× on the M1, 2.4× on x86-64;
-- **ChaCha20-Poly1305:** 2.6–2.7× on the M1, 3.5–3.6× on x86-64.
+**In short, the latest run:** ceetls is within 2× of OpenSSL 3.6.4 in every row on both machines, which is ADR
+0006's target:
 
-Resumption is within 1.25× on both. AES-GCM is within 1.6×, and receiving is no longer half of sending. The P-256
-client is 1.4× behind on the M1 and 2.0× on x86-64. The fastest implementations (rustls, BoringSSL, Go) are still
-1.6 to 4.8 times ahead: least on AES-GCM, most on x86-64's P-256 and ChaCha20. [The latest run](#the-latest-run-2026-12-10) has the tables;
-[the first run](#the-first-run-2026-12-08) shows where ceetls started.
+- **RSA-2048 server** (signing): 1.50× on both machines, down from 2.11× on the M1 and 2.36× on x86-64.
+- **ChaCha20-Poly1305:** 1.6× on the M1 and 1.5–1.6× on x86-64, down from 2.6–2.7× and 3.5–3.6×.
+- **The P-256 client on x86-64** is now the furthest behind, at 1.87×.
+- **Resumption** is as fast as OpenSSL on both machines. So is **AES-GCM sending on the M1**.
+
+The fastest implementations (rustls, BoringSSL, Go) were not rerun. In the full run they were 1.6 to 4.8 times
+ahead of ceetls.
 
 ## Method
 
@@ -56,7 +65,7 @@ These settings are common to every implementation:
 The machine is an Apple M1 (8 cores; the run used one at a time) with 16 GB, running macOS 27.0.1. The C harnesses
 are built with Apple clang 21 at -O2.
 
-The latest run uses the same versions, with ceetls at main c43bb4d and ceesafec 0.95.74. It also ran on an x86-64
+The full run after ADR 0006's first steps uses the same versions, with ceetls at main c43bb4d and ceesafec 0.95.74. It also ran on an x86-64
 machine: an AMD Ryzen 5 PRO 3600 (Zen 2; AES-NI, PCLMULQDQ, AVX2, BMI2, ADX and SHA-NI, no AVX-512) running
 Debian 12, with the run pinned to one core (`taskset -c 2`). There the C harnesses are built with gcc 12.2 at -O2,
 and GnuTLS is Debian's 3.7.9.
@@ -74,7 +83,76 @@ Some implementations needed exceptions to the settings above:
 - **OpenSSL's sessions:** OpenSSL marks a connection's session unresumable if it is freed without a shutdown, so its
   harness marks each connection as shut down before freeing it.
 
-## The latest run (2026-12-10)
+## The latest run (2026-12-10, after CeeSafe ADR 0340)
+
+ceetls is at main d829cce, built with ceesafec 0.95.77. The settings, OpenSSL builds and machines are those of the
+full run, and so are the C compilers. Only ceetls and OpenSSL ran
+(`tools/bench.py run --only ceetls openssl`). Each figure is the median of five 2-second rounds. On the M1 two
+rounds were outliers: one AES-128-GCM send round (3,881 MB/s) and one AES-256-GCM send round (3,501 MB/s), against
+medians of 6,182 and 5,262. The median leaves both out.
+
+Since the full run, ceetls main moved from c43bb4d (ceesafec 0.95.74) to d829cce, so more than RSA changed:
+
+- AES-GCM's eight-block GHASH (CeeSafe ADR 0338) and SHA-256 instructions (ADR 0337);
+- ChaCha20-Poly1305 from lib/std, eight blocks at a time (ADR 0339), and `copyWithin` as one `memmove`;
+- ceetls PR #19's buffer changes;
+- RSA's Montgomery multiply and square from lib/std, with MULX/ADCX/ADOX rows on x86-64 and columns on AArch64
+  (ADR 0340).
+
+### Handshakes per second on one core (client / server)
+
+| | full, P-256 | full, RSA-2048 | resumed |
+|---|---|---|---|
+| **ceetls, M1** | **3,009 / 6,219** | **5,039 / 967** | **8,533 / 8,346** |
+| OpenSSL 3.6.4, M1 | 3,812 / 6,791 | 5,446 / 1,452 | 8,262 / 7,909 |
+| OpenSSL 4.1.0, M1 | 3,923 / 7,078 | 5,574 / 1,452 | 8,586 / 8,465 |
+| **ceetls, x86-64** | **1,560 / 4,236** | **4,467 / 966** | **6,544 / 6,451** |
+| OpenSSL 3.6.4, x86-64 | 2,924 / 5,111 | 3,903 / 1,451 | 6,358 / 6,034 |
+| OpenSSL 4.1.0, x86-64 | 2,962 / 5,124 | 3,927 / 1,448 | 6,395 / 6,220 |
+
+### MB per second on one core, 16 KiB writes (sending / receiving)
+
+| | AES-128-GCM | AES-256-GCM | ChaCha20-Poly1305 |
+|---|---|---|---|
+| **ceetls, M1** | **6,182 / 4,990** | **5,262 / 4,390** | **958 / 980** |
+| OpenSSL 3.6.4, M1 | 4,822 / 5,170 | 4,323 / 4,614 | 1,518 / 1,543 |
+| OpenSSL 4.1.0, M1 | 4,779 / 5,001 | 4,301 / 4,565 | 1,453 / 1,485 |
+| **ceetls, x86-64** | **3,029 / 2,551** | **2,788 / 2,363** | **1,230 / 1,135** |
+| OpenSSL 3.6.4, x86-64 | 3,364 / 3,459 | 3,136 / 3,225 | 1,804 / 1,829 |
+| OpenSSL 4.1.0, x86-64 | 3,312 / 3,472 | 3,083 / 3,228 | 1,788 / 1,831 |
+
+### ceetls against OpenSSL 3.6.4
+
+How many times faster OpenSSL 3.6.4 is, in the same run. Below 1× means ceetls is faster. In brackets is the full
+run's figure.
+
+| | M1 | x86-64 |
+|---|---|---|
+| Full handshake, P-256 | 1.27× / 1.09× (1.39× / 1.36×) | 1.87× / 1.21× (1.97× / 1.36×) |
+| Full handshake, RSA-2048 | 1.08× / 1.50× (1.50× / 2.11×) | 0.87× / 1.50× (1.23× / 2.36×) |
+| Resumed handshake | 0.97× / 0.95× (1.25× / 1.20×) | 0.97× / 0.94× (1.14× / 1.09×) |
+| AES-128-GCM | 0.78× / 1.04× (1.28× / 1.58×) | 1.11× / 1.36× (1.24× / 1.49×) |
+| AES-256-GCM | 0.82× / 1.05× (1.24× / 1.51×) | 1.12× / 1.36× (1.24× / 1.49×) |
+| ChaCha20-Poly1305 | 1.58× / 1.57× (2.59× / 2.70×) | 1.47× / 1.61× (3.47× / 3.64×) |
+
+The primitives alone (`bench_ceetls tools/bench/certs primitives 5`), operations per second:
+
+| | M1, full run | M1, latest | x86-64, full run | x86-64, latest |
+|---|---|---|---|---|
+| X25519 (one shared secret) | 19,839 | 19,962 | 15,594 | 15,469 |
+| P-256 ECDSA sign | 21,233 | 24,576 | 11,432 | 11,994 |
+| P-256 ECDSA verify | 9,801 | 9,797 | 4,106 | 4,147 |
+| RSA-2048 sign (PSS) | 779 | 1,112 | 697 | 1,136 |
+| RSA-2048 verify | 24,891 | 38,130 | 23,674 | 45,747 |
+
+What is left, against OpenSSL:
+
+- **The P-256 client on x86-64**, at 1.87×, is the row nearest 2×. It verifies two signatures, and P-256 verify
+  runs at 4,147 a second.
+- **RSA signing** is 1.50× behind on both machines.
+- **ChaCha20-Poly1305** is 1.5–1.6× behind.
+
+## The full run after ADR 0006's first steps (2026-12-10)
 
 Each figure is the median of five 2-second rounds. Handshakes are per second and bulk figures MB/s; each cell is
 client / server, or sending / receiving.
@@ -142,7 +220,7 @@ How many times faster OpenSSL 3.6.4 is, in the same run. Bold rows are more than
 
 The primitives alone (`bench_ceetls tools/bench/certs primitives 5`), operations per second:
 
-| | M1, first run | M1, latest | x86-64, latest |
+| | M1, first run | M1, this run | x86-64, this run |
 |---|---|---|---|
 | X25519 (one shared secret) | 15,411 | 19,839 | 15,594 |
 | P-256 ECDSA sign | 2,882 | 21,233 | 11,432 |
@@ -150,7 +228,7 @@ The primitives alone (`bench_ceetls tools/bench/certs primitives 5`), operations
 | RSA-2048 sign (PSS) | 207 | 779 | 697 |
 | RSA-2048 verify | 14,769 | 24,891 | 23,674 |
 
-What is left:
+What was left after this run (since closed by [the latest run](#the-latest-run-2026-12-10-after-ceesafe-adr-0340)):
 
 - **RSA signing** is ceetls's bignum code in portable C. The others use assembly with two independent carry chains
   (MULX and ADX on x86-64). C cannot express that portably, so closing the gap needs a CeeSafe proposal.
