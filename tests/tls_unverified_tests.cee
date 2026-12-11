@@ -1,0 +1,81 @@
+// A client that does not verify the server (ClientConfig.setServerVerification, ADR 0007 §2.2): any chain and any
+// name are taken, in TLS 1.3 and 1.2, while the handshake's signature is still checked against the leaf; and its
+// sessions never resume a client that does verify.
+
+/// The P-384 server (tests/tls_p384_tests.cee), whose certificate no root here trusts.
+fn untrustedServer() -> Result<Arc<ServerConfig>, AllocError> {
+    let config = match (ServerConfig.create(PEM_P384_CRT.bytes(), PEM_P384NAMED_PKCS8_KEY.bytes())) {
+        Ok(c) => c,
+        Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { panic("the P-384 certificate"); }
+    };
+    return Arc.create(config);
+}
+
+/// A client with no roots, verifying or not; of TLS 1.2 alone when `tls12`.
+fn rootlessClient(verify: bool, tls12: bool) -> Result<ClientConfig, AllocError> {
+    var config = ClientConfig.create()?;
+    config.clockMillis = 1800000000000;
+    config.offer13 = !tls12;
+    config.setServerVerification(verify);
+    return Ok(config);
+}
+
+fn unverifiedHandshake(tls12: bool, version: u64) -> Result<void, TestFailure> {
+    let server = untrustedServer()!;
+    // Verifying, the chain is refused.
+    var refused = pairOf(Arc.create(rootlessClient(true, tls12)!)!, "p384.example.com", null, server.clone())!;
+    Check.isTrue(!pumped(mut refused), "a verifying client refuses the chain")?;
+    Check.isTrue(
+        match (refused.client.error()) {
+            Some(TlsError.PeerCertificate(ChainError.UnknownIssuer)) => true,
+            _ => false,
+        },
+        "for its unknown issuer",
+    )?;
+    // Not verifying, the chain is taken, for a name it does not have too.
+    let config = rootlessClient(false, tls12)!;
+    Check.isTrue(!config.verifiesServer(), "verification off")?;
+    var p = pairOf(Arc.create(config)!, "other.example", null, server.clone())!;
+    Check.isTrue(pumped(mut p), "the handshake")?;
+    Check.equalU64(p.client.version() as u64, version)?;
+    let certs = p.client.peerCertificates();
+    Check.equalBytes(certs[0].view(), certificateDerOf(PEM_P384_CRT).view())?;
+    return exchange(mut p);
+}
+
+@test
+fn unverifiedClientTls13() -> Result<void, TestFailure> => unverifiedHandshake(false, 0x0304);
+
+@test
+fn unverifiedClientTls12() -> Result<void, TestFailure> => unverifiedHandshake(true, 0x0303);
+
+/// A session from a client that does not verify resumes with that client, and not with a copy that verifies, though
+/// the roots are the same.
+@test
+fn unverifiedSessionsStayUnverified() -> Result<void, TestFailure> {
+    let server = untrustedServer()!;
+    var trusting = rootlessClient(false, false)!;
+    match (trusting.trustPem(PEM_P384_CRT.bytes())) {
+        Ok(_) => {}
+        Err(_) => { return Check.fail("the root"); }
+    }
+    var verifying = trusting.copy()!;
+    verifying.setServerVerification(true);
+    let unverified = Arc.create(trusting)!;
+    let verified = Arc.create(verifying)!;
+
+    var first = pairOf(unverified.clone(), "p384.example.com", null, server.clone())!;
+    Check.isTrue(pumped(mut first), "the first handshake")?;
+    let session = first.client.takeSession() ?? { return Check.fail("no ticket"); };
+    var refused = pairOf(verified.clone(), "p384.example.com", session, server.clone())!;
+    Check.isTrue(pumped(mut refused), "a full handshake, verified")?;
+    Check.isTrue(!refused.client.resumed(), "not resumed by the verifying client")?;
+
+    var again = pairOf(unverified.clone(), "p384.example.com", null, server.clone())!;
+    Check.isTrue(pumped(mut again), "a second handshake")?;
+    let fresh = again.client.takeSession() ?? { return Check.fail("no second ticket"); };
+    var resumed = pairOf(unverified.clone(), "p384.example.com", fresh, server.clone())!;
+    Check.isTrue(pumped(mut resumed), "the resumption")?;
+    return Check.isTrue(resumed.client.resumed(), "resumed by the client that made it");
+}
