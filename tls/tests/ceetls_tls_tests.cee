@@ -170,3 +170,19 @@ fn engineWithoutVerification() -> Result<void, TestFailure> {
     TlsCertificates.der(fixture("localhost.pem").view(), mut pinned)!;
     return Check.isTrue(seen.peerDer.view() == pinned.view(), "the server's certificate, to pin");
 }
+
+/// `TlsConfig.client` blocks on nothing, so async code makes one, as with tls (N0295 would refuse this file
+/// otherwise); it trusts the public roots.
+async fn clientInAsyncCode() -> Result<bool, TlsError> {
+    let config = TlsConfig.client()?;
+    return Ok(!config.isServer());
+}
+
+@test
+fn clientIsMadeInAsyncCode() -> Result<void, TestFailure> {
+    let made = match (Async.run(clientInAsyncCode())) {
+        Ok(b) => b,
+        Err(_) => false,
+    };
+    return Check.isTrue(made, "a client configuration from async code");
+}
