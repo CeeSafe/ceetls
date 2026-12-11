@@ -91,7 +91,7 @@ jobs:
           echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
           sudo apt-get update && sudo apt-get install -y gcc-multilib
       - name: Tests, compiled for 32-bit x86
-        run: ceesafec test --target linux --arch x86 --jobs 4 --timeout 600
+        run: ceesafec test --target linux --arch x86 --cflag -m32 --jobs 4 --timeout 600
   sweep:
     name: sweep (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
