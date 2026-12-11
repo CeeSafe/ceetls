@@ -69,7 +69,7 @@ HTTPS with httpserver, without OpenSSL (`web/examples/https`; ADR 0002 §2.4):
 
 ```
 (cd web/examples/https && ceesafec build)
-web/examples/https/out/https cert.pem key.pem 8443     # a P-256 key, PKCS#8 or SEC 1
+web/examples/https/out/https cert.pem key.pem 8443     # a P-256 or P-384 key (PKCS#8 or SEC 1), or RSA
 ```
 
 `ceetls_web` has `web_tls`'s API, so an application that uses `web_tls` switches by depending on `ceetls_web`

@@ -151,6 +151,15 @@ fn writeCertificateVerify(
             };
             memory(flight.put(der[..n]))?;
         }
+        Some(SigningKey.P384(key)) => {
+            let digest = Sha384.of(content.view());
+            let raw = if (deterministic) key.signRfc6979(digest[..]) else key.signSha384(digest);
+            var der = [0u8; 104];
+            let n = P384.signatureToDer(raw[..], mut der[..]) ?? {
+                return Err(TlsError.Alert(AlertDescription.InternalError));
+            };
+            memory(flight.put(der[..n]))?;
+        }
         Some(SigningKey.Rsa(key)) => {
             let algorithm = verifySchemeAlgorithm(scheme) ?? {
                 return Err(TlsError.Alert(AlertDescription.InternalError));
@@ -180,12 +189,14 @@ const RSA_SIGNING_SCHEMES: [u16; 3] = [
     SCHEME_RSA_PSS_RSAE_SHA512,
 ];
 
-/// The scheme `certified` signs with, among those the peer `offered`: ECDSA P-256 for a P-256 key, RSA-PSS's first
+/// The scheme `certified` signs with, among those the peer `offered`: ECDSA P-256 for a P-256 key, ECDSA P-384
+/// for a P-384 key, RSA-PSS's first
 /// offered for an RSA key, the recorded one in the trace tests. Null when the peer offers none of them.
 fn signingScheme(certified: borrow CertifiedKey, offered: Slice<u16>) -> u16? {
     for (scheme in offered) {
         let fits = match (borrow certified.key) {
             Some(SigningKey.P256(_)) => scheme == SCHEME_ECDSA_SECP256R1_SHA256,
+            Some(SigningKey.P384(_)) => scheme == SCHEME_ECDSA_SECP384R1_SHA384,
             Some(SigningKey.Rsa(_)) => false,
             null => scheme == certified.replayScheme,
         };
