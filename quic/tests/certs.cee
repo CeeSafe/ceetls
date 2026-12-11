@@ -11,6 +11,21 @@ fn serverPem() -> StringView =>
 fn serverKey() -> StringView =>
     "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNhWtwPxQh7qNo8T+\nxaQAxx43jPVCf2cm0qAAt1CBa+ehRANCAAT95VOG9yhtmv5yPRFwP5zWdr7VLPdQ\njS/zq8Yv9KXcb/60pKUlrTx/Vd66RZJmnFrrh3EjF7GXyAN0T2NribcL\n-----END PRIVATE KEY-----\n";
 
+// From web_tls/tests/certs.cee too, for the tests of a server context that follows its configuration (loopback.cee):
+// "wronghost", which the test CA signed for another name, and "localhost reloaded", for localhost.
+
+fn wronghostPem() -> StringView =>
+    "-----BEGIN CERTIFICATE-----\nMIIBuTCCAV+gAwIBAgIGAIfImf9VMAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME0Nl\nZVNhZmUuV2ViIHRlc3QgQ0EwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAw\nMDBaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAElF44FvJB44E1pjTsw7IkZP16n+bS0SuRS2aau2RxMdP7iUHqbbeUGqSd\nodVvSsuo2S2q17ZvJjOOtGH8fL0laaOBjjCBizAMBgNVHRMBAf8EAjAAMA4GA1Ud\nDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAWBgNVHREEDzANggtleGFt\ncGxlLmNvbTAdBgNVHQ4EFgQUs9Sy9EAHeElqOY8mD8q/Tokie84wHwYDVR0jBBgw\nFoAU4xmhJ8hITe94hj1teepuosZeby0wCgYIKoZIzj0EAwIDSAAwRQIhANHEdgGA\nyAneQ55jCi4rqKbp/oDw2BS6y9GMIU4b7W9PAiAsbtpRye9hbbozpTpmKndsS6Ek\nqu/DyCg9h8SqQB3l0Q==\n-----END CERTIFICATE-----\n";
+
+fn wronghostKey() -> StringView =>
+    "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgX/EThe0hAASTiNZO\nmUbSBTJuRSSVIBMjwCieySijzCGhRANCAASUXjgW8kHjgTWmNOzDsiRk/Xqf5tLR\nK5FLZpq7ZHEx0/uJQeptt5QapJ2h1W9Ky6jZLarXtm8mM460Yfx8vSVp\n-----END PRIVATE KEY-----\n";
+
+fn reloadedPem() -> StringView =>
+    "-----BEGIN CERTIFICATE-----\nMIIB1jCCAXugAwIBAgIFK3ytM4swCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTQ2Vl\nU2FmZS5XZWIgdGVzdCBDQTAgFw0yNjAxMDEwMDAwMDBaGA8yMTI2MDEwMTAwMDAw\nMFowHTEbMBkGA1UEAwwSbG9jYWxob3N0IHJlbG9hZGVkMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAESrMt69I+9ULgSr0ep4ifmM05bVNwX5n1vvnitChGjLH9h8HW\n4dID6uHgtxyxlyzPtTRjdLgp565bNjghpWMLQqOBpDCBoTAMBgNVHRMBAf8EAjAA\nMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAsBgNVHREEJTAj\ngglsb2NhbGhvc3SHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEwHQYDVR0OBBYEFNgh\nNxAW7tKUGz23a1vtgJh0dyDqMB8GA1UdIwQYMBaAFOMZoSfISE3veIY9bXnqbqLG\nXm8tMAoGCCqGSM49BAMCA0kAMEYCIQCRsREXVq4SQ4tUVhnpKOoLDjlixeGu+VtA\nqB1G6BHJiAIhANYpWR7S1PXBgxI+yQbXsQoTxzbOAWX5AbgAgmtzfSa3\n-----END CERTIFICATE-----\n";
+
+fn reloadedKey() -> StringView =>
+    "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwIm+dbrw8EWZkGI0\nQyuBb9WRqmtqRYzFnlaWOnBNQyShRANCAARKsy3r0j71QuBKvR6niJ+YzTltU3Bf\nmfW++eK0KEaMsf2Hwdbh0gPq4eC3HLGXLM+1NGN0uCnnrls2OCGlYwtC\n-----END PRIVATE KEY-----\n";
+
 /// A client context whose ClientHello spans two datagrams, as web_quic's does over OpenSSL 3.5, whose X25519MLKEM768
 /// key share makes it about 1.3 KB: ceetls has no ML-KEM, so five ALPN names of 250 bytes follow `h3` instead. The
 /// tests of a ClientHello in parts need it (held.cee, token.cee); the server chooses h3.
