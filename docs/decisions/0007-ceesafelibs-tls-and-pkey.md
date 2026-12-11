@@ -257,3 +257,8 @@ About 2½ weeks.
     - `tools/tls_against_tls` passes its 12 cases against `tls` itself (OpenSSL 3), both ways: data and
       close_notify, by name and by IP address; truncation; mTLS with and without a client certificate; an
       untrusted server; and `verifyPeer(false)`.
+- 2026-12-11: `TlsConfig.client()` trusts Mozilla's built-in roots, not the system's bundle. cee-proxy-6a found
+  that reading the bundle made `client()` blocking, so N0295 refused every async caller: sqlclient's
+  `MsSqlConfig.parse` in async code, and cee-proxy's `readKv`. `tls`'s OpenSSL read its default paths lazily, out
+  of the checker's sight. A CA found only in the system's bundle now needs an explicit `trustSystem`, which blocks,
+  or `trustPem`.

@@ -141,3 +141,19 @@ fn minVersionTls13() -> Result<void, TestFailure> {
     let r = handshakeWith(server, client, "localhost");
     return Check.isTrue(r.isOk(), "TLS 1.3 only");
 }
+
+/// `TlsConfig.client` blocks on nothing, so async code makes one, as with tls (N0295 would refuse this file
+/// otherwise); it trusts the public roots.
+async fn clientInAsyncCode() -> Result<bool, TlsError> {
+    let config = TlsConfig.client()?;
+    return Ok(!config.isServer());
+}
+
+@test
+fn clientIsMadeInAsyncCode() -> Result<void, TestFailure> {
+    let made = match (Async.run(clientInAsyncCode())) {
+        Ok(b) => b,
+        Err(_) => false,
+    };
+    return Check.isTrue(made, "a client configuration from async code");
+}
