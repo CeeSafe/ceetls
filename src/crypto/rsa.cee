@@ -256,9 +256,10 @@ public struct RsaPublicKey {
         for (step in 0..64 * this.size - top + 1) {
             this.double(mut two);
         }
-        let exponent = 64 * this.size;
+        // u64, not usize: the bits are read from 63 down, past a 32-bit usize's width (ARMv7 and x86).
+        let exponent = (64 * this.size) as u64;
         var acc = two;
-        var bit: usize = 63;
+        var bit: u64 = 63;
         while ((exponent >> bit) & 1 == 0) {
             bit -= 1;
         }
