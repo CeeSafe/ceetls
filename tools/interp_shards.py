@@ -19,21 +19,24 @@ import re
 import subprocess
 import sys
 
-# The slow families, with the seconds that one interpreted run on one core of an x86-64 server gave them.
+# The slow families, with the minutes that CI's run of main at f86f388 (2026-12-11) gave each filter; a shard's
+# total is some 37 to 46 minutes. A filter of the rest that takes minutes has a place here, for the rest is dealt by
+# count, not by time.
 SHARDS = [
-    ["wycheproofRsaSignCases3"],                                   # 20,800 s; one test takes 40 minutes; 83 min in CI
-    ["wycheproofRsaPkcs1Rsa8192Cases1", "wycheproofRsaPkcs1Rsa8192Cases2"],  # 15,900 s
-    ["wycheproofRsaSignCases2", "wycheproofRsaSignCases1"],        # 16,100 s; 85 min in CI
-    ["wycheproofP384Ecdh", "wycheproofRsaPss"],                    # 21,500 s; 91 min in CI
-    ["wycheproofP384EcdsaP1363", "dtls"],                          # 11,600 s; the lossy network takes 24 minutes
-    ["wycheproofP256", "wycheproofRsaPkcs1Rsa4096", "wycheproofRsaPkcs1Rsa3072"],  # 22,300 s; 76 min in CI
-    ["fuzzDtls", "fuzzQuic", "fuzzClient", "fuzzServer", "fuzzX509",  # 4,900 s, but DTLS's fuzzer takes 50 minutes
-     "wycheproofRsaPkcs1Rsa8192Cases3"],                           # 8,000 s
-    ["wycheproofRsaPkcs1Rsa2048", "wycheproofP384EcdsaDer"],       # 10,400 s, and half of the rest
-    [],                                                            # the other half of the rest; 60 min in CI
+    ["wycheproofRsaSignCases3"],                                   # 46 min: one test
+    ["rsaBlinding", "wycheproofRsaSignCases2"],                    # 21 + 20
+    ["input", "windowed", "dtls"],                                 # 19 + 18 + 2
+    ["wycheproofP384Ecdh", "wycheproofRsaPkcs1Rsa8192Cases3", "wycheproofP384EcdsaP1363"],  # 17 + 14 + 7
+    ["fuzzDtls", "fuzzQuic", "fuzzClient", "fuzzServer", "fuzzX509",  # 13
+     "record", "wycheproofRsaPss", "wnaf5"],                       # 13 + 11 + 6
+    ["wycheproofRsaPkcs1Rsa8192Cases1", "wycheproofRsaPkcs1Rsa8192Cases2",  # 10 + 10
+     "wycheproofRsaPkcs1Rsa4096", "wycheproofP384EcdsaDer"],       # 10 + 9
+    ["wycheproofP256", "x25519", "wycheproofRsaSignCases1",        # 9 + 9 + 8
+     "wycheproofRsaPkcs1Rsa3072", "wycheproofRsaPkcs1Rsa2048"],    # 7 + 5
+    [],                                                            # half of the rest
+    [],                                                            # the other half; the rest is some 64 min
 ]
-# One CI run (2026-12-08) took 38 to 159 minutes a shard; the minutes above are that run's, where a shard is unchanged.
-REST_SHARDS = 2  # the rest is some 11,500 s
+REST_SHARDS = 2
 
 
 def names():
