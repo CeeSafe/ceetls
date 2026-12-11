@@ -205,3 +205,35 @@ About 2½ weeks.
 - 2026-12-11: proposed. Requirements from nats-ceesafe-92 and cee-proxy-6a (§1.2, §1.3).
 - 2026-12-11: nats-ceesafe-92 accepts §2.2's error payloads. Its conformance runs and probes do not compare the text after the colon, so the new wording needs only a touch-up in its docs. It will run nats_core (with `--sweep alloc`), the 16 conformance suites and the 20 release probes on the branches after steps 1 and 3.
 - 2026-12-11: the owner accepts the ADR ("I accept ADR 0007 as recommended"). Work starts on step 1.
+- 2026-12-11: steps 1 and 2 (G1, G2, G3, and `ceetls_pkey`), on this branch:
+  - **G1, Ed25519** (1b314ad). Extended coordinates on X25519's field. The same 64 rounds of four doublings and
+    one addition chosen by masks for every scalar. Scalars modulo L use P-256's Montgomery code.
+    - **Verification.** Cofactorless, as Go's and OpenSSL's are: S below L, A canonical, and [S]B − [k]A
+      encoded equal to R.
+    - **Tests.** RFC 8032's tests 1–3 and SHA(abc), checked against OpenSSL. All 210 Wycheproof cases (the 29
+      acceptable ones, small- and mixed-order public keys, may go either way). The differential test against
+      OpenSSL 4.0.1.
+    - **Speed** on the M1: sign 62 µs, verify 110 µs.
+  - **G3, P-384 keys** (0d646cf). PKCS #8 and SEC 1 on the named curve. The TLS 1.3 server signs with
+    ecdsa_secp384r1_sha384. So does the TLS 1.2 server, which needs the client to list secp384r1 (RFC 8422 §5.1).
+    OpenSSL 3.6's s_client verifies both. This is also what lets `ceetls_web` serve cee-proxy's EcP384 certificates.
+  - **G2, RSA key generation** (`RsaPrivateKey.generateDer`):
+    - FIPS 186-5's probable primes, with e = 65537. Candidates are sieved by 512 small primes, then tested with
+      Miller-Rabin (5 rounds for 1024-bit primes, 4 for larger). |p − q| > 2^(nlen/2 − 100).
+    - **Deviation from §2.3.** d is e^-1 modulo φ(n), not the smallest d modulo λ(n). It is made as (φ·k + 1)/e,
+      and dP and dQ the same way, so no gcd or long division of secrets is needed. e·d ≡ 1 (mod λ(n)) and d < n
+      still hold, as RFC 8017 §3.2 asks, and OpenSSL 3.6's `pkey -check` and `rsa -check` accept such keys.
+    - **Checks.** Eight keys of 2048, 3072 and 4096 bits were checked outside ceetls: sympy's primality test,
+      the CRT parts, OpenSSL's key check, signatures, and OpenSSL's re-encoding byte-identical to ours.
+    - **Speed** on the M1: 2048 bits in 30–90 ms, 4096 bits in 0.5–1.4 s.
+  - **`ceetls_pkey`** (a4047cc). `pkey`'s own tests and fixtures pass, formatted but otherwise unchanged:
+    - RSA PKCS #1 v1.5 and Ed25519 signatures equal to the openssl command line's;
+    - SubjectPublicKeyInfo equal to OpenSSL's;
+    - 9,152 differential cases against OpenSSL 4.0.1.
+
+    Where it differs from `pkey`, beyond §2.2:
+    - RSA private keys are 2048 to 8192 bits. Verification still takes 1024-bit public keys, for DKIM, and
+      smaller ones give `WeakKey`.
+    - `generate(Rsa, bits)` takes 2048, 3072 or 4096; other sizes give `BadKey`, as `pkey`'s tests expect for 512.
+    - `fromDer` takes PKCS #8 only. `fromPem` converts PKCS #1 and SEC 1 keys to PKCS #8, as OpenSSL does.
+  - **Made public in ceetls** for the new package: `Pem.blocks` and `RsaPublicKey.fromComponentsAtLeast`.
