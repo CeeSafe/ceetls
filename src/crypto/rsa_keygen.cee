@@ -1,0 +1,369 @@
+// RSA key generation (ADR 0007, G2): FIPS 186-5 §A.1.3's probable primes, with e = 65537.
+//
+// - **Candidates.** A random odd number of half the modulus's bits with its top two bits set, so that the product
+//   has exactly the bits asked for. It is sieved by the first 512 odd primes, its residues kept and stepped by 2,
+//   and one with p - 1 prime to e (p mod e ≠ 1) goes to Miller-Rabin with random bases: 5 rounds for 1024-bit primes,
+//   4 for larger (FIPS 186-5 Table B.1, for an error below 2^-100). The search branches on candidates it throws
+//   away; the residues and the rounds of a prime that is kept tell only that it is prime.
+// - **The pair.** |p - q| must exceed 2^(nlen/2 - 100) (§A.1.3, step 5.4); otherwise q is drawn again.
+// - **The private parts**, from the primes, in constant time:
+//   - dP = ((p - 1)·k + 1)/e with k = -(p - 1)^-1 mod e, which makes the numerator a multiple of e; so dQ; and
+//     d = (φ·k + 1)/e for φ = (p - 1)(q - 1) likewise. The inverse modulo e is r^(e-2) mod e (e is prime), and the
+//     divisions are by the constant e. d is then e^-1 modulo φ rather than the smallest, modulo λ: e·d ≡ 1 (mod
+//     λ(n)) and d < n hold, as RFC 8017 §3.2 asks, and OpenSSL's key checks take it; it needs no gcd of secrets.
+//   - qInv = q^(p-2) mod p (Fermat), by `CtModulus.power`.
+// - **The key** is written as an RSAPrivateKey and read back by `RsaPrivateKey.fromDer`, whose checks (p·q = n,
+//   the parts below their primes, a signature that verifies) it must pass.
+
+const RSA_KEYGEN_E: u64 = 65537;
+
+/// The odd primes below 3674, for sieving candidates.
+const SMALL_PRIMES: [u64; 512] = [
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59,
+    61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137,
+    139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227,
+    229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313,
+    317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419,
+    421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509,
+    521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617,
+    619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727,
+    733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829,
+    839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947,
+    953, 967, 971, 977, 983, 991, 997, 1009, 1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051,
+    1061, 1063, 1069, 1087, 1091, 1093, 1097, 1103, 1109, 1117, 1123, 1129, 1151, 1153, 1163, 1171,
+    1181, 1187, 1193, 1201, 1213, 1217, 1223, 1229, 1231, 1237, 1249, 1259, 1277, 1279, 1283, 1289,
+    1291, 1297, 1301, 1303, 1307, 1319, 1321, 1327, 1361, 1367, 1373, 1381, 1399, 1409, 1423, 1427,
+    1429, 1433, 1439, 1447, 1451, 1453, 1459, 1471, 1481, 1483, 1487, 1489, 1493, 1499, 1511, 1523,
+    1531, 1543, 1549, 1553, 1559, 1567, 1571, 1579, 1583, 1597, 1601, 1607, 1609, 1613, 1619, 1621,
+    1627, 1637, 1657, 1663, 1667, 1669, 1693, 1697, 1699, 1709, 1721, 1723, 1733, 1741, 1747, 1753,
+    1759, 1777, 1783, 1787, 1789, 1801, 1811, 1823, 1831, 1847, 1861, 1867, 1871, 1873, 1877, 1879,
+    1889, 1901, 1907, 1913, 1931, 1933, 1949, 1951, 1973, 1979, 1987, 1993, 1997, 1999, 2003, 2011,
+    2017, 2027, 2029, 2039, 2053, 2063, 2069, 2081, 2083, 2087, 2089, 2099, 2111, 2113, 2129, 2131,
+    2137, 2141, 2143, 2153, 2161, 2179, 2203, 2207, 2213, 2221, 2237, 2239, 2243, 2251, 2267, 2269,
+    2273, 2281, 2287, 2293, 2297, 2309, 2311, 2333, 2339, 2341, 2347, 2351, 2357, 2371, 2377, 2381,
+    2383, 2389, 2393, 2399, 2411, 2417, 2423, 2437, 2441, 2447, 2459, 2467, 2473, 2477, 2503, 2521,
+    2531, 2539, 2543, 2549, 2551, 2557, 2579, 2591, 2593, 2609, 2617, 2621, 2633, 2647, 2657, 2659,
+    2663, 2671, 2677, 2683, 2687, 2689, 2693, 2699, 2707, 2711, 2713, 2719, 2729, 2731, 2741, 2749,
+    2753, 2767, 2777, 2789, 2791, 2797, 2801, 2803, 2819, 2833, 2837, 2843, 2851, 2857, 2861, 2879,
+    2887, 2897, 2903, 2909, 2917, 2927, 2939, 2953, 2957, 2963, 2969, 2971, 2999, 3001, 3011, 3019,
+    3023, 3037, 3041, 3049, 3061, 3067, 3079, 3083, 3089, 3109, 3119, 3121, 3137, 3163, 3167, 3169,
+    3181, 3187, 3191, 3203, 3209, 3217, 3221, 3229, 3251, 3253, 3257, 3259, 3271, 3299, 3301, 3307,
+    3313, 3319, 3323, 3329, 3331, 3343, 3347, 3359, 3361, 3371, 3373, 3389, 3391, 3407, 3413, 3433,
+    3449, 3457, 3461, 3463, 3467, 3469, 3491, 3499, 3511, 3517, 3527, 3529, 3533, 3539, 3541, 3547,
+    3557, 3559, 3571, 3581, 3583, 3593, 3607, 3613, 3617, 3623, 3631, 3637, 3643, 3659, 3671, 3673,
+];
+
+/// a mod e, for `size` limbs: 32 bits at a time, so that the remainder (below 2^17) and the next 32 bits fit in
+/// 64; the division is by a constant, which compilers make a multiplication.
+fn modE(a: borrow [u64; 128], size: usize) -> u64 {
+    var r: u64 = 0;
+    var i = size;
+    while (i > 0) {
+        i -= 1;
+        r = ((r << 32) | (a[i] >> 32)) % RSA_KEYGEN_E;
+        r = ((r << 32) | (a[i] & 0xFFFFFFFF)) % RSA_KEYGEN_E;
+    }
+    return r;
+}
+
+/// a mod m for a small odd prime m, as `modE`: for the sieve, on candidates.
+fn modSmall(a: borrow [u64; 128], size: usize, m: u64) -> u64 {
+    var r: u64 = 0;
+    var i = size;
+    while (i > 0) {
+        i -= 1;
+        r = ((r << 32) | (a[i] >> 32)) % m;
+        r = ((r << 32) | (a[i] & 0xFFFFFFFF)) % m;
+    }
+    return r;
+}
+
+/// r^-1 mod e = r^(e-2) mod e for r not a multiple of e: 17 squarings and the products chosen by masks.
+fn inverseModE(r: u64) -> u64 {
+    var acc: u64 = 1;
+    let exponent = RSA_KEYGEN_E - 2;
+    var bit: u64 = 17;
+    while (bit > 0) {
+        bit -= 1;
+        acc = (acc * acc) % RSA_KEYGEN_E;
+        let product = (acc * r) % RSA_KEYGEN_E;
+        let take = bitMask((exponent >> bit) & 1);
+        acc = (product & take) | (acc & ~take);
+    }
+    return acc;
+}
+
+/// (a·k + 1)/e on `size` limbs of a, for a k below e that makes a·k + 1 a multiple of e: `size` + 1 limbs.
+fn timesKPlusOneOverE(a: borrow [u64; 128], size: usize, k: u64) -> [u64; 128] {
+    var t = [0u64; 128];
+    var carry: u64 = 1; // the + 1
+    for (i in 0..size) {
+        let (lo, hi) = mac(carry, a[i], k, 0);
+        t[i] = lo;
+        carry = hi;
+    }
+    t[size] = carry;
+    // Divide by e from the top, 32 bits at a time.
+    var r: u64 = 0;
+    var i = size + 1;
+    while (i > 0) {
+        i -= 1;
+        let high = (r << 32) | (t[i] >> 32);
+        let qh = high / RSA_KEYGEN_E;
+        r = high % RSA_KEYGEN_E;
+        let low = (r << 32) | (t[i] & 0xFFFFFFFF);
+        let ql = low / RSA_KEYGEN_E;
+        r = low % RSA_KEYGEN_E;
+        t[i] = (qh << 32) | ql;
+    }
+    return t;
+}
+
+/// e^-1 modulo a (`size` limbs, prime to e): (a·k + 1)/e with k = -a^-1 mod e.
+fn inverseOfE(a: borrow [u64; 128], size: usize) -> [u64; 128] {
+    let k = RSA_KEYGEN_E - inverseModE(modE(a, size));
+    return timesKPlusOneOverE(a, size, k);
+}
+
+/// A random number below the odd `w` (`size` limbs) and above 1, for a Miller-Rabin base; null without randomness.
+fn randomBase(w: borrow [u64; 128], size: usize) -> [u64; 128]? {
+    var top = w[size - 1];
+    var mask: u64 = 0;
+    while (top > 0) {
+        mask = (mask << 1) | 1;
+        top = top >> 1;
+    }
+    mask = mask >> 1; // one bit fewer than w's: below w
+    var bytes = [0u8; 1024];
+    loop {
+        if (Random.fill(mut bytes[..8 * size]).isErr()) {
+            return null;
+        }
+        var b = [0u64; 128];
+        for (i in 0..size) {
+            b[i] = bytes[..].readLE<u64>(8 * i);
+        }
+        b[size - 1] = b[size - 1] & mask;
+        var big = false;
+        for (i in 1..size) {
+            big = big || b[i] != 0;
+        }
+        if (big || b[0] > 1) {
+            Secret.wipe(mut bytes);
+            return b;
+        }
+    }
+}
+
+/// Whether the odd `w` of `size` limbs passes `rounds` of Miller-Rabin (FIPS 186-5 §B.3.1) with random bases;
+/// null without randomness.
+fn millerRabin(w: borrow [u64; 128], size: usize, rounds: usize) -> bool? {
+    let modulus = CtModulus.of(w, size);
+    // w - 1 = 2^a · m
+    var m: [u64; 128] = w;
+    m[0] = m[0] - 1;
+    var a: usize = 0;
+    while ((m[0] & 1) == 0) {
+        for (i in 0..size) {
+            let next = if (i + 1 < size) m[i + 1] else 0;
+            m[i] = (m[i] >> 1) | (next << 63);
+        }
+        a += 1;
+    }
+    var one = [0u64; 128];
+    one[0] = 1;
+    let oneM = modulus.toMontgomery(one);
+    var wMinus1: [u64; 128] = w;
+    wMinus1[0] = wMinus1[0] - 1;
+    let minusOneM = modulus.toMontgomery(wMinus1);
+    for (round in 0..rounds) {
+        let b = randomBase(w, size) ?? { return null; };
+        var z = modulus.power(modulus.toMontgomery(b), m, size);
+        if (z[..size] == oneM[..size] || z[..size] == minusOneM[..size]) {
+            continue;
+        }
+        var composite = true;
+        for (j in 1..a) {
+            z = modulus.square(z);
+            if (z[..size] == minusOneM[..size]) {
+                composite = false;
+                break;
+            }
+            if (z[..size] == oneM[..size]) {
+                break;
+            }
+        }
+        if (composite) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// A probable prime of `64·size` bits with its top two bits set and p mod e ≠ 1; null without randomness.
+fn randomPrime(size: usize) -> [u64; 128]? {
+    let rounds: usize = if (size <= 16) 5 else 4;
+    var bytes = [0u8; 512];
+    loop {
+        if (Random.fill(mut bytes[..8 * size]).isErr()) {
+            return null;
+        }
+        var x = [0u64; 128];
+        for (i in 0..size) {
+            x[i] = bytes[..].readLE<u64>(8 * i);
+        }
+        Secret.wipe(mut bytes);
+        x[size - 1] = x[size - 1] | 0xC000000000000000;
+        x[0] = x[0] | 1;
+        var residues = [0u64; 512];
+        for (i in 0..512usize) {
+            residues[i] = modSmall(x, size, SMALL_PRIMES[i]);
+        }
+        var residueE = modE(x, size);
+        // Step through x, x + 2, ... while the top bits hold.
+        var delta: u64 = 0;
+        while (delta < 1 << 20) {
+            var sieved = residueE != 1;
+            for (i in 0..512usize) {
+                sieved = sieved && (residues[i] + delta) % SMALL_PRIMES[i] != 0;
+            }
+            if (sieved) {
+                var candidate = x;
+                var carry = delta;
+                for (i in 0..size) {
+                    let (s, c) = adc(candidate[i], carry, 0);
+                    candidate[i] = s;
+                    carry = c;
+                }
+                if (carry == 0 && (candidate[size - 1] >> 62) == 3) {
+                    let prime = millerRabin(candidate, size, rounds) ?? { return null; };
+                    if (prime) {
+                        Secret.wipe(mut x);
+                        return candidate;
+                    }
+                }
+            }
+            delta += 2;
+            residueE = (residueE + 2) % RSA_KEYGEN_E;
+        }
+    }
+}
+
+/// Whether |p - q| > 2^(64·size - 100), for primes of `size` limbs (FIPS 186-5 §A.1.3, step 5.4).
+fn farApart(p: borrow [u64; 128], q: borrow [u64; 128], size: usize) -> bool {
+    var d: [u64; 128] = p;
+    if (bigSubtract(mut d, q, size) == 1) {
+        d = q;
+        let _ = bigSubtract(mut d, p, size);
+    }
+    // The bit 64·size - 100 is in limb size - 2 (64·size - 100 = 64(size - 2) + 28).
+    return d[size - 1] != 0 || (d[size - 2] >> 28) != 0;
+}
+
+/// Appends a non-negative INTEGER of `size` limbs.
+fn putLimbs(out: borrow mut Vector<u8>, a: borrow [u64; 128], size: usize) -> Result<void, AllocError> {
+    var bytes = [0u8; 1032];
+    let length = 8 * size;
+    for (i in 0..size) {
+        bytes[..].writeBE(length - 8 * (i + 1), a[i]);
+    }
+    var at: usize = 0;
+    while (at + 1 < length && bytes[at] == 0) {
+        at += 1;
+    }
+    let digits = bytes[at..length];
+    let pad = digits[0] >= 0x80;
+    let content = digits.length + (if (pad) 1 else 0);
+    out.push(0x02)?;
+    if (content < 0x80) {
+        out.push(truncate<u8>(content))?;
+    } else if (content < 0x100) {
+        out.push(0x81)?;
+        out.push(truncate<u8>(content))?;
+    } else {
+        out.push(0x82)?;
+        out.push(truncate<u8>(content >> 8))?;
+        out.push(truncate<u8>(content))?;
+    }
+    if (pad) {
+        out.push(0)?;
+    }
+    out.extend(digits)?;
+    Secret.wipe(mut bytes);
+    return Ok();
+}
+
+impl RsaPrivateKey {
+    /// A new key of `bits` (2048, 3072 or 4096), e = 65537, as a DER RSAPrivateKey (PKCS #1), checked by
+    /// `fromDer`: to store, or to wrap in PKCS #8. Null for another size, or without randomness.
+    public fn generateDer(bits: usize) -> Result<Vector<u8>?, AllocError> {
+        if (bits != 2048 && bits != 3072 && bits != 4096) {
+            return Ok(null);
+        }
+        let half = bits / 128; // limbs of a prime
+        var p = randomPrime(half) ?? { return Ok(null); };
+        var q = randomPrime(half) ?? { return Ok(null); };
+        while (!farApart(p, q, half)) {
+            q = randomPrime(half) ?? { return Ok(null); };
+        }
+        var n = ctMultiply(p, q, half);
+        var e = [0u64; 128];
+        e[0] = RSA_KEYGEN_E;
+        var pMinus1 = p;
+        pMinus1[0] = pMinus1[0] - 1; // p is odd: no borrow
+        var qMinus1 = q;
+        qMinus1[0] = qMinus1[0] - 1;
+        var dp = inverseOfE(pMinus1, half);
+        var dq = inverseOfE(qMinus1, half);
+        var phi = ctMultiply(pMinus1, qMinus1, half);
+        var d = inverseOfE(phi, 2 * half);
+        // qInv = q^(p-2) mod p, q first reduced below p (both have the same bits, so q < 2p).
+        let modulus = CtModulus.of(p, half);
+        var qReduced = q;
+        ctReduceOnce(mut qReduced, p, half, 0);
+        var pMinus2 = p;
+        pMinus2[0] = pMinus2[0] - 2;
+        var qInverse = modulus.fromMontgomery(modulus.power(modulus.toMontgomery(qReduced), pMinus2, half));
+        var body = Vector<u8>.create();
+        body.extend([0x02u8, 0x01, 0x00][..])?;
+        putLimbs(mut body, n, 2 * half)?;
+        putLimbs(mut body, e, 1)?;
+        putLimbs(mut body, d, 2 * half)?;
+        putLimbs(mut body, p, half)?;
+        putLimbs(mut body, q, half)?;
+        putLimbs(mut body, dp, half)?;
+        putLimbs(mut body, dq, half)?;
+        putLimbs(mut body, qInverse, half)?;
+        var der = Vector<u8>.withCapacity(body.length + 4)?;
+        der.push(0x30)?;
+        if (body.length < 0x100) {
+            der.push(0x81)?;
+            der.push(truncate<u8>(body.length))?;
+        } else {
+            der.push(0x82)?;
+            der.push(truncate<u8>(body.length >> 8))?;
+            der.push(truncate<u8>(body.length))?;
+        }
+        der.extend(body.view())?;
+        let bodyBytes = body.viewMut();
+        Secret.wipe(mut bodyBytes);
+        Secret.wipe(mut p);
+        Secret.wipe(mut q);
+        Secret.wipe(mut pMinus1);
+        Secret.wipe(mut qMinus1);
+        Secret.wipe(mut pMinus2);
+        Secret.wipe(mut qReduced);
+        Secret.wipe(mut dp);
+        Secret.wipe(mut dq);
+        Secret.wipe(mut phi);
+        Secret.wipe(mut d);
+        Secret.wipe(mut qInverse);
+        // The checks fromDer makes: p·q = n, the parts below their primes, a signature that verifies.
+        if (RsaPrivateKey.fromDer(der.view()).isNull()) {
+            let bytes = der.viewMut();
+            Secret.wipe(mut bytes);
+            return Ok(null);
+        }
+        return Ok(der);
+    }
+}

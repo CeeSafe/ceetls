@@ -1,0 +1,55 @@
+// RSA key generation (ADR 0007, G2): a key of 2048 bits that `fromDer` takes and that signs and verifies; sizes
+// other than 2048, 3072 and 4096 refused; and the small arithmetic the private parts are made with. Keys of every
+// size were also checked outside, on 2026-12-11: p and q prime by sympy, e·d ≡ 1 mod λ(n), the CRT parts, |p - q|,
+// OpenSSL 3.6's `pkey -check`, and OpenSSL's re-encoding equal to ours.
+
+@test
+fn rsaGenerates2048() -> Result<void, TestFailure> {
+    let der = RsaPrivateKey.generateDer(2048)! ?? { return Check.fail("no key"); };
+    let key = RsaPrivateKey.fromDer(der.view()) ?? { return Check.fail("fromDer refused it"); };
+    Check.equalU64(key.modulusLength() as u64, 256)?;
+    let digest = Sha256.of("rsa key generation".bytes());
+    var signature = [0u8; 256];
+    Check.isTrue(key.signPkcs1(RsaHash.Sha256, digest[..], mut signature[..]), "it signs")?;
+    return Check.isTrue(
+        key.publicKey().verifyPkcs1(RsaHash.Sha256, digest[..], signature[..]),
+        "its signature verifies",
+    );
+}
+
+@test
+fn rsaGenerationRefusesOtherSizes() -> Result<void, TestFailure> {
+    Check.isTrue(RsaPrivateKey.generateDer(1024)!.isNull(), "1024 bits")?;
+    Check.isTrue(RsaPrivateKey.generateDer(2047)!.isNull(), "2047 bits")?;
+    return Check.isTrue(RsaPrivateKey.generateDer(8192)!.isNull(), "8192 bits");
+}
+
+/// r·r^-1 ≡ 1 mod e, and (a·k + 1)/e is exact, for edge values.
+@test
+fn rsaGenerationArithmetic() -> Result<void, TestFailure> {
+    for (r in [1u64, 2, 3, 255, 65535, 65536]) {
+        Check.equalU64(1, (r * inverseModE(r)) % RSA_KEYGEN_E)?;
+    }
+    // a = 2^127 - 1, a prime, so prime to e (2^128 - 1 is not: e = 2^16 + 1 divides 2^32 - 1). e^-1 mod a, times e,
+    // is 1 mod a: fold the product's bits from 127 up onto those below, as 2^127 ≡ 1.
+    var a = [0u64; 128];
+    a[0] = 0xFFFFFFFFFFFFFFFF;
+    a[1] = 0x7FFFFFFFFFFFFFFF;
+    let inverse = inverseOfE(a, 2);
+    Check.isTrue(inverse[2] == 0 && bigLess(inverse, a, 2), "the inverse is below a")?;
+    let (p0, c0) = mac(0, inverse[0], RSA_KEYGEN_E, 0);
+    let (p1, c1) = mac(0, inverse[1], RSA_KEYGEN_E, c0);
+    let high0 = (p1 >> 63) | (c1 << 1);
+    let high1 = c1 >> 63;
+    let (s0, k0) = adc(p0, high0, 0);
+    let (s1, _) = adc(p1 & 0x7FFFFFFFFFFFFFFF, high1, k0);
+    // The sum is below 2a; once at most it is a or more.
+    var folded = [0u64; 128];
+    folded[0] = s0;
+    folded[1] = s1;
+    if (!bigLess(folded, a, 2)) {
+        let _ = bigSubtract(mut folded, a, 2);
+    }
+    Check.equalU64(1, folded[0])?;
+    return Check.equalU64(0, folded[1]);
+}

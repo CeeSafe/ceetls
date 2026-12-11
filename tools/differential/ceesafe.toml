@@ -6,3 +6,4 @@ out-of-memory = "panic"
 
 [dependencies]
 ceetls = { path = "../.." }
+ceetls_pkey = { path = "../../pkey" }

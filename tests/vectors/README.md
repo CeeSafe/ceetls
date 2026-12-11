@@ -15,6 +15,7 @@ themselves, each test naming its RFC and section.
 | `hmac_sha384_test.json` | 174 | `tests/wycheproof_hmac_sha384.cee` |
 | `chacha20_poly1305_test.json` | 325 | `tests/wycheproof_chacha20_poly1305.cee`: the 316 with a 12-byte nonce; the 9 others (`InvalidNonceSize`) do not type-check against the `[u8; 12]` nonce |
 | `x25519_test.json` | 518 | `tests/wycheproof_x25519.cee`: every case's shared value from `X25519.scalarMult`; `X25519PrivateKey.sharedSecret` gives it too, or refuses it when it is all zero (31 cases) |
+| `ed25519_test.json` | 210 | `tests/wycheproof_ed25519.cee`: `Ed25519.verify`; valid cases verify and invalid ones do not; the 29 acceptable ones (public keys of small or mixed order) may go either way |
 | `ecdh_secp256r1_ecpoint_test.json` | 355 | `tests/wycheproof_p256.cee`: valid points give the shared secret; invalid ones (off the curve, another curve, compressed, badly encoded) are refused; the one acceptable case, a compressed point, is refused too |
 | `ecdsa_secp256r1_sha256_test.json` | 484 | `tests/wycheproof_p256.cee`: `verifyDer`, DER signatures |
 | `ecdsa_secp256r1_sha256_p1363_test.json` | 262 | `tests/wycheproof_p256.cee`: `verify`, raw r ‖ s |

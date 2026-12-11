@@ -3,9 +3,10 @@
 
 /// A certificate chain (DER, the leaf first) and what signs for its leaf: a P-256 key, or, in the trace tests,
 /// a recorded signature.
-/// A certificate's private key: P-256 (ECDSA), or RSA (RSA-PSS, in TLS 1.3).
+/// A certificate's private key: P-256 or P-384 (ECDSA), or RSA (RSA-PSS, in TLS 1.3).
 enum SigningKey {
     P256(P256PrivateKey),
+    P384(P384PrivateKey),
     Rsa(RsaPrivateKey),
 }
 
@@ -18,6 +19,7 @@ struct CertifiedKey {
     fn copy(borrow this) -> Result<CertifiedKey, AllocError> {
         let key = match (borrow this.key) {
             Some(SigningKey.P256(k)) => Some(SigningKey.P256(k.duplicate())),
+            Some(SigningKey.P384(k)) => Some(SigningKey.P384(k.duplicate())),
             Some(SigningKey.Rsa(k)) => Some(SigningKey.Rsa(k.duplicate())),
             null => null,
         };
@@ -34,7 +36,7 @@ struct CertifiedKey {
 public enum TlsSetupError {
     /// No CERTIFICATE block, or a PEM block that does not decode.
     BadPem,
-    /// The key is not a P-256 key in PKCS#8 or SEC 1, nor an RSA key of 2048 to 8192 bits in PKCS#8 or PKCS#1, or
+    /// The key is not a P-256 or P-384 key in PKCS#8 or SEC 1, nor an RSA key of 2048 to 8192 bits in PKCS#8 or PKCS#1, or
     /// there is not exactly one.
     UnsupportedKey,
     /// The leaf is malformed, or its key is not the private key's public key.
@@ -51,7 +53,7 @@ fn setupMemory<T>(r: Result<T, AllocError>) -> Result<T, TlsSetupError> => match
 };
 
 /// A certificate chain and key from PEM: the chain's CERTIFICATE blocks, the leaf first, and one PRIVATE KEY, EC
-/// PRIVATE KEY or RSA PRIVATE KEY block, on P-256 or RSA, whose public key the leaf must carry (ADR 0002 §2.3,
+/// PRIVATE KEY or RSA PRIVATE KEY block, on P-256, P-384 or RSA, whose public key the leaf must carry (ADR 0002 §2.3,
 /// ADR 0003 §2.4).
 fn certifiedFromPem(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<CertifiedKey, TlsSetupError> {
     var chain = Vector<Vector<u8>>.create();
@@ -70,9 +72,14 @@ fn certifiedFromPem(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<CertifiedK
         match (p256KeyFromDer(der)) {
             Some(k) => { key = SigningKey.P256(k); }
             null => {
-                match (rsaKeyFromDer(der)) {
-                    Some(k) => { key = SigningKey.Rsa(k); }
-                    null => {}
+                match (p384KeyFromDer(der)) {
+                    Some(k) => { key = SigningKey.P384(k); }
+                    null => {
+                        match (rsaKeyFromDer(der)) {
+                            Some(k) => { key = SigningKey.Rsa(k); }
+                            null => {}
+                        }
+                    }
                 }
             }
         }
@@ -88,6 +95,11 @@ fn certifiedFromPem(chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<CertifiedK
         SigningKey.P256(p) => {
             let point = leafPublicKey(chain[0].view()) ?? { return Err(TlsSetupError.BadCertificate); };
             point[..] == p.publicKey().toBytes()[..]
+        }
+        SigningKey.P384(p) => {
+            let leaf = chain[0].view();
+            let at = leafPoint(leaf, OID_SECP384R1[..], 97) ?? { return Err(TlsSetupError.BadCertificate); };
+            leaf[at.start..at.end] == p.publicKey().toBytes()[..]
         }
         SigningKey.Rsa(r) => {
             match (Certificate.parse(chain[0].view())) {

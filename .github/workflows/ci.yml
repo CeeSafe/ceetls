@@ -52,7 +52,7 @@ jobs:
           # The TLS timing targets, checked with the package's sources as one package.
           ceesafec check --deny-warnings src/lib.cee src/crypto/*.cee src/tls/*.cee src/x509/*.cee tools/timing_tls.cee
           ceesafec fmt --check tools/timing_tls.cee
-          for p in tools/differential tools/timing tools/limbo tools/client_interop tools/dtls_interop web web/examples/https dtls quic quic/examples/probe http3; do
+          for p in tools/differential tools/timing tools/limbo tools/client_interop tools/dtls_interop web web/examples/https dtls pkey quic quic/examples/probe http3; do
             (cd "$p" && ceesafec check --deny-warnings && ceesafec fmt --check)
           done
       - name: Tests, compiled
@@ -61,6 +61,8 @@ jobs:
         run: cd web && ceesafec test --deny-warnings
       - name: ceetls_dtls, dtls's tests (ADR 0004 §2.1)
         run: cd dtls && ceesafec test --deny-warnings
+      - name: ceetls_pkey, pkey's tests (ADR 0007 §2.1)
+        run: cd pkey && ceesafec test --deny-warnings
       - name: ceetls_quic, web_quic's tests, RFC 9001's vectors and the bridge's fuzz (ADR 0004 §2.4, §3)
         run: |
           cd quic

@@ -21,7 +21,7 @@ import sys
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.backends.openssl import backend
 from cryptography.hazmat.primitives import hashes, hmac, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, utils, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, utils, x25519
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -34,6 +34,47 @@ RAW = serialization.Encoding.X962
 
 def p256_public(d):
     return ec.derive_private_key(d, ec.SECP256R1()).public_key().public_bytes(RAW, UNCOMPRESSED)
+
+
+S = serialization
+PKCS8 = (S.Encoding.PEM, S.PrivateFormat.PKCS8, S.NoEncryption())
+TRADITIONAL = (S.Encoding.PEM, S.PrivateFormat.TraditionalOpenSSL, S.NoEncryption())
+
+
+def pkey_cases(rng, kind):
+    """ceetls_pkey's cases for one key made by OpenSSL."""
+    out = []
+    data = rng.randbytes(rng.randrange(0, 300))
+    if kind == "rsa":
+        key = rsa.generate_private_key(65537, rng.choice([2048, 3072]))
+    elif kind == "ed25519":
+        key = ed25519.Ed25519PrivateKey.generate()
+    else:
+        key = ec.generate_private_key(ec.SECP256R1() if kind == "p256" else ec.SECP384R1())
+    der = key.private_bytes(S.Encoding.DER, S.PrivateFormat.PKCS8, S.NoEncryption())
+    if kind == "ed25519":
+        public = key.public_key().public_bytes(S.Encoding.Raw, S.PublicFormat.Raw)
+    else:
+        public = key.public_key().public_bytes(S.Encoding.DER, S.PublicFormat.SubjectPublicKeyInfo)
+    forms = [PKCS8] + ([] if kind == "ed25519" else [TRADITIONAL])
+    for form in forms:
+        out.append(("pkeypem " + key.private_bytes(*form).hex(), der.hex() + "2f" + public.hex()))
+    if kind == "rsa":
+        sig = key.sign(data, padding.PKCS1v15(), hashes.SHA256())
+        out.append(("pkeysign %s %s" % (der.hex(), data.hex()), sig.hex()))
+        family = "rsa"
+    elif kind == "ed25519":
+        sig = key.sign(data)
+        out.append(("pkeysign %s %s" % (der.hex(), data.hex()), sig.hex()))
+        family = "ed"
+    else:
+        sig = key.sign(data, ec.ECDSA(hashes.SHA256() if kind == "p256" else hashes.SHA384()))
+        family = "ec"
+    out.append(("pkeyverify %s %s %s %s" % (family, public.hex(), data.hex(), sig.hex()), "1"))
+    bad = bytearray(sig)
+    bad[rng.randrange(len(bad))] ^= 1 << rng.randrange(8)
+    out.append(("pkeyverify %s %s %s %s" % (family, public.hex(), data.hex(), bad.hex()), "0"))
+    return out
 
 
 def cases(rng, count):
@@ -72,6 +113,29 @@ def cases(rng, count):
         except ValueError:
             shared = "refused"
         out.append(("x25519 %s %s" % (scalar.hex(), u.hex()), shared))
+
+        # Ed25519: OpenSSL's public key and deterministic signature for a seed; OpenSSL's signature verified by
+        # ceetls, and refused with one bit changed in the message or the signature.
+        seed, m = b(32), b(rng.randrange(0, 400))
+        signer = ed25519.Ed25519PrivateKey.from_private_bytes(seed)
+        public = signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        sig = signer.sign(m)
+        out.append(("ed25519sign %s %s" % (seed.hex(), m.hex()), public.hex() + sig.hex()))
+        out.append(("ed25519verify %s %s %s" % (public.hex(), m.hex(), sig.hex()), "1"))
+        bad = bytearray(sig)
+        bad[rng.randrange(64)] ^= 1 << rng.randrange(8)
+        out.append(("ed25519verify %s %s %s" % (public.hex(), m.hex(), bad.hex()), "0"))
+        if m:
+            other = bytearray(m)
+            other[rng.randrange(len(other))] ^= 1 << rng.randrange(8)
+            out.append(("ed25519verify %s %s %s" % (public.hex(), other.hex(), sig.hex()), "0"))
+
+        # ceetls_pkey (ADR 0007): OpenSSL's keys, as PEM in each form, give OpenSSL's PKCS #8 and public key; RSA
+        # and Ed25519 signatures equal OpenSSL's; and every kind verifies OpenSSL's signatures and refuses one changed
+        # bit. An RSA key only every tenth round: OpenSSL takes some 50 ms to make one.
+        kinds = ["p256", "p384", "ed25519"] + (["rsa"] if rng.randrange(10) == 0 else [])
+        for kind in kinds:
+            out.extend(pkey_cases(rng, kind))
 
         d = rng.randrange(1, N)
         db = d.to_bytes(32, "big")

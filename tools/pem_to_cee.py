@@ -5,6 +5,8 @@ The files were made with OpenSSL (LibreSSL 3.3.6): P-256 keys in SEC 1 and PKCS#
 "localhost" (key a), "www.example.com" (key b) and "*.example.com" (key c); and keys the server does not
 take: a P-256 key with explicit curve parameters (LibreSSL's genpkey writes them) and a P-384 key. And an RSA key (PKCS#8 and
 PKCS#1) with its self-signed certificate for "rsa.example.com", made with OpenSSL 3 (ADR 0003 §2.4).
+And a P-384 key on the named curve (p384named: PKCS#8 and SEC 1) with its self-signed certificate for
+"p384.example.com", made with OpenSSL 3.6 (ADR 0007, G3).
 """
 import pathlib
 import re

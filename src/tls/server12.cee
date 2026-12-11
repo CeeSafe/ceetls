@@ -37,6 +37,14 @@ fn signingScheme12(certified: borrow CertifiedKey, offered: Slice<u16>) -> u16? 
                 }
             }
         }
+        // A P-384 key signs with SHA-384 only: a client that takes a P-384 certificate offers it.
+        Some(SigningKey.P384(_)) => {
+            for (scheme in offered) {
+                if (scheme == ECDSA_SCHEMES12[1]) {
+                    return scheme;
+                }
+            }
+        }
         Some(SigningKey.Rsa(_)) => {
             for (mine in RSA_SIGNING_SCHEMES) {
                 for (scheme in offered) {
@@ -100,6 +108,17 @@ fn writeSignature12(
             };
             memory(w.put(der[..n]))?;
         }
+        Some(SigningKey.P384(key)) => {
+            // signingScheme12 chose ecdsa_secp384r1_sha384.
+            var d = [0u8; 48];
+            d[..].copyFrom(digest[..48]);
+            let raw = if (deterministic) key.signRfc6979(d[..]) else key.signSha384(d);
+            var der = [0u8; 104];
+            let n = P384.signatureToDer(raw[..], mut der[..]) ?? {
+                return Err(TlsError.Alert(AlertDescription.InternalError));
+            };
+            memory(w.put(der[..n]))?;
+        }
         Some(SigningKey.Rsa(key)) => {
             let k = key.modulusLength();
             var signature = [0u8; 1024];
@@ -147,8 +166,12 @@ fn handleClientHello12(
         Some(SigningKey.Rsa(_)) => true,
         _ => false,
     };
+    let curve = match (borrow certified.key) {
+        Some(SigningKey.P384(_)) => GROUP_SECP384R1,
+        _ => GROUP_SECP256R1,
+    };
     // An ECDSA certificate's curve must be one the client lists (RFC 8422 §5.1).
-    if (!rsa && ch.hasGroups && !offersGroup(ch, GROUP_SECP256R1)) {
+    if (!rsa && ch.hasGroups && !offersGroup(ch, curve)) {
         return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
     }
     s.tls12 = true;

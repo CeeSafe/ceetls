@@ -157,17 +157,17 @@ fn expectTlv(der: Slice<u8>, at: usize, limit: usize, tag: u8) -> Tlv? {
     return t;
 }
 
-/// Whether `algorithm` (an AlgorithmIdentifier's content) is id-ecPublicKey on prime256v1.
-fn isP256Algorithm(der: Slice<u8>, algorithm: Tlv) -> bool {
+/// Whether `algorithm` (an AlgorithmIdentifier's content) is id-ecPublicKey on the curve `curve` names.
+fn isEcAlgorithm(der: Slice<u8>, algorithm: Tlv, curve: Slice<u8>) -> bool {
     let kind = expectTlv(der, algorithm.start, algorithm.end, TAG_OID) ?? { return false; };
-    let curve = expectTlv(der, kind.end, algorithm.end, TAG_OID) ?? { return false; };
-    return der[kind.start..kind.end] == OID_EC_PUBLIC_KEY[..] && der[curve.start..curve.end] == OID_PRIME256V1[..] &&
-        curve.end == algorithm.end;
+    let named = expectTlv(der, kind.end, algorithm.end, TAG_OID) ?? { return false; };
+    return der[kind.start..kind.end] == OID_EC_PUBLIC_KEY[..] && der[named.start..named.end] == curve &&
+        named.end == algorithm.end;
 }
 
-/// The uncompressed P-256 point of a certificate's SubjectPublicKeyInfo, or null when the certificate is
-/// malformed or its key is not P-256.
-fn leafPublicKey(der: Slice<u8>) -> [u8; 65]? {
+/// Where in `der` a certificate's uncompressed point on `curve` is (its 65 or 97 bytes, 0x04 first, per
+/// `pointLength`), or null when the certificate is malformed or its key is not on that curve.
+fn leafPoint(der: Slice<u8>, curve: Slice<u8>, pointLength: usize) -> Tlv? {
     let certificate = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
     let tbs = expectTlv(der, certificate.start, certificate.end, TAG_SEQUENCE) ?? { return null; };
     var at = tbs.start;
@@ -182,46 +182,55 @@ fn leafPublicKey(der: Slice<u8>) -> [u8; 65]? {
     }
     let spki = expectTlv(der, at, tbs.end, TAG_SEQUENCE) ?? { return null; };
     let algorithm = expectTlv(der, spki.start, spki.end, TAG_SEQUENCE) ?? { return null; };
-    if (!isP256Algorithm(der, algorithm)) {
+    if (!isEcAlgorithm(der, algorithm, curve)) {
         return null;
     }
     let bits = expectTlv(der, algorithm.end, spki.end, TAG_BIT_STRING) ?? { return null; };
-    if (bits.end - bits.start != 66 || der[bits.start] != 0 || der[bits.start + 1] != 4) {
+    if (bits.end - bits.start != pointLength + 1 || der[bits.start] != 0 || der[bits.start + 1] != 4) {
         return null;
     }
+    return Tlv { tag: TAG_BIT_STRING, start: bits.start + 1, end: bits.end };
+}
+
+/// The uncompressed P-256 point of a certificate's SubjectPublicKeyInfo, or null when the certificate is
+/// malformed or its key is not P-256.
+fn leafPublicKey(der: Slice<u8>) -> [u8; 65]? {
+    let at = leafPoint(der, OID_PRIME256V1[..], 65) ?? { return null; };
     var point = [0u8; 65];
-    point[..].copyFrom(der[bits.start + 1..bits.end]);
+    point[..].copyFrom(der[at.start..at.end]);
     return point;
 }
 
-/// A SEC 1 ECPrivateKey (RFC 5915): version 1, the 32-byte scalar, and, if present, parameters naming P-256.
-fn keyFromSec1(der: Slice<u8>, at: usize, limit: usize) -> P256PrivateKey? {
+/// The scalar of a SEC 1 ECPrivateKey (RFC 5915): version 1, the scalar of `length` bytes, and, if present,
+/// parameters naming `curve`.
+fn scalarFromSec1(der: Slice<u8>, at: usize, limit: usize, curve: Slice<u8>, length: usize) -> Tlv? {
     let key = expectTlv(der, at, limit, TAG_SEQUENCE) ?? { return null; };
     let version = expectTlv(der, key.start, key.end, TAG_INTEGER) ?? { return null; };
     if (version.end - version.start != 1 || der[version.start] != 1) {
         return null;
     }
     let scalar = expectTlv(der, version.end, key.end, TAG_OCTET_STRING) ?? { return null; };
-    if (scalar.end - scalar.start != 32) {
+    if (scalar.end - scalar.start != length) {
         return null;
     }
     let next = readTlv(der, scalar.end, key.end);
     match (next) {
         Some(t) => {
             if (t.tag == 0xa0) {
-                let curve = expectTlv(der, t.start, t.end, TAG_OID) ?? { return null; };
-                if (der[curve.start..curve.end] != OID_PRIME256V1[..]) {
+                let named = expectTlv(der, t.start, t.end, TAG_OID) ?? { return null; };
+                if (der[named.start..named.end] != curve) {
                     return null;
                 }
             }
         }
         null => {}
     }
-    return P256PrivateKey.fromBytes(der[scalar.start..scalar.end]);
+    return scalar;
 }
 
-/// A P-256 private key in PKCS#8 (RFC 5958: version 0, id-ecPublicKey on prime256v1, the SEC 1 key) or SEC 1.
-fn p256KeyFromDer(der: Slice<u8>) -> P256PrivateKey? {
+/// The scalar of an EC private key on `curve` in PKCS#8 (RFC 5958: version 0, id-ecPublicKey on the curve, the
+/// SEC 1 key) or SEC 1.
+fn scalarFromDer(der: Slice<u8>, curve: Slice<u8>, length: usize) -> Tlv? {
     let outer = expectTlv(der, 0, der.length, TAG_SEQUENCE) ?? { return null; };
     if (outer.end != der.length) {
         return null;
@@ -231,17 +240,29 @@ fn p256KeyFromDer(der: Slice<u8>) -> P256PrivateKey? {
         return null;
     }
     if (der[version.start] == 1) {
-        return keyFromSec1(der, 0, der.length);
+        return scalarFromSec1(der, 0, der.length, curve, length);
     }
     if (der[version.start] != 0) {
         return null;
     }
     let algorithm = expectTlv(der, version.end, outer.end, TAG_SEQUENCE) ?? { return null; };
-    if (!isP256Algorithm(der, algorithm)) {
+    if (!isEcAlgorithm(der, algorithm, curve)) {
         return null;
     }
     let wrapped = expectTlv(der, algorithm.end, outer.end, TAG_OCTET_STRING) ?? { return null; };
-    return keyFromSec1(der, wrapped.start, wrapped.end);
+    return scalarFromSec1(der, wrapped.start, wrapped.end, curve, length);
+}
+
+/// A P-256 private key in PKCS#8 or SEC 1.
+fn p256KeyFromDer(der: Slice<u8>) -> P256PrivateKey? {
+    let scalar = scalarFromDer(der, OID_PRIME256V1[..], 32) ?? { return null; };
+    return P256PrivateKey.fromBytes(der[scalar.start..scalar.end]);
+}
+
+/// A P-384 private key in PKCS#8 or SEC 1 (ADR 0007, G3).
+fn p384KeyFromDer(der: Slice<u8>) -> P384PrivateKey? {
+    let scalar = scalarFromDer(der, OID_SECP384R1[..], 48) ?? { return null; };
+    return P384PrivateKey.fromBytes(der[scalar.start..scalar.end]);
 }
 
 /// An RSAPrivateKey (RFC 8017 §A.1.2): version 0 (two primes), then n, e, d, p, q, dP, dQ and qInv, each a
@@ -306,4 +327,17 @@ fn rsaKeyFromDer(der: Slice<u8>) -> RsaPrivateKey? {
     }
     let wrapped = expectTlv(der, second.end, outer.end, TAG_OCTET_STRING) ?? { return null; };
     return rsaKeyFromPkcs1(der, wrapped.start, wrapped.end);
+}
+
+/// PEM (RFC 7468) for other packages, such as ceetls_pkey (ADR 0007).
+public struct Pem {
+    /// Every block of `pem` labelled `label` ("PRIVATE KEY", "CERTIFICATE", ...), decoded, in order, in place of
+    /// what `into` held. False when a block of that label does not decode or does not end. The base64 is decoded in time that does not depend on its
+    /// value, so private keys may pass through.
+    public fn blocks(
+        pem: Slice<u8>,
+        label: StringView,
+        into: borrow mut Vector<Vector<u8>>,
+    ) -> Result<bool, AllocError> =>
+        pemBlocks(pem, label, into);
 }

@@ -204,8 +204,9 @@ public struct RsaPublicKey {
     fn componentsTaken(modulus: Slice<u8>, exponent: Slice<u8>) -> bool =>
         rsaExponentOf(modulus, exponent, RSA_MIN_BITS).isSome();
 
-    /// As `fromComponents`, with a modulus of at least `minBits`: for RFC 8448's 1024-bit key, in the trace tests.
-    fn fromComponentsAtLeast(modulus: Slice<u8>, exponent: Slice<u8>, minBits: usize) -> RsaPublicKey? {
+    /// As `fromComponents`, with a modulus of at least `minBits` instead of 2048: for RFC 8448's 1024-bit key, in the
+    /// trace tests, and for DKIM, which still allows 1024 (RFC 8301 §3.2; ceetls_pkey, ADR 0007).
+    public fn fromComponentsAtLeast(modulus: Slice<u8>, exponent: Slice<u8>, minBits: usize) -> RsaPublicKey? {
         let e = rsaExponentOf(modulus, exponent, minBits) ?? { return null; };
         let m = withoutLeadingZeros(modulus);
         var bits = 8 * m.length;
