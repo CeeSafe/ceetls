@@ -102,19 +102,20 @@ public struct TlsConfig {
     /// The key log's path (`writeKeyLog`), empty for none: for QUIC (ceetls_quic), which writes it itself.
     public fn keyLogFile(borrow this) -> Slice<u8> => this.keyLog.view();
 
-    /// Trusts the system's roots and Mozilla's list built in (ADR 0003 §2.7).
+    /// Trusts the system's roots and Mozilla's list built in (ADR 0003 §2.7). Unlike web_tls's, whose file read is in
+    /// OpenSSL's C, it reads the system's bundle in CeeSafe, so the checker sees that it blocks (N0295 in an async
+    /// fn): async code builds the configuration in `Async.blocking`, or calls `trustMozilla`.
     public fn trustSystem(borrow mut this) -> Result<void, TlsSetupError> {
         let c = this.clientToChange()?;
-        match (c.trustSystem()) {
-            Ok(_) => {
-                if (c.rootCount() == 0) {
-                    return Err(TlsSetupError.BadTrust);
-                }
-                return Ok();
-            }
-            Err(CertificateError.OutOfMemory) => { return Err(TlsSetupError.Internal); }
-            Err(_) => { return Err(TlsSetupError.BadTrust); }
-        }
+        return rootsOf(c.trustSystem(), c);
+    }
+
+    /// Trusts Mozilla's list built in (curl's extract, ADR 0003 §2.7) and nothing from the system. Not in web_tls. It
+    /// reads no file, so async code may call it; a host whose own CAs are only in the system's bundle needs
+    /// `trustSystem` or `trustPem`.
+    public fn trustMozilla(borrow mut this) -> Result<void, TlsSetupError> {
+        let c = this.clientToChange()?;
+        return rootsOf(c.trustMozilla(), c);
     }
 
     /// Restricts TLS 1.3 to the cipher suites in `list`, OpenSSL's names, colon-separated and in preference order
@@ -430,6 +431,13 @@ fn installed(m: borrow Mutex<ServerSlot>, next: Arc<ServerConfig>, version: u64)
     slot.version = version + 1;
     return true;
 }
+
+/// `trustSystem`'s and `trustMozilla`'s result: `BadTrust` if the configuration trusts no root after it.
+fn rootsOf(r: Result<usize, CertificateError>, c: borrow ClientConfig) -> Result<void, TlsSetupError> => match (r) {
+    Ok(_) => if (c.rootCount() == 0) Err(TlsSetupError.BadTrust) else Ok(),
+    Err(CertificateError.OutOfMemory) => Err(TlsSetupError.Internal),
+    Err(_) => Err(TlsSetupError.BadTrust),
+};
 
 /// web_tls's error for one of ceetls's.
 fn setupOf<T>(r: Result<T, ceetls.TlsSetupError>) -> Result<T, TlsSetupError> => match (r) {
