@@ -373,14 +373,16 @@ fn cipherSuiteIsReported() -> Result<void, TestFailure> {
     return Check.equalU64(TlsCipherSuites.name(0x0035).length as u64, 0);
 }
 
-/// A server verifying clients against another CA refuses the test client, and reports the certificate it presented;
-/// a client it takes leaves the list empty.
+/// A server verifying clients against a CA with the test CA's name and another key lists that name, so the test
+/// client sends its certificate: the server refuses it, and reports the certificate it presented. Against an
+/// unrelated CA, the client sends none (as Go's client), and nothing is reported. A client it takes leaves the list
+/// empty.
 @test
 fn refusedClientsCertificatesAreReported() -> Result<void, TestFailure> {
     var server = serverConfig("localhost");
     server.verifyPeer(true);
-    let other = fixture("otherca.pem");
-    server.trustPem(other.view())!;
+    let impostor = fixture("impostorca.pem");
+    server.trustPem(impostor.view())!;
     let refused = acceptReporting(server, certifiedClient());
     Check.isTrue(isVerifyError(borrow refused.result), "refused by verification")?;
     Check.equalU64(refused.presented.length as u64, 1)?;
@@ -390,6 +392,13 @@ fn refusedClientsCertificatesAreReported() -> Result<void, TestFailure> {
     var subject = Vector<u8>.create();
     TlsCertificates.subject(refused.presented[0].view(), mut subject)!;
     Check.equalBytes(subject.view(), "CN=test client".bytes())?;
+    var unrelated = serverConfig("localhost");
+    unrelated.verifyPeer(true);
+    let other = fixture("otherca.pem");
+    unrelated.trustPem(other.view())!;
+    let withheld = acceptReporting(unrelated, certifiedClient());
+    Check.isTrue(withheld.result.isErr(), "refused: no certificate")?;
+    Check.equalU64(withheld.presented.length as u64, 0)?;
     // Trusting the test CA, the same client is taken.
     var trusting = serverConfig("localhost");
     trusting.verifyPeer(true);

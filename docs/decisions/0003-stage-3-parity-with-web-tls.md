@@ -180,14 +180,16 @@ Each half ends merged, with its tests, as stages 1 and 2 did.
 ### 2.6 Client certificates
 
 - **The server:**
-  - sends a CertificateRequest when `requestClientCertificates` or `requireClientCertificates` is set;
+  - sends a CertificateRequest when `requestClientCertificates` or `requireClientCertificates` is set, listing
+    the roots' subjects in certificate_authorities (2026-12-12, as Go);
   - checks the client's chain against the given roots, with clientAuth;
   - checks its CertificateVerify.
 
   A missing certificate:
   - with "require": certificate_required;
   - with "request": an anonymous connection with an empty `peerIdentity`.
-- **The client:** answers with its `clientCertificate` chain, or an empty Certificate.
+- **The client:** answers with its `clientCertificate` chain, or an empty Certificate. It also sends an empty
+  Certificate when the server's certificate_authorities do not name the chain's issuer (2026-12-12, as Go).
 - **`peerIdentity`:** the leaf's DER, and the subject and names as text in `web_tls`'s format, so that
   handlers see the same strings.
 
@@ -534,6 +536,25 @@ signing carry the risk.
     bundle still needs `trustSystem` or `trustPem`.
   - **Tests:** `mozilla_roots_are_trusted_in_async_code` (ceetls_web, an async test, at least 100 roots). The same
     test with `trustSystem` fails the check with N0295. `mozillaRootsAlone` (the core).
+
+- 2026-12-12: certificate_authorities in the CertificateRequest (§2.6), as Go's crypto/tls (found by
+  nats-ceesafe's route TLS against nats-server).
+  - **The difference.** A Go server lists its ClientCAs' subjects. A Go client whose chain none of them issued
+    sends an empty Certificate, and the server fails with "client didn't provide a certificate". ceetls's list was
+    empty, so a Go client sent such a chain anyway and ceetls refused it in verification. The handshake failed
+    either way, but with another reason and other reported certificates.
+  - **The server** lists each client root's subject once, in TLS 1.3's certificate_authorities extension
+    (RFC 8446 §4.2.4) and TLS 1.2's list (RFC 5246 §7.4.4). The list is built when the roots are set
+    (`ServerConfig.clientAuthorities`). It is left empty when it would pass 65533 bytes, and the RFC 8448 trace
+    tests send none.
+  - **The client** reads the list, in either version. When the list is not empty and no certificate of its chain
+    names one of the listed subjects as its issuer, it answers with no certificate, as Go's
+    `SupportsCertificate` decides. A malformed list is a decode_error.
+  - **Tests:** the list's bytes; an unlisted issuer withheld (requested: anonymous; required:
+    certificate_required) in TLS 1.3 and 1.2. A server listing nothing still refuses an unknown issuer.
+    `ceetls_tls`'s reporting test now uses a CA with the test CA's name and another key
+    (`fixtures/impostorca.pem`). By hand: Go 1.27's client against the https example reads the CA, sends nothing
+    from a stranger, and gets certificate_required; on main it sent the stranger's chain and got unknown_ca.
 
 ## 7. Amendment 1: the extended master secret, optional on a server's word (2026-12-10)
 

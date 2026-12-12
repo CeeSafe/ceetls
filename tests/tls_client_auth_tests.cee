@@ -101,7 +101,10 @@ fn clientReplaysClientAuthentication() -> Result<void, TestFailure> {
 }
 
 /// A server that asks for client certificates from web_tls's CA (`require`, or only request).
-fn askingServer(require: bool) -> Result<Arc<ServerConfig>, AllocError> {
+fn askingServer(require: bool) -> Result<Arc<ServerConfig>, AllocError> => Arc.create(askingConfig(require)?);
+
+/// `askingServer`'s configuration.
+fn askingConfig(require: bool) -> Result<ServerConfig, AllocError> {
     var s = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
         Ok(s) => s,
         Err(TlsSetupError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
@@ -116,7 +119,7 @@ fn askingServer(require: bool) -> Result<Arc<ServerConfig>, AllocError> {
         Err(CertificateError.OutOfMemory) => { return Err(AllocError.OutOfMemory); }
         Err(_) => { panic("the client roots"); }
     }
-    return Arc.create(s);
+    return Ok(s);
 }
 
 /// A client with web_tls's client certificate `pem` and key `key`, or none for empty ones.
@@ -166,10 +169,49 @@ fn clientCertificateMissingWhenRequested() -> Result<void, TestFailure> {
     return exchange(mut p);
 }
 
+/// The CertificateRequest's certificate_authorities: web_tls's CA's subject, after its length, as Go lists its
+/// ClientCAs.
+@test
+fn clientAuthoritiesListTheRoots() -> Result<void, TestFailure> {
+    let config = askingConfig(false)!;
+    var roots = TrustStore.create();
+    let _ = roots.addPem(webCaPem().bytes(), true).ok() ?? { return Check.fail("the CA"); };
+    let subject = roots.subjectAt(0);
+    var expected = Vector<u8>.create();
+    expected.push(truncate<u8>(subject.length >> 8))!;
+    expected.push(truncate<u8>(subject.length))!;
+    expected.extend(subject)!;
+    return Check.equalBytes(config.clientAuthorities.view(), expected.view());
+}
+
+/// A certificate whose issuer the server's authorities leave out is not sent, as Go's client does not send it:
+/// where one is only requested, the client goes on anonymously; where one is required, it is refused with
+/// certificate_required.
+@test
+fn clientCertificateFromUnlistedIssuer() -> Result<void, TestFailure> {
+    let stranger = certifiedClient(webStrangerClientPem(), webStrangerClientKey())!;
+    var asked = pairOf(stranger.clone(), "localhost", null, askingServer(false)!)!;
+    Check.isTrue(pumped(mut asked), "an anonymous handshake")?;
+    Check.isTrue(!asked.client.sentCertificate(), "no certificate")?;
+    Check.equalU64(asked.server.peerCertificates().length as u64, 0)?;
+    exchange(mut asked)?;
+    var required = pairOf(stranger, "localhost", null, askingServer(true)!)!;
+    Check.isTrue(!pumped(mut required), "refused")?;
+    Check.isTrue(!required.client.sentCertificate(), "no certificate sent")?;
+    return Check.isTrue(match (required.server.error()) {
+        Some(TlsError.Alert(AlertDescription.CertificateRequired)) => true,
+        _ => false,
+    }, "certificate_required");
+}
+
+/// A server that lists no authorities gets the certificate anyway, and refuses its chain, even when one is only
+/// requested.
 @test
 fn clientCertificateFromUnknownIssuer() -> Result<void, TestFailure> {
-    var p = pairOf(certifiedClient(webStrangerClientPem(), webStrangerClientKey())!, "localhost", null, askingServer(
-        false,
+    var silent = askingConfig(false)!;
+    silent.clientAuthorities.clear();
+    var p = pairOf(certifiedClient(webStrangerClientPem(), webStrangerClientKey())!, "localhost", null, Arc.create(
+        silent,
     )!)!;
     Check.isTrue(!pumped(mut p), "refused, even when only requested")?;
     Check.isTrue(match (p.server.error()) {

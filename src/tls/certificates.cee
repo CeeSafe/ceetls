@@ -4,6 +4,31 @@
 /// The signature schemes ceetls verifies in a CertificateVerify, which a server asks a client's certificate for.
 const VERIFY_SCHEMES: [u16; 5] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806];
 
+/// Whether the certificate_authorities `list` of a CertificateRequest in `message` (RFC 8446 §4.2.4, RFC 5246
+/// §7.4.4) admit `chain`: as Go's client decides, when one of its certificates names one of them as its issuer. An
+/// empty list admits any chain. A malformed list is a decode_error, with a chain or without.
+fn authoritiesAdmit(chain: Slice<Vector<u8>>, message: Slice<u8>, list: borrow Cursor) -> Result<bool, TlsError> {
+    let decode = TlsError.Alert(AlertDescription.DecodeError);
+    var names = Cursor { at: list.at, end: list.end };
+    while (!names.finished()) {
+        let _ = names.vector(message, 2, 1, 65535) ?? { return Err(decode); };
+    }
+    if (list.finished()) {
+        return Ok(true);
+    }
+    for (der in chain) {
+        let cert = Certificate.parse(der.view()).ok() ?? { continue; };
+        var each = Cursor { at: list.at, end: list.end };
+        while (!each.finished()) {
+            let name = each.vector(message, 2, 1, 65535) ?? { return Err(decode); };
+            if (message[name.at..name.end] == cert.issuerDer()) {
+                return Ok(true);
+            }
+        }
+    }
+    return Ok(false);
+}
+
 /// The certificates (DER) of a Certificate message, appended to `chain`. The request context must be empty (a
 /// certificate in the handshake), and no entry may carry an extension, since neither side asks for any (§4.4.2).
 fn readCertificateList(message: Slice<u8>, chain: borrow mut Vector<Vector<u8>>) -> Result<void, TlsError> {

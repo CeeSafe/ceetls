@@ -390,7 +390,8 @@ fn handleClientHello12(
     writeSignature12(mut w, certified, scheme, signed.view(), s.entropy.replaying)?;
     w.close(skeAt, 3);
     if (s.certificateRequested) {
-        // CertificateRequest (RFC 5246 §7.4.4): ECDSA or RSA keys, the schemes the server verifies, any CA.
+        // CertificateRequest (RFC 5246 §7.4.4): ECDSA or RSA keys, the schemes the server verifies, and the client
+        // roots' subjects.
         memory(w.u8(HANDSHAKE_CERTIFICATE_REQUEST))?;
         let crAt = memory(w.open(3))?;
         let types = memory(w.open(1))?;
@@ -402,7 +403,9 @@ fn handleClientHello12(
             memory(w.u16(verified))?;
         }
         w.close(schemes, 2);
-        memory(w.u16(0))?;
+        let authorities = memory(w.open(2))?;
+        memory(w.put(c.clientAuthorities.view()))?;
+        w.close(authorities, 2);
         w.close(crAt, 3);
     }
     let doneAt = w.bytes.length;

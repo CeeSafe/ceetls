@@ -340,17 +340,24 @@ fn handleServerKeyExchange12(c: borrow mut ClientConnection, message: Slice<u8>)
     return Ok();
 }
 
-/// A CertificateRequest (RFC 5246 §7.4.4), read and answered with no certificate.
+/// A CertificateRequest (RFC 5246 §7.4.4): its schemes, and whether its certificate_authorities admit the configured
+/// chain.
 fn handleCertificateRequest12(c: borrow mut ClientConnection, message: Slice<u8>) -> Result<void, TlsError> {
     let decode = TlsError.Alert(AlertDescription.DecodeError);
     var r = Cursor.over(message);
     r.at = 4;
     let _ = r.vector(message, 1, 1, 255) ?? { return Err(decode); };
     var schemes = r.vector(message, 2, 2, 65534) ?? { return Err(decode); };
-    let _ = r.vector(message, 2, 0, 65535) ?? { return Err(decode); };
+    let names = r.vector(message, 2, 0, 65535) ?? { return Err(decode); };
     if (!r.finished() || schemes.remaining() % 2 != 0) {
         return Err(decode);
     }
+    let config = c.config.clone();
+    let admitted = match (borrow config.get().certificate) {
+        Some(k) => authoritiesAdmit(k.chain.view(), message, names)?,
+        null => authoritiesAdmit([], message, names)?,
+    };
+    c.authoritiesRefuse = !admitted;
     while (!schemes.finished()) {
         memory(c.requestedSchemes.push(schemes.u16(message) ?? { return Err(decode); }))?;
     }
@@ -367,8 +374,8 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
     }
     clientHash12(c, message)?;
     var flight = Writer.create();
-    // The client's Certificate when one was asked for: its chain when its key signs a scheme the server listed,
-    // else none.
+    // The client's Certificate when one was asked for: its chain when its key signs a scheme the server listed and
+    // the server's authorities name its issuer, else none.
     let config = c.config.clone();
     var scheme: u16 = 0;
     if (c.certificateRequested) {
@@ -377,7 +384,7 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
         let list = memory(flight.open(3))?;
         match (borrow config.get().certificate) {
             Some(k) => {
-                scheme = signingScheme12(k, c.requestedSchemes.view()) ?? 0;
+                scheme = if (c.authoritiesRefuse) 0 else signingScheme12(k, c.requestedSchemes.view()) ?? 0;
                 if (scheme != 0) {
                     for (der in k.chain.view()) {
                         let entry = memory(flight.open(3))?;

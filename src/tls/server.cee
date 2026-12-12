@@ -1175,7 +1175,8 @@ public struct ServerConnection {
         let eeEnd = flight.bytes.length;
         this.transcript.update(flight.bytes.view()[..eeEnd]);
 
-        // A CertificateRequest (§4.3.2), in a full handshake, listing the schemes the server verifies.
+        // A CertificateRequest (§4.3.2), in a full handshake, listing the schemes the server verifies and the
+        // authorities a client's chain must reach.
         if (!this.pskAccepted && c.clientAuth != CLIENT_AUTH_NONE) {
             this.certificateRequested = true;
             memory(flight.u8(HANDSHAKE_CERTIFICATE_REQUEST))?;
@@ -1196,6 +1197,15 @@ public struct ServerConnection {
             }
             flight.close(list, 2);
             flight.close(sa, 2);
+            // The client roots' subjects (§4.2.4), as Go lists its ClientCAs; none in the trace tests.
+            if (c.clientAuthorities.length > 0 && c.replayRequestSchemes.length == 0) {
+                memory(flight.u16(EXT_CERTIFICATE_AUTHORITIES))?;
+                let ca = memory(flight.open(2))?;
+                let names = memory(flight.open(2))?;
+                memory(flight.put(c.clientAuthorities.view()))?;
+                flight.close(names, 2);
+                flight.close(ca, 2);
+            }
             flight.close(crExts, 2);
             flight.close(crAt, 3);
             this.transcript.update(flight.bytes.view()[eeEnd..]);

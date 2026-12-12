@@ -203,6 +203,22 @@ fn tls12NoClientCertificate() -> Result<void, TestFailure> {
     return exchange(mut asked);
 }
 
+/// A certificate whose issuer the CertificateRequest's authorities leave out is not sent: the client goes on
+/// anonymously where one is only requested, and is refused where one is required.
+@test
+fn tls12ClientCertificateFromUnlistedIssuer() -> Result<void, TestFailure> {
+    let stranger = certifiedClient12(webStrangerClientPem(), webStrangerClientKey())!;
+    var asked = pairOf(stranger.clone(), "localhost", null, askingServer(false)!)!;
+    Check.isTrue(pumped(mut asked), "the handshake")?;
+    Check.equalU64(asked.server.version() as u64, 0x0303)?;
+    Check.isTrue(!asked.client.sentCertificate(), "no certificate")?;
+    Check.equalU64(asked.server.peerCertificates().length as u64, 0)?;
+    exchange(mut asked)?;
+    var refused = pairOf(stranger, "localhost", null, askingServer(true)!)!;
+    Check.isTrue(!pumped(mut refused), "refused")?;
+    return Check.isTrue(!refused.client.sentCertificate(), "no certificate sent");
+}
+
 /// Bytes for a replayed side's randomness: the same on every run, so that a recorded flight replays.
 fn replayEntropy12(tag: u8) -> Vector<u8> {
     var bytes = Vector<u8>.create();
