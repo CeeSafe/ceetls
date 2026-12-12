@@ -95,6 +95,40 @@ fn tls12Resumption() -> Result<void, TestFailure> {
     return Check.isTrue(second.client.takeSession().isSome(), "a new ticket");
 }
 
+/// A TLS 1.2 server that never agrees to the extended master secret, as an old stack (LibreSSL before 3.6): refused
+/// with handshake_failure while the client requires it (the default); taken with RFC 5246's master secret when the
+/// client does not, with the same key log on both sides, data both ways, and no session kept (RFC 7627 §5.3).
+@test
+fn tls12WithoutExtendedMasterSecret() -> Result<void, TestFailure> {
+    var s = ServerConfig.create(webServerPem().bytes(), webServerKey().bytes()).ok() ?? {
+        return Check.fail("the server's certificate");
+    };
+    s.replayWithoutEms = true;
+    s.setKeyLogging(true);
+    let server = Arc.create(s)!;
+    var refused = pairOf(Arc.create(client12("TLS_AES_128_GCM_SHA256")!)!, "localhost", null, server.clone())!;
+    Check.isTrue(!pumped(mut refused), "refused while required")?;
+    Check.isTrue(match (refused.client.error()) {
+        Some(TlsError.Alert(AlertDescription.HandshakeFailure)) => true,
+        _ => false,
+    }, "handshake_failure")?;
+
+    var c = client12("TLS_AES_128_GCM_SHA256")!;
+    c.setRequireExtendedMasterSecret(false);
+    c.setKeyLogging(true);
+    var p = pairOf(Arc.create(c)!, "localhost", null, server)!;
+    Check.isTrue(pumped(mut p), "taken when optional")?;
+    Check.equalU64(p.client.version() as u64, 0x0303)?;
+    var clientLog = Vector<u8>.create();
+    var serverLog = Vector<u8>.create();
+    p.client.takeKeyLog(mut clientLog)!;
+    p.server.takeKeyLog(mut serverLog)!;
+    Check.isTrue(clientLog.view().startsWith("CLIENT_RANDOM ".bytes()), "a CLIENT_RANDOM line")?;
+    Check.equalBytes(clientLog.view(), serverLog.view())?; // the same RFC 5246 master secret
+    exchange(mut p)?;
+    return Check.isTrue(p.client.takeSession().isNull(), "no session kept");
+}
+
 /// The ServerHello (as one record) that the server answers a TLS 1.2 ClientHello with: the downgrade sentinel at
 /// the end of its random.
 fn serverHello12() -> Result<Vector<u8>, AllocError> {

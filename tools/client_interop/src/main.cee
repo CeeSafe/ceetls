@@ -78,7 +78,12 @@ fn main() {
     let connections = (Process.argument(6) ?? "1").parseInt<u32>() ?? 1;
     let certificate = Process.argument(7) ?? "";
     let key = Process.argument(8) ?? "";
+    // "optional": a TLS 1.2 server without the extended master secret is taken (RFC 5246's master secret).
+    let ems = Process.argument(9) ?? "";
     var config = ClientConfig.create()!;
+    if (ems == "optional") {
+        config.setRequireExtendedMasterSecret(false);
+    }
     if (certificate.length > 0 && config.setCertificate(certificate.bytes(), key.bytes()).isErr()) {
         die("the client certificate");
     }

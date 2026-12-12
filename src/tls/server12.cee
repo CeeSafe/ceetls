@@ -155,7 +155,7 @@ fn handleClientHello12(
     if (!ch.extendedMasterSecret && c.requireEms) {
         return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
     }
-    s.ems12 = ch.extendedMasterSecret;
+    s.ems12 = ch.extendedMasterSecret && !c.replayWithoutEms;
     if (!ch.uncompressedPoints) {
         return Err(TlsError.Alert(AlertDescription.IllegalParameter));
     }

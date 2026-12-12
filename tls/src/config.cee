@@ -53,7 +53,10 @@ public struct TlsConfig {
 
     /// A client configuration that trusts nothing yet: add roots with `trustPem`, `trustSystem` or `trustMozilla`.
     public fn clientWithoutRoots() -> Result<TlsConfig, TlsError> {
-        let c = grown(ClientConfig.create())?;
+        var c = grown(ClientConfig.create())?;
+        // As tls's OpenSSL client: a TLS 1.2 server without the extended master secret is taken
+        // (`requireExtendedMasterSecret`).
+        c.setRequireExtendedMasterSecret(false);
         return Ok(TlsConfig {
             connecting: Some(grown(Arc.create(c))?),
             base: null,
@@ -253,13 +256,19 @@ public struct TlsConfig {
         return this.serve(next);
     }
 
-    /// For a server: whether a TLS 1.2 client must offer the extended master secret (RFC 7627). Off at first, as with
-    /// `tls`'s OpenSSL and Go's crypto/tls, so that clients which cannot send it (LibreSSL before 3.6: macOS's curl
-    /// and Python) connect; such a session uses RFC 5246's master secret and is never resumed (ADR 0003 §2.8,
-    /// amendment 1). On, they are refused with handshake_failure. `Config` for a client's configuration.
+    /// Whether a TLS 1.2 peer must use the extended master secret (RFC 7627). Off at first, on either side, as with
+    /// `tls`'s OpenSSL and Go's crypto/tls, so that peers which cannot (LibreSSL before 3.6: macOS's curl and
+    /// Python; old mail servers) connect; such a session uses RFC 5246's master secret and is never resumed (ADR 0003
+    /// §2.8, amendment 1). On, they are refused with handshake_failure.
     public fn requireExtendedMasterSecret(borrow mut this, on: bool) -> Result<void, TlsError> {
-        if (!this.isServer()) {
-            return Err(TlsError.Config);
+        match (borrow this.connecting) {
+            Some(c) => {
+                var next = grown(c.get().copy())?;
+                next.setRequireExtendedMasterSecret(on);
+                this.connecting = Some(grown(Arc.create(next))?);
+                return Ok();
+            }
+            null => {}
         }
         var next = grown(this.baseConfig().copy())?;
         next.setRequireExtendedMasterSecret(on);

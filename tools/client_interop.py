@@ -87,10 +87,10 @@ def read_exactly(stream, n):
 
 
 def run_client(ca, host="localhost", suites="", groups="", alpn="", connections=1, certificate="", key="",
-               address=None):
+               address=None, ems=""):
     """Runs the client: its exit status and the lines it reported."""
     process = subprocess.Popen([str(TOOL / "out" / "client_interop"), ca, host, suites, groups, alpn,
-                                str(connections), certificate, key], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                str(connections), certificate, key, ems], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE)
     sock = None
     pump = None
@@ -275,6 +275,16 @@ def main():
         options = subprocess.run([OPENSSL, "s_server", "-help"], capture_output=True, text=True)
         if "-no_ems" in options.stdout + options.stderr:
             refusals.insert(0, (["-no_ems"], "no extended master secret"))
+            # With the requirement off, the same server is taken with RFC 5246's master secret: data both ways, and
+            # the session is not resumed (RFC 7627 §5.3).
+            server = Server(work, "p256.pem", "p256.key", "-no_ems", version="-tls1_2")
+            try:
+                status, lines = run_client(ca, connections=2, ems="optional")
+                expect("TLS 1.2, no extended master secret taken when optional",
+                       status == 0 and len(lines) == 2 and all("version=1.2" in l and "received=yes" in l
+                                                               and "resumed=0" in l for l in lines))
+            finally:
+                server.stop()
         else:
             print("skipped: TLS 1.2, no extended master secret refused (this OpenSSL has no -no_ems)")
         for extra, name in refusals:

@@ -577,3 +577,22 @@ The owner, 2026-12-10, on the switch recommended here: "Yes, add the switch as r
   resume. By hand: macOS's LibreSSL curl gets 200 with it off and is refused with it on.
 - **Found on the way.** interop.sh's existing no-EMS check exited the script under `set -e` (s_client's failure
   is the substitution's status), unseen because CI's OpenSSL 3.0 skips it; it now takes the status.
+- **2026-12-12: the client side.** The client's requirement now has a switch too:
+  `ClientConfig.setRequireExtendedMasterSecret(on)`, **on by default**, so the core keeps §2.8 as it was.
+  - **Why.** Moving mailserver from CeeSafeLibs' `tls` to `ceetls_tls` (ADR 0007), its outbound SMTP did not get
+    TLS from a mail server on LibreSSL 2.8.3 (macOS's Python, in its conformance suite's fake MX). That server has
+    no extended master secret. OpenSSL's client takes such a server, and so does Go's. ceetls refused it: an
+    opportunistic delivery fell back to plaintext, and an MTA-STS or DANE delivery failed. A mail server delivers to
+    whatever MX a domain has, old stacks included.
+  - **Off,** a TLS 1.2 server without it is taken with RFC 5246 §8.1's master secret. The session is never kept
+    (its ticket is dropped), and a resumption whose ServerHello lacks it is refused with handshake_failure (RFC 7627
+    §5.3). The client offers the extension either way.
+  - **`ceetls_tls`** (ADR 0007) turns it off for its clients, as `tls`'s OpenSSL client takes such servers, and its
+    `requireExtendedMasterSecret` now applies to clients too. `ceetls_web` is unchanged.
+  - **Tests.**
+    - The core's `tls12WithoutExtendedMasterSecret`, against a server that never agrees (a test-only
+      `replayWithoutEms`): refused by default; taken when optional, with the same key log on both sides, data both
+      ways and no session kept.
+    - `tools/client_interop.py`: against OpenSSL's `s_server -no_ems`, two connections with data and no
+      resumption. It is skipped where OpenSSL lacks `-no_ems`, as CI's 3.0 does; the unit test covers CI.
+    - By hand: `ceetls_tls` over STARTTLS to the LibreSSL fake MX.
