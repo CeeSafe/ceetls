@@ -341,3 +341,5 @@ About 2½ weeks.
   The same trial found that ceetls refuses an EC key with explicit curve parameters, which LibreSSL 2.8.3's
   `openssl req -newkey ec` writes. That refusal stays, as in Go's crypto/x509 (RFC 5480 asks for a named curve); a
   test that makes keys that way needs `-pkeyopt ec_param_enc:named_curve`.
+- 2026-12-12: `ceetls_web`'s client takes a TLS 1.2 server without the extended master secret too, as web_tls's
+  OpenSSL client did (ADR 0003 §7, the second 2026-12-12 entry).

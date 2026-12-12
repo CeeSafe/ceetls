@@ -135,6 +135,9 @@ fn bad_configurations() -> Result<void, TestFailure> {
         _ => false,
     };
     Check.isTrue(noTrust, "no root in the PEM")?;
+    // A client's extended master secret: off at first (web_tls's OpenSSL client), and either way before it is used.
+    setupDone(c.setRequireExtendedMasterSecret(true))?;
+    setupDone(c.setRequireExtendedMasterSecret(false))?;
     let notServer = match (TlsAcceptor.create(c)) {
         Err(_) => true,
         Ok(_) => false,

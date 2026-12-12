@@ -596,3 +596,13 @@ The owner, 2026-12-10, on the switch recommended here: "Yes, add the switch as r
     - `tools/client_interop.py`: against OpenSSL's `s_server -no_ems`, two connections with data and no
       resumption. It is skipped where OpenSSL lacks `-no_ems`, as CI's 3.0 does; the unit test covers CI.
     - By hand: `ceetls_tls` over STARTTLS to the LibreSSL fake MX.
+- **2026-12-12: `ceetls_web`'s client too.** `TlsConfig.client()` turns the requirement off, as `ceetls_tls` does,
+  and `setRequireExtendedMasterSecret` now applies to a client's configuration as well (before connections share
+  it). web_tls's OpenSSL client takes such servers, so the earlier entry's "`ceetls_web` is unchanged" left a gap
+  for every program moved from web_tls.
+  - **Found by** moving iMurshisoft's api, whose ZATCA and mail clients are web_client over `ceetls_web`. Its
+    HTTPS path reached `tls-v1-2.badssl.com:1012` (TLS 1.2, no extended master secret) only after this change;
+    curl and OpenSSL reach it.
+  - **Tests.** `ceetls_web`'s `bad_configurations` sets it both ways on a client. The core's
+    `tls12WithoutExtendedMasterSecret` covers the handshake. By hand, api's client path: the TLS 1.2 site and
+    example.com reached; expired, self-signed, wrong-host and untrusted-root certificates refused.

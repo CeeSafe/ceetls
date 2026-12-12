@@ -48,9 +48,11 @@ public struct TlsConfig {
         return Ok(TlsConfig { serving: Some(serving), connecting: null, keyLog: Vector<u8>.create() });
     }
 
-    /// A client configuration that trusts nothing yet: add `trustPem` or `trustSystem`.
+    /// A client configuration that trusts nothing yet: add `trustPem` or `trustSystem`. It takes a TLS 1.2 server
+    /// without the extended master secret, as web_tls's OpenSSL client does (`setRequireExtendedMasterSecret`).
     public fn client() -> Result<TlsConfig, TlsSetupError> {
-        let config = memory(ClientConfig.create())?;
+        var config = memory(ClientConfig.create())?;
+        config.setRequireExtendedMasterSecret(false);
         return Ok(TlsConfig { serving: null, connecting: memory(Arc.create(config))?, keyLog: Vector<u8>.create() });
     }
 
@@ -247,14 +249,19 @@ public struct TlsConfig {
         return Ok();
     }
 
-    /// A server's: whether a TLS 1.2 client must offer the extended master secret (RFC 7627). On at first, and
-    /// unlike OpenSSL, which takes such clients: one without it is refused with handshake_failure. Off, it connects
-    /// with RFC 5246's master secret and is never resumed (ADR 0003 §2.8, amendment 1); for clients that cannot send
-    /// it, such as LibreSSL before 3.6 (macOS's curl and Python). `Internal` on a client's configuration. Not in
-    /// web_tls.
+    /// Whether the other end of TLS 1.2 must agree to the extended master secret (RFC 7627). Off, it connects with
+    /// RFC 5246's master secret and is never resumed (ADR 0003 §2.8, amendment 1 and its client side).
+    /// - A server's: on at first, unlike OpenSSL, which takes such clients: one that does not offer it is refused
+    ///   with handshake_failure. Off for clients that cannot send it, such as LibreSSL before 3.6 (macOS's curl and
+    ///   Python).
+    /// - A client's: off at first, as web_tls's OpenSSL client, so that a server without it (LibreSSL before 3.6,
+    ///   older appliances and mail servers) is reached. On, such a server is refused with handshake_failure.
+    /// Not in web_tls. A client's must be set before connections share the configuration (`Internal` after).
     public fn setRequireExtendedMasterSecret(borrow mut this, on: bool) -> Result<void, TlsSetupError> {
         if (this.serving.isNull()) {
-            return Err(TlsSetupError.Internal);
+            let c = this.clientToChange()?;
+            c.setRequireExtendedMasterSecret(on);
+            return Ok();
         }
         let m = this.serverLock()?;
         while (true) {
