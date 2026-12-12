@@ -298,6 +298,23 @@ public struct PrivateKey {
         }
     }
 
+    /// The SubjectPublicKeyInfo DER of every kind, Ed25519's too (RFC 8410 §4): what a certificate carries, and what
+    /// `issueCertificate` takes.
+    public fn publicKeyInfo(borrow this, out: borrow mut Vector<u8>) -> Result<void, KeyError> {
+        this.publicKey(out)?;
+        match (this.kind) {
+            KeyKind.Ed25519 => {
+                let spki = grown(spkiOf(KeyKind.Ed25519, out.view()))?;
+                return replaced(out, spki.view());
+            }
+            _ => { return Ok(); }
+        }
+    }
+
+    /// Appends the key as PEM, PKCS #8 (`PRIVATE KEY`), as `openssl genpkey` writes it; `fromPem` reads it back.
+    public fn appendPem(borrow this, out: borrow mut Vector<u8>) -> Result<void, KeyError> =>
+        grown(Pem.append(out, "PRIVATE KEY", this.bytes.view()));
+
     /// Signs `data`: RSA PKCS #1 v1.5 over its SHA-256; ECDSA over its SHA-256 (P-256) or SHA-384 (P-384), as a DER
     /// ECDSA-Sig-Value; or Ed25519 over `data` itself (DKIM's ed25519-sha256 passes the SHA-256 hash, RFC 8463).
     public fn sign(borrow this, data: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, KeyError> {

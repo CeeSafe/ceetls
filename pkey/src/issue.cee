@@ -1,0 +1,179 @@
+// Certificates a CA signs with a PrivateKey (ADR 0008): what `openssl x509 -req -CA ca.pem -CAkey ca.key` does for a
+// key's certificate, without OpenSSL. ceetls's CertificateWriter writes the fields; the CA's key signs them here,
+// whatever its kind.
+
+import ceetls;
+
+/// Why a certificate was not issued.
+@derive(Equal)
+public enum IssueError {
+    /// The CA's certificate is not a certificate ceetls reads, or it cannot sign others (CertificateWriter.canIssue).
+    BadIssuer,
+    /// The CA's key is not the key of the CA's certificate.
+    KeyMismatch,
+    /// The subject's key is not a SubjectPublicKeyInfo.
+    BadSubjectKey,
+    /// The common name is empty, over 64 bytes or has control characters; for ServerAuth, it is not a DNS name.
+    BadName,
+    /// The serial is not 1 to 20 bytes, or is zero.
+    BadSerial,
+    /// The validity does not run forwards, from 1950 to 9999.
+    BadValidity,
+    /// The CA's key could not sign.
+    Failed,
+    OutOfMemory,
+}
+
+/// 1950-01-01T00:00:00Z and 9999-12-31T23:59:59Z, in seconds since 1970: what RFC 5280's times can say.
+const EARLIEST: i64 = -631152000;
+const LATEST: i64 = 253402300799;
+
+fn issued<T>(r: Result<T, AllocError>) -> Result<T, IssueError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(IssueError.OutOfMemory),
+};
+
+fn signedBy<T>(r: Result<T, KeyError>) -> Result<T, IssueError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(KeyError.OutOfMemory) => Err(IssueError.OutOfMemory),
+    Err(_) => Err(IssueError.Failed),
+};
+
+/// The signature's AlgorithmIdentifier for a key of `kind`, as `PrivateKey.sign` signs: sha256WithRSAEncryption
+/// (NULL parameters, RFC 4055 §5), ecdsa-with-SHA256 or -SHA384 (no parameters, RFC 5758 §3.2), or id-Ed25519
+/// (RFC 8410 §3).
+fn signatureAlgorithmOf(kind: KeyKind) -> Slice<static, u8> => match (kind) {
+    KeyKind.Rsa => SHA256_WITH_RSA[..],
+    KeyKind.EcP256 => ECDSA_WITH_SHA256[..],
+    KeyKind.EcP384 => ECDSA_WITH_SHA384[..],
+    KeyKind.Ed25519 => ED25519_SIGNATURE[..],
+};
+
+static SHA256_WITH_RSA: [u8; 15] = [
+    0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00,
+];
+static ECDSA_WITH_SHA256: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+static ECDSA_WITH_SHA384: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+static ED25519_SIGNATURE: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
+
+/// Whether `name` is a DNS name a server's certificate can carry: dot-separated labels of letters, digits and `-`,
+/// each 1 to 63 bytes, not starting or ending with `-`; the first label may be `*`.
+fn isDnsName(name: Slice<u8>) -> bool {
+    var start: usize = 0;
+    var first = true;
+    while (start <= name.length) {
+        var end = start;
+        while (end < name.length && name[end] != '.') {
+            end += 1;
+        }
+        let label = name[start..end];
+        if (label.length == 0 || label.length > 63) {
+            return false;
+        }
+        let wildcard = first && label.length == 1 && label[0] == '*';
+        if (!wildcard) {
+            if (label[0] == '-' || label[label.length - 1] == '-') {
+                return false;
+            }
+            for (c in label) {
+                let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+                if (!ok) {
+                    return false;
+                }
+            }
+        }
+        first = false;
+        start = end + 1;
+    }
+    return true;
+}
+
+/// Issues a certificate for the key `subjectKeyInfo` (a SubjectPublicKeyInfo's DER, as `PrivateKey.publicKeyInfo`
+/// gives it) naming `commonName`, signed by the CA whose certificate is `issuerCertificate` (DER) and whose key is
+/// `issuerKey`, and appends its DER to `out`. `serial` is big-endian, 1 to 20 bytes and not zero: 16 random bytes
+/// with the top bit clear, as RFC 5280 §4.1.2.2 advises, serve. The certificate is valid from `notBefore` to
+/// `notAfter` (seconds since 1970) and, by `usage`, a server's or a client's; its extensions are
+/// CertificateWriter.toBeSigned's.
+public fn issueCertificate(
+    subjectKeyInfo: Slice<u8>,
+    commonName: StringView,
+    serial: Slice<u8>,
+    notBefore: i64,
+    notAfter: i64,
+    usage: ExtendedKeyUsage,
+    issuerCertificate: Slice<u8>,
+    issuerKey: borrow PrivateKey,
+    out: borrow mut Vector<u8>,
+) -> Result<void, IssueError> {
+    let name = commonName.bytes();
+    if (name.length == 0 || name.length > 64) {
+        return Err(IssueError.BadName);
+    }
+    for (c in name) {
+        if (c < 0x20 || c == 0x7f) {
+            return Err(IssueError.BadName);
+        }
+    }
+    match (usage) {
+        ExtendedKeyUsage.ServerAuth => {
+            if (!isDnsName(name)) {
+                return Err(IssueError.BadName);
+            }
+        }
+        ExtendedKeyUsage.ClientAuth => {}
+    }
+    var nonZero = false;
+    for (b in serial) {
+        nonZero = nonZero || b != 0;
+    }
+    if (serial.length == 0 || serial.length > 20 || !nonZero) {
+        return Err(IssueError.BadSerial);
+    }
+    if (notBefore < EARLIEST || notAfter > LATEST || notAfter <= notBefore) {
+        return Err(IssueError.BadValidity);
+    }
+    if (!isPublicKeyInfo(subjectKeyInfo)) {
+        return Err(IssueError.BadSubjectKey);
+    }
+    let issuer = match (Certificate.parse(issuerCertificate)) {
+        Ok(c) => c,
+        Err(CertificateError.OutOfMemory) => { return Err(IssueError.OutOfMemory); }
+        Err(_) => { return Err(IssueError.BadIssuer); }
+    };
+    if (!CertificateWriter.canIssue(borrow issuer)) {
+        return Err(IssueError.BadIssuer);
+    }
+    var issuerKeyInfo = Vector<u8>.create();
+    signedBy(issuerKey.publicKeyInfo(mut issuerKeyInfo))?;
+    if (issuerKeyInfo.view() != issuer.publicKeyInfo()) {
+        return Err(IssueError.KeyMismatch);
+    }
+    let algorithm = signatureAlgorithmOf(issuerKey.keyKind());
+    let tbs = issued(
+        CertificateWriter.toBeSigned(
+            borrow issuer,
+            subjectKeyInfo,
+            commonName,
+            serial,
+            notBefore,
+            notAfter,
+            usage,
+            algorithm,
+        ),
+    )?;
+    var signature = Vector<u8>.create();
+    signedBy(issuerKey.sign(tbs.view(), mut signature))?;
+    let certificate = issued(CertificateWriter.signed(tbs.view(), algorithm, signature.view()))?;
+    return issued(out.extend(certificate.view()));
+}
+
+/// Whether `spki` is a SEQUENCE of an AlgorithmIdentifier SEQUENCE and a BIT STRING of whole bytes, and nothing more.
+fn isPublicKeyInfo(spki: Slice<u8>) -> bool {
+    let top = expectTlv(spki, 0, spki.length, TAG_SEQUENCE) ?? { return false; };
+    if (top.end != spki.length) {
+        return false;
+    }
+    let algorithm = expectTlv(spki, top.start, top.end, TAG_SEQUENCE) ?? { return false; };
+    let bits = expectTlv(spki, algorithm.end, top.end, TAG_BIT_STRING) ?? { return false; };
+    return bits.end == top.end && bits.end - bits.start >= 2 && spki[bits.start] == 0;
+}
