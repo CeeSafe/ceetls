@@ -17,9 +17,12 @@ gen_leaf() { # file common-name subjectAltName ca [extendedKeyUsage]
 
 gen_ca ca "CeeSafeLibs Test CA"
 gen_ca otherca "Unrelated Test CA"
+# The test CA's name with another key: a client of ca sends its certificate to a server that lists it, which then
+# refuses the signature.
+gen_ca impostorca "CeeSafeLibs Test CA"
 gen_leaf localhost localhost "DNS:localhost,IP:127.0.0.1" ca
 gen_leaf a a.test "DNS:a.test" ca
 gen_leaf b b.test "DNS:b.test" ca
 gen_leaf wild "*.wild.test" "DNS:*.wild.test" ca
 gen_leaf client "test client" "DNS:client.test" ca clientAuth
-rm -f ./*.srl ca.key otherca.key
+rm -f ./*.srl ca.key otherca.key impostorca.key

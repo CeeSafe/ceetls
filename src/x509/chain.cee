@@ -77,6 +77,9 @@ public struct TrustStore {
     /// How many anchors there are.
     public fn length(borrow this) -> usize => this.roots.length;
 
+    /// The subject (DER) of the anchor at `index`, in the order they were added.
+    public fn subjectAt(borrow this, index: usize) -> Slice<u8> => this.roots[index].subjectDer();
+
     /// A copy, with the same anchors.
     public fn copy(borrow this) -> Result<TrustStore, CertificateError> {
         var out = TrustStore.create();

@@ -473,6 +473,9 @@ public struct ClientConnection {
     certificateRequested: bool;
     requestedSchemes: Vector<u16>; // the CertificateRequest's signature_algorithms
     certificateSent: bool;
+    /// Whether the CertificateRequest's certificate_authorities leave out the configured chain's issuers: it is not
+    /// sent, and the client answers with no certificate, as Go's does.
+    authoritiesRefuse: bool;
     chosenAlpn: Vector<u8>;
     peerChain: Vector<Vector<u8>>;
     sessions: Vector<TlsSession>; // the tickets received
@@ -593,6 +596,7 @@ public struct ClientConnection {
             certificateRequested: false,
             requestedSchemes: Vector<u16>.create(),
             certificateSent: false,
+            authoritiesRefuse: false,
             chosenAlpn: Vector<u8>.create(),
             peerChain: Vector<Vector<u8>>.create(),
             sessions: Vector<TlsSession>.create(),
@@ -1848,6 +1852,17 @@ public struct ClientConnection {
                 while (!list.finished()) {
                     memory(this.requestedSchemes.push(list.u16(message) ?? { return Err(decode); }))?;
                 }
+            } else if (kind == EXT_CERTIFICATE_AUTHORITIES) {
+                let names = body.vector(message, 2, 3, 65535) ?? { return Err(decode); };
+                if (!body.finished()) {
+                    return Err(decode);
+                }
+                let config = this.config.clone();
+                let admitted = match (borrow config.get().certificate) {
+                    Some(k) => authoritiesAdmit(k.chain.view(), message, names)?,
+                    null => authoritiesAdmit([], message, names)?,
+                };
+                this.authoritiesRefuse = !admitted;
             }
         }
         if (!schemes) {
@@ -1916,10 +1931,10 @@ public struct ClientConnection {
         this.writing = RecordProtection.create(this.suite, this.clientHandshakeSecret.view());
         var flight = Writer.create();
         if (this.certificateRequested) {
-            // The certificate, when the client has one whose scheme the server takes; else none (§4.4.2).
+            // The certificate, when the client has one whose scheme and issuer the server takes; else none (§4.4.2).
             let config = this.config.clone();
             match (borrow config.get().certificate) {
-                Some(k) => {
+                Some(k) if (!this.authoritiesRefuse) => {
                     match (signingScheme(k, this.requestedSchemes.view())) {
                         Some(scheme) => {
                             writeCertificateMessage(mut flight, mut this.transcript, k.chain.view())?;
@@ -1936,7 +1951,7 @@ public struct ClientConnection {
                         null => {}
                     }
                 }
-                null => {}
+                _ => {}
             }
             if (!this.certificateSent) {
                 let none: Slice<Vector<u8>> = [];

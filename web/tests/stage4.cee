@@ -293,8 +293,9 @@ async fn client_certificates() -> Result<void, TestFailure> {
     Check.isTrue(good.clientNames.length == 0, "it has no SAN")?;
     let none = await connectOnce(required, anonymous, "localhost", null)?;
     Check.isTrue(isTls(none.server, TlsReason.Handshake) && !none.echoed, "required: none fails")?;
+    // A certificate from a CA the server does not list is not sent (as Go's client): the client has none to give.
     let stranger = await connectOnce(required, untrusted, "localhost", null)?;
-    Check.isTrue(isTls(stranger.server, TlsReason.Certificate) && !stranger.echoed, "required: untrusted fails")?;
+    Check.isTrue(isTls(stranger.server, TlsReason.Handshake) && !stranger.echoed, "required: untrusted fails")?;
 
     var optional = serverConfig()?;
     setupDone(optional.requestClientCertificates(caPem().bytes()))?;
@@ -302,8 +303,8 @@ async fn client_certificates() -> Result<void, TestFailure> {
     Check.isTrue(ok(free) && free.clientSubject.length == 0, "optional: none is let in, with no identity")?;
     let known = await connectOnce(optional, withCert, "localhost", null)?;
     Check.isTrue(ok(known) && same(known.clientSubject.view(), "CN=test client"), "optional: identified")?;
-    let refused = await connectOnce(optional, untrusted, "localhost", null)?;
-    Check.isTrue(isTls(refused.server, TlsReason.Certificate) && !refused.echoed, "optional: untrusted still fails")?;
+    let withheld = await connectOnce(optional, untrusted, "localhost", null)?;
+    Check.isTrue(ok(withheld) && withheld.clientSubject.length == 0, "optional: untrusted is withheld, anonymous")?;
     return Ok();
 }
 
