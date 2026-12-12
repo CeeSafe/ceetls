@@ -320,3 +320,8 @@ About 2½ weeks.
     `tls/tests/fixtures`), which gets a ServerHello by default and a handshake_failure alert when the extended
     master secret is required. The others cover the suite and its name, and a refused client's reported
     certificate and subject.
+- 2026-12-12: nats-ceesafe-92 asks for the other side of the same report: a route, gateway or leaf node that dials
+  and refuses the server's certificate names it in its log, as nats-server does. `TlsStream.connectWithinReporting`
+  is `connectWithin` that, when the handshake fails, hands back the certificates the server presented, unverified
+  (the core's `ClientConnection.peerCertificates()` already keeps them). Both reporting handshakes share one copy
+  (`keepPresented`). **Test:** `ceetls_tls` adds 1, a client trusting another CA, which gets the server's leaf back.

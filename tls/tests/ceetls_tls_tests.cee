@@ -400,6 +400,78 @@ fn refusedClientsCertificatesAreReported() -> Result<void, TestFailure> {
     return Check.equalU64(taken.presented.length as u64, 0);
 }
 
+/// Connects once with `connectWithinReporting`; `seen` is how the client's handshake ended and what the server sent.
+async fn connectReportingScenario(
+    server: borrow TlsConfig,
+    client: borrow TlsConfig,
+    seen: borrow mut Accepted,
+) -> Result<void, TlsError> {
+    let listener = listen();
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            let tcp = await acceptTcp(listener)?;
+            let _ = await TlsStream.acceptWithin(tcp, server, 5000);
+            return Ok();
+        });
+        s.spawn(async () => {
+            let tcp = await connectTcp(port)?;
+            var presented = Vector<Vector<u8>>.create();
+            var suite: u16 = 0;
+            let result: Result<void, TlsError> = match (await TlsStream.connectWithinReporting(
+                tcp,
+                client,
+                "localhost",
+                5000,
+                mut presented,
+            )) {
+                Ok(tls) => {
+                    suite = tls.cipherSuite();
+                    var t = tls;
+                    match (await t.shutdown()) {
+                        Ok() => Ok(),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            seen = Accepted { result: result, suite: suite, presented: presented };
+            return Ok();
+        });
+    })?;
+    return Ok();
+}
+
+fn connectReporting(server: borrow TlsConfig, client: borrow TlsConfig) -> Accepted {
+    var seen = Accepted { result: Err(TlsError.Closed), suite: 0, presented: Vector<Vector<u8>>.create() };
+    match (Async.run(connectReportingScenario(server, client, mut seen))) {
+        Ok() => {}
+        Err(e) => { seen.result = Err(e); }
+    }
+    return seen;
+}
+
+/// A client trusting another CA refuses the server, and reports the certificate the server presented; a server it
+/// takes leaves the list empty.
+@test
+fn refusedServersCertificatesAreReported() -> Result<void, TestFailure> {
+    var client = TlsConfig.clientWithoutRoots()!;
+    let other = fixture("otherca.pem");
+    client.trustPem(other.view())!;
+    let refused = connectReporting(serverConfig("localhost"), client);
+    Check.isTrue(isVerifyError(borrow refused.result), "refused by verification")?;
+    Check.equalU64(refused.presented.length as u64, 1)?;
+    var leaf = Vector<u8>.create();
+    TlsCertificates.der(fixture("localhost.pem").view(), mut leaf)!;
+    Check.equalBytes(refused.presented[0].view(), leaf.view())?;
+    let taken = connectReporting(serverConfig("localhost"), testClient());
+    Check.isTrue(taken.result.isOk(), "taken")?;
+    return Check.equalU64(taken.presented.length as u64, 0);
+}
+
 /// Sends `hello` (a ClientHello record) to a server and keeps the first bytes of its answer in `answer`.
 async fn helloScenario(
     server: borrow TlsConfig,
