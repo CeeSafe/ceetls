@@ -40,9 +40,9 @@ public enum TlsError {
     PeerCertificate(ChainError),
     /// The connection is closed: by an error before, or by `close`.
     Closed,
-    /// A server's first record was none a TLS peer sends: a content type TLS lacks, or a version other than 3.x (a
-    /// plaintext protocol, an SSL 2 hello). No alert was sent, as Go's and OpenSSL's servers send none to what does
-    /// not speak TLS.
+    /// The peer's first record was none a TLS peer sends: a content type TLS lacks, or a version other than 3.x (a
+    /// plaintext protocol, an SSL 2 hello). No alert was sent, as Go's and OpenSSL's send none to what does not speak
+    /// TLS, on either side.
     NotTls,
 }
 
