@@ -213,6 +213,9 @@ public struct ServerConfig {
     tls12: bool;
     /// Whether a TLS 1.2 client must offer the extended master secret (ADR 0003 §2.8, amendment 1).
     requireEms: bool;
+    /// The tests: a server that never agrees to the extended master secret, as an old TLS 1.2 stack (LibreSSL before
+    /// 3.6), so that the client's RFC 5246 master secret is tried against it.
+    replayWithoutEms: bool;
     /// QUIC's 0-RTT: the tickets whose early data was taken, shared with the configuration's copies; null when off.
     earlyData: Arc<Mutex<EarlyDataRecord>>?;
 
@@ -347,6 +350,7 @@ public struct ServerConfig {
             replayRequestSchemes: Vector<u16>.create(),
             tls12: true,
             requireEms: true,
+            replayWithoutEms: false,
             earlyData: null,
         });
     }
@@ -458,6 +462,7 @@ public struct ServerConfig {
             replayRequestSchemes: copyU16(this.replayRequestSchemes.view())?,
             tls12: this.tls12,
             requireEms: this.requireEms,
+            replayWithoutEms: this.replayWithoutEms,
             earlyData: match (borrow this.earlyData) {
                 Some(record) => Some(record.clone()),
                 null => null,

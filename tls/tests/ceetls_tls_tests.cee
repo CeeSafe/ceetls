@@ -619,6 +619,7 @@ fn clientWithoutExtendedMasterSecretIsTaken() -> Result<void, TestFailure> {
     Check.isTrue(refused.length >= 6, "an alert")?;
     Check.equalU64(refused[0] as u64, 21)?; // an alert record
     Check.equalU64(refused[6] as u64, 40)?; // handshake_failure
+    // A client's configuration takes the setting too (off at first, as tls's OpenSSL client).
     var client = testClient();
-    return Check.isTrue(client.requireExtendedMasterSecret(true).isErr(), "a client's configuration");
+    return Check.isTrue(client.requireExtendedMasterSecret(true).isOk(), "a client's configuration");
 }

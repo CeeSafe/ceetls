@@ -335,3 +335,9 @@ About 2½ weeks.
   **Tests:** the core's `clientSendsNothingToWhatIsNotTls` (INFO, an HTTP answer, a content type TLS lacks,
   SSL 2's version; an empty ServerHello keeps decode_error). `ceetls_tls`'s `plaintextServerHearsNothingMore` (a
   server answering INFO hears nothing more, and the connect fails with `Handshake(0)`).
+- 2026-12-12: `ceetls_tls`'s client takes a TLS 1.2 server without the extended master secret, as `tls`'s OpenSSL
+  client did (ADR 0003 §7, 2026-12-12); `requireExtendedMasterSecret(true)` refuses it again. Found by a trial move of
+  mailserver: outbound STARTTLS to a LibreSSL 2.8.3 MX failed, so opportunistic delivery went out in plaintext.
+  The same trial found that ceetls refuses an EC key with explicit curve parameters, which LibreSSL 2.8.3's
+  `openssl req -newkey ec` writes. That refusal stays, as in Go's crypto/x509 (RFC 5480 asks for a named curve); a
+  test that makes keys that way needs `-pkeyopt ec_param_enc:named_curve`.

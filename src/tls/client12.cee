@@ -153,9 +153,11 @@ fn handleServerHello12(c: borrow mut ClientConnection, message: Slice<u8>) -> Re
             }
         }
     }
-    if (!ems) {
-        return Err(TlsError.Alert(AlertDescription.HandshakeFailure)); // RFC 7627 §5.3
+    // RFC 7627 §5.3: without it, refused unless the configuration allows it. A resumption needs it either way, below.
+    if (!ems && cfg.requireEms) {
+        return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
     }
+    c.ems12 = ems;
 
     // A resumption: the server echoed the session ID sent with a TLS 1.2 ticket (RFC 5077 §3.4).
     let sessionEcho = message[echo.at..echo.end];
@@ -165,6 +167,10 @@ fn handleServerHello12(c: borrow mut ClientConnection, message: Slice<u8>) -> Re
             Some(s) => {
                 if (s.tls12Suite == 0 || s.tls12Suite != code) {
                     return Err(illegal);
+                }
+                // Every kept session used the extended master secret: a resumption without it is refused.
+                if (!ems) {
+                    return Err(TlsError.Alert(AlertDescription.HandshakeFailure));
                 }
                 c.master12[..].copyFrom(s.psk.view());
                 resumed = true;
@@ -450,7 +456,12 @@ fn handleServerHelloDone12(c: borrow mut ClientConnection, message: Slice<u8>) -
     flight.close(at, 3);
     clientHash12(c, flight.bytes.view())?;
     let sessionHash = c.transcript.current();
-    c.master12 = masterSecret12(c.sha384, shared.view(), sessionHash.view());
+    c.master12 = if (c.ems12) {
+        masterSecret12(c.sha384, shared.view(), sessionHash.view())
+    } else {
+        let (client, server) = (c.clientRandom, c.serverRandom);
+        legacyMasterSecret12(c.sha384, shared.view(), client[..], server[..])
+    };
     let wipe = shared.viewMut();
     Secret.wipe(mut wipe);
     if (c.config.get().keyLogging) {
@@ -522,7 +533,8 @@ fn handleTicket12(c: borrow mut ClientConnection, message: Slice<u8>) -> Result<
     }
     clientHash12(c, message)?;
     c.ticketDue12 = false;
-    if (ticket.finished() || c.sessions.length == CLIENT_SESSIONS_MAX) {
+    // A session without the extended master secret is never resumed (RFC 7627 §5.3), so its ticket is not kept.
+    if (ticket.finished() || !c.ems12 || c.sessions.length == CLIENT_SESSIONS_MAX) {
         return Ok();
     }
     let config = c.config.clone();
