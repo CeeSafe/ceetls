@@ -340,4 +340,50 @@ public struct Pem {
         into: borrow mut Vector<Vector<u8>>,
     ) -> Result<bool, AllocError> =>
         pemBlocks(pem, label, into);
+
+    /// Appends `der` as a PEM block labelled `label`, in lines of 64 characters, each ending in a line feed, as
+    /// OpenSSL writes them. The base64 characters are found without branches or tables on the bytes' values, so
+    /// private keys may pass through.
+    public fn append(out: borrow mut Vector<u8>, label: StringView, der: Slice<u8>) -> Result<void, AllocError> {
+        out.extend("-----BEGIN ".bytes())?;
+        out.extend(label.bytes())?;
+        out.extend("-----\n".bytes())?;
+        var column: usize = 0;
+        var i: usize = 0;
+        while (i < der.length) {
+            let left = der.length - i;
+            let b0 = der[i] as u32;
+            let b1: u32 = if (left > 1) der[i + 1] as u32 else 0;
+            let b2: u32 = if (left > 2) der[i + 2] as u32 else 0;
+            let n = b0 << 16 | b1 << 8 | b2;
+            out.push(base64Char(n >> 18 & 63))?;
+            out.push(base64Char(n >> 12 & 63))?;
+            out.push(if (left > 1) base64Char(n >> 6 & 63) else '=')?;
+            out.push(if (left > 2) base64Char(n & 63) else '=')?;
+            i += if (left > 3) 3 else left;
+            column += 4;
+            if (column == 64) {
+                out.push('\n')?;
+                column = 0;
+            }
+        }
+        if (column != 0) {
+            out.push('\n')?;
+        }
+        out.extend("-----END ".bytes())?;
+        out.extend(label.bytes())?;
+        out.extend("-----\n".bytes())?;
+        return Ok();
+    }
+}
+
+/// The base64 character of the 6-bit value `v`, without a branch or table on `v`.
+fn base64Char(v: u32) -> u8 {
+    // 'A' + v for 0-25, 'a' - 26 + v for 26-51, '0' - 52 + v for 52-61, '+' for 62, '/' for 63.
+    var c = v + 65;
+    c += rangeMask(v, 26, 63) & 6;
+    c -= rangeMask(v, 52, 63) & 75;
+    c -= rangeMask(v, 62, 62) & 15;
+    c -= rangeMask(v, 63, 63) & 12;
+    return truncate<u8>(c);
 }

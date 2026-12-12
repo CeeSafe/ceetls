@@ -56,3 +56,28 @@ fn certificateTimesCrossTheCenturies() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+@test
+fn pemAppendRoundTrips() -> Result<void, TestFailure> {
+    // Every byte value, at each of the three positions in a group, and each length's padding.
+    var bytes = Vector<u8>.create();
+    for (i in 0..256) {
+        bytes.push(truncate<u8>(i))!;
+    }
+    for (length in [0usize, 1, 2, 3, 47, 48, 49, 256]) {
+        for (shift in [0usize, 1, 2]) {
+            let from: usize = if (length + shift <= 256) shift else 0;
+            var pem = Vector<u8>.create();
+            Pem.append(mut pem, "TEST", bytes.view()[from..from + length])!;
+            var blocks = Vector<Vector<u8>>.create();
+            Check.isTrue(Pem.blocks(pem.view(), "TEST", mut blocks)!, "it decodes")?;
+            Check.isTrue(blocks.length == 1 && blocks[0].view() == bytes.view()[from..from + length], "the bytes")?;
+            var column: usize = 0;
+            for (b in pem.view()) {
+                column = if (b == '\n') 0 else column + 1;
+                Check.isTrue(column <= 64, "lines of at most 64")?;
+            }
+        }
+    }
+    return Ok();
+}

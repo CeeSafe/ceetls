@@ -1,0 +1,208 @@
+// issueCertificate (ADR 0008): certificates signed by CAs that the openssl command made (tests/fixtures/ca-*), checked
+// by ceetls's own chain verification and, where the openssl command is installed, by `openssl verify`.
+
+import ceetls;
+
+/// 2026-12-13T00:00:00Z: inside the fixtures' validity (2026-12-12T15:33Z to 2056).
+const NOW: i64 = 1797120000;
+const DAY: i64 = 86400;
+
+fn caKey(name: StringView) -> PrivateKey {
+    let pem = fixture(name);
+    return PrivateKey.fromPem(pem.view())!;
+}
+
+/// The DER of the one CERTIFICATE block of fixture `name`.
+fn caDer(name: StringView) -> Vector<u8> {
+    let pem = fixture(name);
+    var blocks = Vector<Vector<u8>>.create();
+    if (!Pem.blocks(pem.view(), "CERTIFICATE", mut blocks)! || blocks.length != 1) {
+        panic("a fixture of one certificate");
+    }
+    var out = Vector<u8>.create();
+    out.extend(blocks[0].view())!;
+    return out;
+}
+
+fn serial() -> [u8; 16] {
+    var s = [0u8; 16];
+    Random.fill(mut s[..])!;
+    s[0] = (s[0] & 0x7f) | 0x10;
+    return s;
+}
+
+/// A certificate for a new key of `kind`, named `cn`, from the CA of fixtures `ca`.key and `ca`.pem.
+fn issuedBy(kind: KeyKind, cn: StringView, usage: ExtendedKeyUsage, ca: StringView) -> Result<Vector<u8>, IssueError> {
+    let key = PrivateKey.generate(kind, 2048)!;
+    var spki = Vector<u8>.create();
+    key.publicKeyInfo(mut spki)!;
+    var keyPath = String.from(ca)!;
+    keyPath.append(".key")!;
+    var certPath = String.from(ca)!;
+    certPath.append(".pem")!;
+    let issuer = caKey(keyPath.view());
+    let issuerDer = caDer(certPath.view());
+    var out = Vector<u8>.create();
+    let s = serial();
+    issueCertificate(spki.view(), cn, s[..], NOW - 60, NOW + 1825 * DAY, usage, issuerDer.view(), borrow issuer, mut out)?;
+    return Ok(out);
+}
+
+/// What ceetls's chain check says of `leaf` under the CA of fixture `caPem`.
+fn verified(leaf: Slice<u8>, caPem: StringView, purpose: ChainPurpose, host: StringView) -> Result<void, ChainError> {
+    var store = TrustStore.create();
+    let pem = fixture(caPem);
+    store.addPem(pem.view(), false)!;
+    var chain = Vector<Vector<u8>>.create();
+    var copy = Vector<u8>.create();
+    copy.extend(leaf)!;
+    chain.push(copy)!;
+    return store.verify(chain.view(), NOW + DAY, purpose, host);
+}
+
+fn holds(r: Result<void, ChainError>) -> bool => r.isOk();
+
+fn failedWith(r: Result<void, IssueError>, expected: IssueError) -> bool => match (r) {
+    Ok() => false,
+    Err(e) => e == expected,
+};
+
+@test
+fn clientCertificatesFromEachCa() -> Result<void, TestFailure> {
+    for (ca in ["ca-rsa", "ca-ec256"]) {
+        for (kind in [KeyKind.Rsa, KeyKind.EcP256, KeyKind.EcP384]) {
+            let leaf = issuedBy(kind, "node-1.example", ExtendedKeyUsage.ClientAuth, ca)!;
+            var caPem = String.from(ca)!;
+            caPem.append(".pem")!;
+            Check.isTrue(holds(verified(leaf.view(), caPem.view(), ChainPurpose.ClientAuth, "")), "a client chain")?;
+            let c = Certificate.parse(leaf.view())!;
+            var subject = Vector<u8>.create();
+            c.subjectText(mut subject)!;
+            Check.isTrue(subject.view() == "CN=node-1.example".bytes(), "the subject")?;
+            // A client's certificate is not a server's.
+            Check.isFalse(
+                holds(verified(leaf.view(), caPem.view(), ChainPurpose.ServerAuth, "node-1.example")),
+                "not for a server",
+            )?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn serverCertificateNamesItsHost() -> Result<void, TestFailure> {
+    let leaf = issuedBy(KeyKind.EcP256, "vpn.example.com", ExtendedKeyUsage.ServerAuth, "ca-ec256")!;
+    let ca = "ca-ec256.pem";
+    Check.isTrue(holds(verified(leaf.view(), ca, ChainPurpose.ServerAuth, "vpn.example.com")), "its host")?;
+    Check.isFalse(holds(verified(leaf.view(), ca, ChainPurpose.ServerAuth, "other.example.com")), "another host")?;
+    Check.isFalse(holds(verified(leaf.view(), ca, ChainPurpose.ClientAuth, "")), "not for a client")?;
+    return Ok();
+}
+
+@test
+fn anotherCaDoesNotVerify() -> Result<void, TestFailure> {
+    let leaf = issuedBy(KeyKind.EcP256, "node-2", ExtendedKeyUsage.ClientAuth, "ca-rsa")!;
+    Check.isFalse(
+        holds(verified(leaf.view(), "ca-ec256.pem", ChainPurpose.ClientAuth, "")),
+        "the wrong CA",
+    )?;
+    return Ok();
+}
+
+@test
+fn refusals() -> Result<void, TestFailure> {
+    let rsa = caKey("ca-rsa.key");
+    let ecCa = caDer("ca-ec256.pem");
+    let ec = caKey("ca-ec256.key");
+    let subject = PrivateKey.generate(KeyKind.EcP256, 0)!;
+    var spki = Vector<u8>.create();
+    subject.publicKeyInfo(mut spki)!;
+    let s = serial();
+    let end = NOW + DAY;
+    let client = ExtendedKeyUsage.ClientAuth;
+    var out = Vector<u8>.create();
+    let r1 = issueCertificate(spki.view(), "n", s[..], NOW, end, client, ecCa.view(), borrow rsa, mut out);
+    Check.isTrue(failedWith(r1, IssueError.KeyMismatch), "the CA's key must match its certificate")?;
+    let notCa = caDer("not-ca.pem");
+    let r2 = issueCertificate(spki.view(), "n", s[..], NOW, end, client, notCa.view(), borrow ec, mut out);
+    Check.isTrue(failedWith(r2, IssueError.BadIssuer), "an issuer that is not a CA")?;
+    let r3 = issueCertificate(spki.view(), "n", s[..], NOW, end, client, spki.view(), borrow ec, mut out);
+    Check.isTrue(failedWith(r3, IssueError.BadIssuer), "not a certificate")?;
+    // ceetls's certificates take RSA, P-256 and P-384 keys: an Ed25519 CA cannot issue ones it would verify.
+    let edCa = caDer("ca-ed.pem");
+    let ed = caKey("ca-ed.key");
+    let r9 = issueCertificate(spki.view(), "n", s[..], NOW, end, client, edCa.view(), borrow ed, mut out);
+    Check.isTrue(failedWith(r9, IssueError.BadIssuer), "an Ed25519 CA")?;
+    let zero = [0u8; 4];
+    let r4 = issueCertificate(spki.view(), "n", zero[..], NOW, end, client, ecCa.view(), borrow ec, mut out);
+    Check.isTrue(failedWith(r4, IssueError.BadSerial), "a zero serial")?;
+    let r5 = issueCertificate(spki.view(), "n", s[..], end, NOW, client, ecCa.view(), borrow ec, mut out);
+    Check.isTrue(failedWith(r5, IssueError.BadValidity), "backwards")?;
+    let r6 = issueCertificate(spki.view(), "", s[..], NOW, end, client, ecCa.view(), borrow ec, mut out);
+    Check.isTrue(failedWith(r6, IssueError.BadName), "no name")?;
+    let server = ExtendedKeyUsage.ServerAuth;
+    let r7 = issueCertificate(spki.view(), "not a host", s[..], NOW, end, server, ecCa.view(), borrow ec, mut out);
+    Check.isTrue(failedWith(r7, IssueError.BadName), "a server's name is a DNS name")?;
+    let r8 = issueCertificate(spki.view()[1..], "n", s[..], NOW, end, client, ecCa.view(), borrow ec, mut out);
+    Check.isTrue(failedWith(r8, IssueError.BadSubjectKey), "not a key")?;
+    Check.isTrue(out.length == 0, "nothing written")?;
+    return Ok();
+}
+
+@test
+fn keyPemReadsBack() -> Result<void, TestFailure> {
+    for (kind in [KeyKind.Rsa, KeyKind.EcP256, KeyKind.EcP384, KeyKind.Ed25519]) {
+        let key = PrivateKey.generate(kind, 2048)!;
+        var pem = Vector<u8>.create();
+        key.appendPem(mut pem)!;
+        Check.isTrue(pem.view().startsWith("-----BEGIN PRIVATE KEY-----\n".bytes()), "the label")?;
+        let again = PrivateKey.fromPem(pem.view())!;
+        Check.isTrue(again.der() == key.der(), "the same key")?;
+    }
+    return Ok();
+}
+
+/// Writes `bytes` to `path`.
+fn written(path: StringView, bytes: Slice<u8>) {
+    var f = File.create(path)!;
+    f.write(bytes)!;
+}
+
+/// `openssl verify -purpose <purpose>` of `leafPem` under `caPem` at NOW + DAY, when the openssl command is installed: true when
+/// it is not.
+fn opensslVerifies(caPem: StringView, leafPem: StringView, purpose: StringView) -> bool {
+    var arguments = Vector<StringView>.create();
+    for (a in ["verify", "-attime", "1797206400", "-purpose", purpose, "-CAfile", caPem, leafPem]) {
+        arguments.push(a)!;
+    }
+    return match (Process.capture("openssl", borrow arguments, null)) {
+        Ok(out) => out.status == 0,
+        Err(_) => true,
+    };
+}
+
+@test
+fn opensslVerifiesThem() -> Result<void, TestFailure> {
+    let dir = Directory.temporary()!;
+    var leafPath = String.from(dir.view())!;
+    leafPath.append("/leaf.pem")!;
+    for (ca in ["ca-rsa", "ca-ec256"]) {
+        var caPem = String.from("tests/fixtures/")!;
+        caPem.append(ca)!;
+        caPem.append(".pem")!;
+        let client = issuedBy(KeyKind.Rsa, "node-3", ExtendedKeyUsage.ClientAuth, ca)!;
+        var pem = Vector<u8>.create();
+        Pem.append(mut pem, "CERTIFICATE", client.view())!;
+        written(leafPath.view(), pem.view());
+        Check.isTrue(opensslVerifies(caPem.view(), leafPath.view(), "sslclient"), "a client's, by openssl")?;
+        Check.isFalse(opensslVerifies(caPem.view(), leafPath.view(), "sslserver"), "not a server's, by openssl")?;
+        let server = issuedBy(KeyKind.EcP256, "vpn.example.com", ExtendedKeyUsage.ServerAuth, ca)!;
+        pem.clear();
+        Pem.append(mut pem, "CERTIFICATE", server.view())!;
+        written(leafPath.view(), pem.view());
+        Check.isTrue(opensslVerifies(caPem.view(), leafPath.view(), "sslserver"), "a server's, by openssl")?;
+    }
+    let _ = File.remove(leafPath.view());
+    let _ = Directory.remove(dir.view());
+    return Ok();
+}

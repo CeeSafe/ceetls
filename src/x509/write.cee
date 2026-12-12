@@ -154,3 +154,183 @@ fn civilFromDays(days: i64) -> (i64, i64, i64) {
     let year = yoe + era * 400 + (if (month <= 2) 1 else 0);
     return (year, month, day);
 }
+
+/// What a certificate's key is for in TLS, as its extendedKeyUsage says (RFC 5280 §4.2.1.12).
+public enum ExtendedKeyUsage {
+    /// id-kp-serverAuth: a server's certificate. Its common name is also its subjectAltName, a DNS name.
+    ServerAuth,
+    /// id-kp-clientAuth: a client's certificate, as mutual TLS asks of one.
+    ClientAuth,
+}
+
+/// basicConstraints (2.5.29.19), critical, cA FALSE: an empty SEQUENCE.
+const EXTENSION_NOT_CA: [u8; 14] = [0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00];
+/// keyUsage (2.5.29.15), critical, digitalSignature only: what TLS 1.3 and ECDHE ask of a key.
+const EXTENSION_DIGITAL_SIGNATURE: [u8; 16] = [
+    0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80,
+];
+/// extKeyUsage (2.5.29.37) with one purpose, id-kp-serverAuth (1.3.6.1.5.5.7.3.1); clientAuth ends in 2.
+const EXTENSION_SERVER_AUTH: [u8; 21] = [
+    0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07,
+    0x03, 0x01,
+];
+const EXTENSION_CLIENT_AUTH: [u8; 21] = [
+    0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07,
+    0x03, 0x02,
+];
+/// subjectKeyIdentifier (2.5.29.14), authorityKeyIdentifier (2.5.29.35), subjectAltName (2.5.29.17).
+const SUBJECT_KEY_ID_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x0e];
+const AUTHORITY_KEY_ID_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x23];
+const SUBJECT_ALT_NAME_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x11];
+
+/// Certificates a CA signs (RFC 5280), in two steps so that any key can sign: `toBeSigned` writes the fields, the
+/// issuer's key signs them, and `signed` puts the signature around them. ceetls_pkey's `issueCertificate` does both
+/// (ADR 0008).
+public struct CertificateWriter {
+    /// Whether `issuer` can sign certificates that ceetls's chain check takes: a version 1 certificate (a trust anchor
+    /// only), or a CA (basicConstraints cA TRUE) whose keyUsage, if it has one, includes keyCertSign, with a subject.
+    public fn canIssue(issuer: borrow Certificate) -> bool {
+        if (issuer.f.version != 1 && (!issuer.f.hasBasicConstraints || !issuer.f.ca)) {
+            return false;
+        }
+        if (issuer.f.hasKeyUsage && (issuer.f.keyUsage & KEY_USAGE_KEY_CERT_SIGN) == 0) {
+            return false;
+        }
+        return issuer.subjectDer().length > 2;
+    }
+
+    /// The DER of a version 3 TBSCertificate: `serial` (big-endian, 1 to 20 bytes, not all zero), signed with
+    /// `signatureAlgorithm` (an AlgorithmIdentifier's DER), issued by `issuer` (its subject), valid from `notBefore`
+    /// to `notAfter` (seconds since 1970, from 1950 to 9999), naming `commonName` (1 to 64 bytes), for the key
+    /// `subjectKeyInfo` (a SubjectPublicKeyInfo's DER). Its extensions: basicConstraints cA FALSE and keyUsage
+    /// digitalSignature (both critical), `usage`, a subjectKeyIdentifier (the SHA-1 of the key's bits, RFC 5280
+    /// §4.2.1.2), an authorityKeyIdentifier (the issuer's subjectKeyIdentifier, else the SHA-1 of its key's bits) and,
+    /// for ServerAuth, the common name as a DNS subjectAltName. Arguments outside these bounds are the caller's error,
+    /// and panic.
+    public fn toBeSigned(
+        issuer: borrow Certificate,
+        subjectKeyInfo: Slice<u8>,
+        commonName: StringView,
+        serial: Slice<u8>,
+        notBefore: i64,
+        notAfter: i64,
+        usage: ExtendedKeyUsage,
+        signatureAlgorithm: Slice<u8>,
+    ) -> Result<Vector<u8>, AllocError> {
+        if (commonName.length == 0 || commonName.length > 64) {
+            panic("CertificateWriter: a common name of 1 to 64 bytes");
+        }
+        let subjectBits = keyBitsOf(subjectKeyInfo) ?? { panic("CertificateWriter: not a SubjectPublicKeyInfo"); };
+        var tbs = Vector<u8>.create();
+        tbs.extend([0xa0u8, 0x03, 0x02, 0x01, 0x02][..])?; // version [0] EXPLICIT v3
+        derWriteSerial(mut tbs, serial)?;
+        tbs.extend(signatureAlgorithm)?;
+        tbs.extend(issuer.subjectDer())?;
+        var validity = Vector<u8>.create();
+        derWriteTime(mut validity, notBefore)?;
+        derWriteTime(mut validity, notAfter)?;
+        derWrap(mut tbs, DER_SEQUENCE, validity.view())?;
+        derWriteName(mut tbs, commonName.bytes())?;
+        tbs.extend(subjectKeyInfo)?;
+
+        var extensions = Vector<u8>.create();
+        extensions.extend(EXTENSION_NOT_CA[..])?;
+        extensions.extend(EXTENSION_DIGITAL_SIGNATURE[..])?;
+        match (usage) {
+            ExtendedKeyUsage.ServerAuth => { extensions.extend(EXTENSION_SERVER_AUTH[..])?; }
+            ExtendedKeyUsage.ClientAuth => { extensions.extend(EXTENSION_CLIENT_AUTH[..])?; }
+        }
+        let subjectId = Sha1.of(subjectBits);
+        var id = Vector<u8>.create();
+        derWrap(mut id, DER_OCTET_STRING, subjectId[..])?;
+        derWriteExtension(mut extensions, SUBJECT_KEY_ID_OID[..], id.view())?;
+        var authority = Vector<u8>.create();
+        if (issuer.f.subjectKeyId.end > issuer.f.subjectKeyId.start) {
+            derWrap(mut authority, 0x80, issuer.der()[issuer.f.subjectKeyId.start..issuer.f.subjectKeyId.end])?;
+        } else {
+            let issuerBits = keyBitsOf(issuer.publicKeyInfo()) ?? { panic("a parsed certificate has a key"); };
+            let issuerId = Sha1.of(issuerBits);
+            derWrap(mut authority, 0x80, issuerId[..])?; // keyIdentifier [0] IMPLICIT
+        }
+        var authorityId = Vector<u8>.create();
+        derWrap(mut authorityId, DER_SEQUENCE, authority.view())?;
+        derWriteExtension(mut extensions, AUTHORITY_KEY_ID_OID[..], authorityId.view())?;
+        match (usage) {
+            ExtendedKeyUsage.ServerAuth => {
+                var dns = Vector<u8>.create();
+                derWrap(mut dns, 0x82, commonName.bytes())?; // dNSName [2] IMPLICIT IA5String
+                var names = Vector<u8>.create();
+                derWrap(mut names, DER_SEQUENCE, dns.view())?;
+                derWriteExtension(mut extensions, SUBJECT_ALT_NAME_OID[..], names.view())?;
+            }
+            ExtendedKeyUsage.ClientAuth => {}
+        }
+        var list = Vector<u8>.create();
+        derWrap(mut list, DER_SEQUENCE, extensions.view())?;
+        derWrap(mut tbs, 0xa3, list.view())?; // extensions [3] EXPLICIT
+
+        var out = Vector<u8>.create();
+        derWrap(mut out, DER_SEQUENCE, tbs.view())?;
+        return Ok(out);
+    }
+
+    /// The certificate's DER: `toBeSigned`, `signatureAlgorithm` (the same as in it) and the issuer's `signature` of
+    /// `toBeSigned` (an ECDSA-Sig-Value for ECDSA, the bytes themselves for RSA and Ed25519).
+    public fn signed(
+        toBeSigned: Slice<u8>,
+        signatureAlgorithm: Slice<u8>,
+        signature: Slice<u8>,
+    ) -> Result<Vector<u8>, AllocError> {
+        var body = Vector<u8>.create();
+        body.extend(toBeSigned)?;
+        body.extend(signatureAlgorithm)?;
+        var bits = Vector<u8>.withCapacity(signature.length + 1)?;
+        bits.push(0)?; // no unused bits
+        bits.extend(signature)?;
+        derWrap(mut body, DER_BIT_STRING, bits.view())?;
+        var out = Vector<u8>.create();
+        derWrap(mut out, DER_SEQUENCE, body.view())?;
+        return Ok(out);
+    }
+}
+
+/// The subjectPublicKey's bits of SubjectPublicKeyInfo `spki` (without the unused-bits byte), or null when `spki` is
+/// not a SEQUENCE of an AlgorithmIdentifier and a whole-byte BIT STRING, and nothing after.
+fn keyBitsOf(spki: Slice<u8>) -> Slice<u8>? {
+    let top = derExpect(spki, 0, spki.length, DER_SEQUENCE) ?? { return null; };
+    if (top.next != spki.length) {
+        return null;
+    }
+    let algorithm = derExpect(spki, top.start, top.end, DER_SEQUENCE) ?? { return null; };
+    let bits = derExpect(spki, algorithm.next, top.end, DER_BIT_STRING) ?? { return null; };
+    if (bits.next != top.end || bits.end - bits.start < 2 || spki[bits.start] != 0) {
+        return null;
+    }
+    return Some(spki[bits.start + 1..bits.end]);
+}
+
+/// Appends a serial number from its big-endian bytes, as a positive INTEGER: no leading zeros, and a zero byte before
+/// a top bit that is set.
+fn derWriteSerial(out: borrow mut Vector<u8>, serial: Slice<u8>) -> Result<void, AllocError> {
+    var at: usize = 0;
+    while (at < serial.length && serial[at] == 0) {
+        at += 1;
+    }
+    if (serial.length == 0 || serial.length > 20 || at == serial.length) {
+        panic("CertificateWriter: a serial of 1 to 20 bytes, not zero");
+    }
+    var value = Vector<u8>.withCapacity(serial.length - at + 1)?;
+    if (serial[at] >= 0x80) {
+        value.push(0)?;
+    }
+    value.extend(serial[at..])?;
+    return derWrap(mut out, DER_INTEGER, value.view());
+}
+
+/// Appends a non-critical Extension: `oid` (an OBJECT IDENTIFIER's DER) and `value` in an OCTET STRING.
+fn derWriteExtension(out: borrow mut Vector<u8>, oid: Slice<u8>, value: Slice<u8>) -> Result<void, AllocError> {
+    var extension = Vector<u8>.create();
+    extension.extend(oid)?;
+    derWrap(mut extension, DER_OCTET_STRING, value)?;
+    return derWrap(mut out, DER_SEQUENCE, extension.view());
+}
