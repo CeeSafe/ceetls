@@ -473,6 +473,7 @@ public struct ClientConnection {
     certificateRequested: bool;
     requestedSchemes: Vector<u16>; // the CertificateRequest's signature_algorithms
     certificateSent: bool;
+    sawRecord: bool; // a TLS-shaped record has come: alerts may be sent from now on
     /// Whether the CertificateRequest's certificate_authorities leave out the configured chain's issuers: it is not
     /// sent, and the client answers with no certificate, as Go's does.
     authoritiesRefuse: bool;
@@ -596,6 +597,7 @@ public struct ClientConnection {
             certificateRequested: false,
             requestedSchemes: Vector<u16>.create(),
             certificateSent: false,
+            sawRecord: false,
             authoritiesRefuse: false,
             chosenAlpn: Vector<u8>.create(),
             peerChain: Vector<Vector<u8>>.create(),
@@ -1010,6 +1012,15 @@ public struct ClientConnection {
         while (this.input.length >= at + RECORD_HEADER && !this.isClosed() && !this.peerClosed) {
             let contentType = this.input[at];
             let length = (this.input.view()[at..].readBE<u16>(3)) as usize;
+            // As the server's: a first record no TLS server sends (a content type TLS lacks, a version other than
+            // 3.x: a plaintext protocol's greeting, such as NATS's INFO) is from what does not speak TLS, and gets no
+            // alert, as Go's client sends none. A TLS-shaped one keeps its alert.
+            if (!this.sawRecord &&
+                (contentType < CONTENT_CHANGE_CIPHER_SPEC || contentType > CONTENT_APPLICATION_DATA ||
+                    this.input[at + 1] != 3)) {
+                return Err(TlsError.NotTls);
+            }
+            this.sawRecord = true;
             if (this.input[at + 1] != 3) {
                 return Err(TlsError.Alert(AlertDescription.DecodeError));
             }

@@ -290,6 +290,83 @@ fn plaintextClientHearsNothing() -> Result<void, TestFailure> {
     );
 }
 
+/// A plaintext server, as a NATS hub that does not start with TLS: it reads the ClientHello, answers with INFO, and
+/// counts what the client sends after it, until the end.
+async fn plaintextServerScenario(
+    client: borrow TlsConfig,
+    after: borrow mut usize,
+    result: borrow mut Result<void, TlsError>,
+) -> Result<void, TlsError> {
+    let listener = listen();
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            var tcp = await acceptTcp(listener)?;
+            var hello = Vector<u8>.create();
+            var buffer = [0u8; 512];
+            // The ClientHello: one record.
+            while (hello.length < 5 || hello.length < 5 + (hello.view().readBE<u16>(3) as usize)) {
+                let n = match (await tcp.read(mut buffer[..])) {
+                    Ok(n) => n,
+                    Err(e) => { return Err(TlsError.Io(e)); }
+                };
+                if (n == 0) {
+                    return Err(TlsError.Closed);
+                }
+                hello.extend(buffer[..n])!;
+            }
+            after += hello.length - (5 + (hello.view().readBE<u16>(3) as usize));
+            match (await tcp.write("INFO {}\r\n".bytes())) {
+                Ok(_) => {}
+                Err(e) => { return Err(TlsError.Io(e)); }
+            }
+            loop {
+                let n = match (await tcp.read(mut buffer[..])) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if (n == 0) {
+                    break;
+                }
+                after += n;
+            }
+            return Ok();
+        });
+        s.spawn(async () => {
+            let tcp = await connectTcp(port)?;
+            result = match (await TlsStream.connectWithin(tcp, client, "localhost", 5000)) {
+                Ok(_) => Ok(),
+                Err(e) => Err(e),
+            };
+            return Ok();
+        });
+    })?;
+    return Ok();
+}
+
+/// A client answered with plaintext (a NATS hub's INFO) sends nothing after its ClientHello, no alert, as Go's
+/// client; its connect fails with `Handshake(0)`, as a server's accept does for a plaintext client.
+@test
+fn plaintextServerHearsNothingMore() -> Result<void, TestFailure> {
+    var after: usize = 0;
+    var result: Result<void, TlsError> = Ok();
+    match (Async.run(plaintextServerScenario(testClient(), mut after, mut result))) {
+        Ok() => {}
+        Err(_) => { return Check.fail("the scenario"); }
+    }
+    Check.isTrue(after == 0, "nothing after the ClientHello, no alert")?;
+    return Check.isTrue(
+        match (result) {
+            Err(TlsError.Handshake(0)) => true,
+            _ => false,
+        },
+        "Handshake(0)",
+    );
+}
+
 /// What a scenario's server saw: how the handshake ended, the suite, and the certificates the client presented.
 struct Accepted {
     result: Result<void, TlsError>;

@@ -325,3 +325,13 @@ About 2½ weeks.
   is `connectWithin` that, when the handshake fails, hands back the certificates the server presented, unverified
   (the core's `ClientConnection.peerCertificates()` already keeps them). Both reporting handshakes share one copy
   (`keepPresented`). **Test:** `ceetls_tls` adds 1, a client trusting another CA, which gets the server's leaf back.
+- 2026-12-12: the client side of the first-record rule. A client whose first record from the server is not
+  TLS-shaped now fails with `NotTls` and writes nothing after its ClientHello, as Go's client does (Go says "first
+  record does not look like a TLS handshake" and sends no alert). nats-ceesafe found it: a leaf remote with
+  `handshake_first` dials a classic hub, which answers with its plaintext `INFO`. ceetls sent decode_error, and
+  `ceetls_tls` reported `Handshake(50)` where Go's line is a probe error logged at debug. It is the server's rule
+  word for word: a content type outside 20 to 23, or a version other than 3.x. Go's also counts a first
+  ChangeCipherSpec or application data record as not TLS; ceetls answers those with an alert, as its server does. A TLS-shaped first record keeps its alert.
+  **Tests:** the core's `clientSendsNothingToWhatIsNotTls` (INFO, an HTTP answer, a content type TLS lacks,
+  SSL 2's version; an empty ServerHello keeps decode_error). `ceetls_tls`'s `plaintextServerHearsNothingMore` (a
+  server answering INFO hears nothing more, and the connect fails with `Handshake(0)`).

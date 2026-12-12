@@ -31,7 +31,7 @@ against `tls` itself, both ways:
 
 - **Error payloads (ADR 0007 §2.2).**
   - `Handshake` and `Protocol` carry the TLS alert this side sent, or the peer's alert plus 256. `Handshake(0)` is a
-    failure with no alert: a client that does not speak TLS gets none, as from OpenSSL and Go.
+    failure with no alert: a peer that does not speak TLS gets none, on either side, as from OpenSSL and Go.
   - `Verify` carries OpenSSL's X509_V_ERR number for ceetls's reason. Examples: 20 for an unknown issuer, 10 for
     an expired certificate, 62 for a name the certificate lacks, and 65 for no DANE match.
   - `describe` gives ceetls's words, with OpenSSL's wording for verification.

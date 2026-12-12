@@ -117,6 +117,50 @@ fn clientSimpleHandshake(sessions: borrow mut Vector<TlsSession>) -> Result<void
     return Ok();
 }
 
+/// A first record no TLS server sends (NATS's plaintext INFO, an HTTP answer, a content type TLS lacks, SSL 2's
+/// version) gets no alert: the client writes nothing after its ClientHello and fails with `NotTls`, as Go's client
+/// does ("first record does not look like a TLS handshake"). A TLS-shaped first record keeps its alert.
+@test
+fn clientSendsNothingToWhatIsNotTls() -> Result<void, TestFailure> {
+    let T = RFC8448_SIMPLE;
+    let heartbeat = [24u8, 3, 3, 0, 1, 1];
+    let oldVersion = [22u8, 2, 0, 0, 4, 2, 0, 0, 0];
+    let firsts = [
+        "INFO {}\r\n".bytes(),
+        "HTTP/1.1 400 Bad Request\r\n\r\n".bytes(),
+        heartbeat[..],
+        oldVersion[..],
+    ];
+    for (first in firsts) {
+        let config = Arc.create(replayingClientConfig(T, 1, clientEntropy(T).view()))!;
+        var client = match (ClientConnection.create(config, "server", null)) {
+            Ok(c) => c,
+            Err(_) => { return Check.fail("no client"); }
+        };
+        let _ = clientDrained(mut client); // the ClientHello
+        let refused = match (client.feed(first)) {
+            Err(TlsError.NotTls) => true,
+            _ => false,
+        };
+        Check.isTrue(refused, "NotTls")?;
+        Check.isTrue(client.pendingOutput() == 0, "nothing written")?;
+        Check.isTrue(client.isClosed(), "closed")?;
+    }
+    // A TLS-shaped first record, an empty ServerHello, still gets its alert.
+    let config = Arc.create(replayingClientConfig(T, 1, clientEntropy(T).view()))!;
+    var client = match (ClientConnection.create(config, "server", null)) {
+        Ok(c) => c,
+        Err(_) => { return Check.fail("no client"); }
+    };
+    let _ = clientDrained(mut client);
+    let alerted = match (client.feed([22u8, 3, 3, 0, 4, 2, 0, 0, 0][..])) {
+        Err(TlsError.Alert(AlertDescription.DecodeError)) => true,
+        _ => false,
+    };
+    Check.isTrue(alerted, "decode_error")?;
+    return Check.isTrue(client.pendingOutput() > 0, "the alert written");
+}
+
 @test
 fn clientReplaysSimpleHandshake() -> Result<void, TestFailure> {
     var sessions = Vector<TlsSession>.create();
