@@ -142,6 +142,13 @@ fn runClient(
             Err(TlsError.OutOfMemory) => {
                 failed = true;
             }
+            Err(TlsError.NotTls) => {
+                // A first record no TLS server sends: nothing written, as Go's client does.
+                failed = true;
+                if (client.pendingOutput() != 0) {
+                    return 2;
+                }
+            }
             Err(_) => { return 3; }
         }
         if (!failed && client.isClosed()) {
