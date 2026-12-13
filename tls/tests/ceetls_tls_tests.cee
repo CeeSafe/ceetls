@@ -144,6 +144,15 @@ fn minVersionTls13() -> Result<void, TestFailure> {
     return Check.isTrue(r.isOk(), "TLS 1.3 only");
 }
 
+/// `TlsCertificates.notAfter` reads a certificate's expiry: localhost.pem's is 2126-10-11T22:11:07Z.
+@test
+fn certificateNotAfter() -> Result<void, TestFailure> {
+    var der = Vector<u8>.create();
+    TlsCertificates.der(fixture("localhost.pem").view(), mut der)!;
+    Check.isTrue(TlsCertificates.notAfter(der.view())! == 4947430267, "localhost.pem's notAfter")?;
+    return Check.isTrue(TlsCertificates.notAfter(der.view()[..100]).isErr(), "a cut certificate");
+}
+
 /// `TlsCertificates.der` takes DER as it is, and takes PEM's first certificate.
 @test
 fn certificatesFromPemOrDer() -> Result<void, TestFailure> {

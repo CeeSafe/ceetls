@@ -343,3 +343,7 @@ About 2½ weeks.
   test that makes keys that way needs `-pkeyopt ec_param_enc:named_curve`.
 - 2026-12-12: `ceetls_web`'s client takes a TLS 1.2 server without the extended master secret too, as web_tls's
   OpenSSL client did (ADR 0003 §7, the second 2026-12-12 entry).
+- 2026-12-13: `TlsCertificates.notAfter(der)` gives a certificate's notAfter in seconds since 1970, beside `subject`,
+  for nats-ceesafe's `/varz` `tls_cert_not_after` (nats-server reports the leaf's NotAfter). `tls`'s OpenSSL API had
+  no such call; it is an addition, not a difference. **Test:** `certificateNotAfter` (localhost.pem's
+  2126-10-11T22:11:07Z; a cut certificate is an error).
