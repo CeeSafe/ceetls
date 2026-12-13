@@ -218,4 +218,15 @@ public struct TlsCertificates {
         };
         return grown(c.subjectText(out));
     }
+
+    /// When the certificate `der` (DER, as `der` gives it) expires: its notAfter, in seconds since 1970-01-01 UTC, as
+    /// nats-server reports `tls_cert_not_after`. `Certificate` when `der` is not one.
+    public fn notAfter(der: Slice<u8>) -> Result<i64, TlsError> {
+        let c = match (Certificate.parse(der)) {
+            Ok(c) => c,
+            Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(_) => { return Err(TlsError.Certificate); }
+        };
+        return Ok(c.notAfter());
+    }
 }
