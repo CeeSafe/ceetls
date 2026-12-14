@@ -1,0 +1,138 @@
+// XEdDSA (Signal, "The XEdDSA and VXEdDSA Signature Schemes", rev. 1, 2016): Ed25519-style signatures made and
+// checked with X25519 keys, as Signal and WhatsApp sign prekeys, device identities and sender-key messages
+// (ADR 0010). It is built on Ed25519's field, points and scalars (`ed25519.cee`, `x25519.cee`).
+//
+// - **Signing** clamps the X25519 private key k, takes a = k mod L and A = [a]B, and negates a when A's encoding
+//   has its sign bit set, so that the public Edwards key always has it clear (the specification's
+//   calculate_key_pair). The nonce is r = SHA-512(0xFE ‖ 0xFF×31 ‖ a ‖ M ‖ Z) mod L for 64 random bytes Z;
+//   R = [r]B, h = SHA-512(R ‖ A ‖ M) mod L, s = r + h·a mod L. The signature is R ‖ s, s's top bit clear.
+// - **Verification** follows libsignal's (Rust): u must be below p; the Edwards y = (u - 1)/(u + 1) (u = -1
+//   refused) takes its sign bit from the signature's top bit, which older libsignal set and XEdDSA leaves 0, so
+//   both kinds verify; a point of small order is refused; s, with that bit cleared, must be below 2^253; and
+//   [s]B - [h]A must encode to R.
+//
+// The secrets (a, r) meet only the constant-time scalar multiplication and modular arithmetic. Verification works
+// on public values and may branch on them.
+
+/// The prefix of the nonce's hash: hash_1 of the specification, 2^256 - 1 - 1 little-endian.
+const XEDDSA_HASH1: [u8; 32] = [
+    0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// XEdDSA signatures with X25519 keys.
+public struct XEdDsa {
+    /// The 64-byte signature of `message` by `key`, with Z drawn from the system's random source; null where it has
+    /// none.
+    public fn sign(key: borrow X25519PrivateKey, message: Slice<u8>) -> [u8; 64]? {
+        var random = [0u8; 64];
+        if (Random.fill(mut random[..]).isErr()) {
+            return null;
+        }
+        let signature = XEdDsa.signWith(key, message, borrow random);
+        Secret.wipe(mut random);
+        return signature;
+    }
+
+    /// The 64-byte signature of `message` by `key`, with `random` as Z: the same Z gives the same signature, so it
+    /// must be fresh and secret for each message; `sign` draws it. Given Z, for test vectors.
+    public fn signWith(key: borrow X25519PrivateKey, message: Slice<u8>, random: borrow [u8; 64]) -> [u8; 64] {
+        var clamped = [0u8; 32];
+        clamped[..].copyFrom(key.key[..]);
+        clamped[0] = clamped[0] & 248;
+        clamped[31] = (clamped[31] & 127) | 64;
+        // a = k mod L: one Montgomery product with 2^256 mod L.
+        var a = montMul(edLimbs(clamped[..], 0), ED_R, ED_L, ED_L0);
+        var encodedA = edEncode(borrow edScalarMul(borrow clamped, borrow edBase()));
+        Secret.wipe(mut clamped);
+        let negate = 0u64.wrappingSub((encodedA[31] >> 7) as u64);
+        a = select4(negate, modSub([0u64, 0, 0, 0], a, ED_L), a);
+        encodedA[31] = encodedA[31] & 127;
+        var aBytes = edScalarBytes(a);
+
+        var nonceHash = Sha512.create();
+        nonceHash.update(XEDDSA_HASH1[..]);
+        nonceHash.update(aBytes[..]);
+        nonceHash.update(message);
+        nonceHash.update(random[..]);
+        var nonceDigest = nonceHash.finish();
+        var r = edReduce64(borrow nonceDigest);
+        Secret.wipe(mut nonceDigest);
+        var rBytes = edScalarBytes(r);
+        let bigR = edEncode(borrow edScalarMul(borrow rBytes, borrow edBase()));
+        Secret.wipe(mut rBytes);
+
+        let h = edHashToScalar(bigR[..], encodedA[..], message);
+        let s = edMulAdd(r, h, a);
+        Secret.wipe(mut aBytes);
+        Secret.wipe(mut a);
+        Secret.wipe(mut r);
+
+        var signature = [0u8; 64];
+        signature[..32].copyFrom(bigR[..]);
+        signature[32..].copyFrom(edScalarBytes(s)[..]);
+        return signature;
+    }
+
+    /// Whether `signature` (64 bytes) is the XEdDSA signature of `message` by the X25519 public key `publicKey`
+    /// (32 bytes, the Montgomery u). False for any other length, for u not below p, for u = -1 or u with no point,
+    /// for a point of small order, and for s, its top bit cleared, not below 2^253.
+    public fn verify(publicKey: Slice<u8>, message: Slice<u8>, signature: Slice<u8>) -> bool {
+        if (publicKey.length != 32 || signature.length != 64 || !xeddsaBelowFieldPrime(publicKey)) {
+            return false;
+        }
+        let point = xeddsaMontgomeryToEdwards(publicKey, signature[63] >> 7) ?? { return false; };
+        if (xeddsaIsSmallOrder(borrow point)) {
+            return false;
+        }
+        var sBytes = [0u8; 32];
+        sBytes[..].copyFrom(signature[32..]);
+        sBytes[31] = sBytes[31] & 127;
+        if ((sBytes[31] & 224) != 0) {
+            return false;
+        }
+        // s < 2^253 < 2L: one product with 2^256 mod L reduces it.
+        let s = montMul(edLimbs(sBytes[..], 0), ED_R, ED_L, ED_L0);
+        let encoding = edEncode(borrow point);
+        let h = edHashToScalar(signature[..32], encoding[..], message);
+        let sB = edScalarMul(borrow edScalarBytes(s), borrow edBase());
+        let hA = edScalarMul(borrow edScalarBytes(h), borrow point);
+        let r = edEncode(borrow edAdd(borrow sB, borrow edNeg(borrow hA)));
+        return ConstantTime.equal(r[..], signature[..32]);
+    }
+}
+
+/// Whether the 32 little-endian bytes are a number below p = 2^255 - 19 (public input).
+fn xeddsaBelowFieldPrime(u: Slice<u8>) -> bool {
+    var index: usize = 32;
+    while (index > 0) {
+        index -= 1;
+        let limit: u8 = if (index == 31) 0x7F else if (index == 0) 0xEC else 0xFF;
+        if (u[index] != limit) {
+            return u[index] < limit;
+        }
+    }
+    return true;
+}
+
+/// The Edwards point of the Montgomery u (below p): y = (u - 1)/(u + 1), with x's sign bit `sign`. Null for u = -1
+/// and when no x exists (u on the twist).
+fn xeddsaMontgomeryToEdwards(u: Slice<u8>, sign: u8) -> EdPoint? {
+    let fu = feFromBytes(u);
+    let denominator = feWeak(feAdd(fu, FE_ONE));
+    if (feEqualMask(denominator, FE_ZERO) != 0) {
+        return null;
+    }
+    let y = feMul(feWeak(feSub(fu, FE_ONE)), feInvert(denominator));
+    var encoding = feToBytes(y);
+    encoding[31] = encoding[31] | (sign << 7);
+    return edDecode(encoding[..]);
+}
+
+/// Whether [8]p is the identity: X = 0 and Y = Z (public input).
+fn xeddsaIsSmallOrder(p: borrow EdPoint) -> bool {
+    let p2 = edDouble(p);
+    let p4 = edDouble(borrow p2);
+    let p8 = edDouble(borrow p4);
+    return feEqualMask(p8.x, FE_ZERO) != 0 && feEqualMask(p8.y, p8.z) != 0;
+}

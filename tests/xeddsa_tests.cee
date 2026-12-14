@@ -1,0 +1,126 @@
+// XEdDSA (ADR 0010) against whatsapp-rust's libsignal (f793a899, `wacore/libsignal/tests/curve_compatibility.rs`:
+// a transcript recorded against curve25519-dalek 5.0.0), as cee-whatsapp's spike S2 first checked it; and the
+// refusals of a malformed signature and of public keys not below p, of small order, or u = -1.
+
+fn keyOfBytes(bytes: Slice<u8>) -> X25519PrivateKey {
+    return X25519PrivateKey.fromBytes(bytes) ?? { panic("32 bytes"); };
+}
+
+/// Rust's `Fixed(seed)`: byte i is seed + i, wrapping.
+fn fixedRandom(seed: u8) -> [u8; 64] {
+    var random = [0u8; 64];
+    for (i in 0..64usize) {
+        random[i] = seed.wrappingAdd(truncate<u8>(i));
+    }
+    return random;
+}
+
+/// `deterministic_curve_transcript`: for 256 seeds, the public key, an agreement, and for 7 message lengths the
+/// signature, that it verifies, and whether a copy with one bit flipped verifies (twice: plain and prepared
+/// verification in Rust, which agree for keys of prime order), all under one SHA-512.
+@test
+fn xeddsaRustTranscript() -> Result<void, TestFailure> {
+    var hash = Sha512.create();
+    let lengths = [0usize, 1, 31, 32, 33, 128, 1024];
+    var message = Vector<u8>.withCapacity(1024)!;
+    for (seed in 0..256usize) {
+        let s = truncate<u8>(seed);
+        var bytes = [0u8; 32];
+        for (i in 0..32usize) {
+            bytes[i] = s.wrappingMul(37).wrappingAdd(truncate<u8>(i));
+        }
+        let key = keyOfBytes(bytes[..]);
+        let publicKey = key.publicKey();
+        hash.update(publicKey[..]);
+        let peer = keyOfBytes([s; 32][..]).publicKey();
+        let shared = X25519.scalarMult(bytes[..], peer[..]) ?? { return Check.fail("the agreement was refused"); };
+        hash.update(shared[..]);
+        for (length in lengths) {
+            message.clear();
+            for (k in 0..length) {
+                message.push(s)!;
+            }
+            let random = fixedRandom(s);
+            let signature = XEdDsa.signWith(key, message.view(), borrow random);
+            hash.update(signature[..]);
+            if (!XEdDsa.verify(publicKey[..], message.view(), signature[..])) {
+                return Check.fail("a fresh signature does not verify");
+            }
+            var changed = signature;
+            changed[seed % 64] = changed[seed % 64] ^ 1;
+            let accepted: u8 = if (XEdDsa.verify(publicKey[..], message.view(), changed[..])) 1 else 0;
+            hash.update([accepted][..]);
+            hash.update([accepted][..]);
+        }
+    }
+    let digest = hash.finish();
+    return expectHex(
+        digest[..],
+        "8acc89152510d44320ae3597919fd35f7037090e18f56d4a6fc71a7983f3a5ea2f130636a678c22eaa6d715d24c336745a2357b1126360f9d49b06fdd3d0e811",
+    );
+}
+
+fn xeddsaKey(seed: u8) -> X25519PrivateKey {
+    var bytes = [0u8; 32];
+    for (i in 0..32usize) {
+        bytes[i] = seed.wrappingAdd(truncate<u8>(i * 7));
+    }
+    return keyOfBytes(bytes[..]);
+}
+
+@test
+fn xeddsaDeterministicForZAndFreshOtherwise() -> Result<void, TestFailure> {
+    let key = xeddsaKey(1);
+    let publicKey = key.publicKey();
+    let random = fixedRandom(0);
+    let first = XEdDsa.signWith(key, "hello xeddsa".bytes(), borrow random);
+    let second = XEdDsa.signWith(key, "hello xeddsa".bytes(), borrow random);
+    Check.equalBytes(first[..], second[..])?;
+    Check.isTrue(XEdDsa.verify(publicKey[..], "hello xeddsa".bytes(), first[..]), "the signature verifies")?;
+    let fresh = XEdDsa.sign(key, "hello xeddsa".bytes()) ?? { return Check.fail("no random source"); };
+    Check.isTrue(fresh[..] != first[..], "a fresh Z gives another signature")?;
+    Check.isTrue((fresh[63] & 0x80) == 0, "s's top bit is clear")?;
+    return Check.isTrue(XEdDsa.verify(publicKey[..], "hello xeddsa".bytes(), fresh[..]), "it verifies too");
+}
+
+@test
+fn xeddsaRejectsTamperingAndOtherKeys() -> Result<void, TestFailure> {
+    let key = xeddsaKey(2);
+    let publicKey = key.publicKey();
+    let random = fixedRandom(9);
+    let signature = XEdDsa.signWith(key, "original".bytes(), borrow random);
+    Check.isFalse(XEdDsa.verify(publicKey[..], "oriXinal".bytes(), signature[..]), "another message")?;
+    let other = xeddsaKey(4).publicKey();
+    return Check.isFalse(XEdDsa.verify(other[..], "original".bytes(), signature[..]), "another key");
+}
+
+@test
+fn xeddsaRejectsMalformedSignature() -> Result<void, TestFailure> {
+    let key = xeddsaKey(6);
+    let publicKey = key.publicKey();
+    let random = fixedRandom(3);
+    var signature = XEdDsa.signWith(key, [5u8][..], borrow random);
+    Check.isFalse(XEdDsa.verify(publicKey[..], [5u8][..], signature[..63]), "63 bytes")?;
+    Check.isFalse(XEdDsa.verify(publicKey[..32 - 1], [5u8][..], signature[..]), "a 31-byte key")?;
+    signature[63] = signature[63] | 0x60; // s ≥ 2^253: refused before any arithmetic
+    return Check.isFalse(XEdDsa.verify(publicKey[..], [5u8][..], signature[..]), "s too large");
+}
+
+@test
+fn xeddsaRejectsNonCanonicalAndSmallOrderKeys() -> Result<void, TestFailure> {
+    let key = xeddsaKey(7);
+    let random = fixedRandom(4);
+    let signature = XEdDsa.signWith(key, [1u8][..], borrow random);
+    // u = p (not below p), u = 0 (small order), u = 1 (small order), u = p - 1 = -1 (no Edwards image).
+    var p = [0xFFu8; 32];
+    p[0] = 0xED;
+    p[31] = 0x7F;
+    Check.isFalse(XEdDsa.verify(p[..], [1u8][..], signature[..]), "u = p")?;
+    Check.isFalse(XEdDsa.verify([0u8; 32][..], [1u8][..], signature[..]), "u = 0")?;
+    var one = [0u8; 32];
+    one[0] = 1;
+    Check.isFalse(XEdDsa.verify(one[..], [1u8][..], signature[..]), "u = 1")?;
+    var minusOne = p;
+    minusOne[0] = 0xEC;
+    return Check.isFalse(XEdDsa.verify(minusOne[..], [1u8][..], signature[..]), "u = -1");
+}
