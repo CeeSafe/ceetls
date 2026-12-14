@@ -216,3 +216,38 @@ public struct Sha512 {
         return h.finish();
     }
 }
+
+/// SHA-512/256 (FIPS 180-4 §5.3.6.2): SHA-512 from its own initial hash values, the digest cut to its first 32 bytes.
+/// It is neither SHA-512's digest cut short nor SHA-256. Go's `sha512.Sum512_256`, which NATS hashes JWT claims with.
+public struct Sha512_256 {
+    engine: Sha512Engine;
+
+    /// A digest of no bytes yet.
+    public fn create() -> Sha512_256 => Sha512_256 {
+        engine: Sha512Engine.starting([
+            0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd,
+            0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2,
+        ]),
+    };
+
+    /// Feeds `bytes`.
+    public fn update(borrow mut this, bytes: Slice<u8>) {
+        this.engine.update(bytes);
+    }
+
+    /// The digest of the bytes fed so far. It does not change the state: more bytes may be fed after it.
+    public fn finish(borrow this) -> [u8; 32] {
+        var full = [0u8; 64];
+        this.engine.finishInto(mut full[..]);
+        var digest = [0u8; 32];
+        digest.copyFrom(full[..32]);
+        return digest;
+    }
+
+    /// The digest of `bytes`, in one call.
+    public fn of(bytes: Slice<u8>) -> [u8; 32] {
+        var h = Sha512_256.create();
+        h.update(bytes);
+        return h.finish();
+    }
+}
