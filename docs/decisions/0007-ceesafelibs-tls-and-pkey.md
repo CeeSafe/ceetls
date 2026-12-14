@@ -347,3 +347,12 @@ About 2½ weeks.
   for nats-ceesafe's `/varz` `tls_cert_not_after` (nats-server reports the leaf's NotAfter). `tls`'s OpenSSL API had
   no such call; it is an addition, not a difference. **Test:** `certificateNotAfter` (localhost.pem's
   2126-10-11T22:11:07Z; a cut certificate is an error).
+- 2026-12-14: `TlsStream.peerCertificate(out)` and `peerCertificateCount()`, beside `hasPeerCertificate`, give the
+  peer's own certificate (DER) and how many it presented, on either side, as `ServerConnection.peerCertificate`
+  does for the engine; and core's `Certificate.subjectAttributes()` and `subjectAltNames()` give the subject's
+  attributes (RDN index, OID, tag, value) and the subjectAltName's GeneralNames as encoded. They are for
+  nats-ceesafe's `verify_and_map`, which matches the client's email, DNS and URI names and its subject, formatted as
+  Go does, against user names; nats logs when there is more than one peer certificate. Additions, not differences.
+  **Tests:** `roundTripLargePayload` and `requiresClientCertificate` (the certificate each end sees through the
+  stream is the other's, byte for byte), `subjectAttributesInDerOrder` and `subjectAltNamesInDerOrder` (a
+  multi-valued RDN, T61String and IA5String values, and nine names of six kinds).

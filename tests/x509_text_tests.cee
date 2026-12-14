@@ -61,3 +61,69 @@ fn subjectAndNamesAsOpenSslWritesThem() -> Result<void, TestFailure> {
     Check.equalBytes(clientSubject.view(), "CN=test client".bytes())?;
     return Check.equalU64(clientNames.length as u64, 0);
 }
+
+/// `pem`'s certificate.
+fn certificateOf(pem: StringView) -> Result<Certificate, AllocError> {
+    return match (Certificate.parse(certificateDerOf(pem).view())) {
+        Ok(c) => Ok(c),
+        Err(CertificateError.OutOfMemory) => Err(AllocError.OutOfMemory),
+        Err(_) => { panic("the certificate"); }
+    };
+}
+
+/// Whether `a` is the attribute in RDN `rdn` with OID `oid`, tag `tag` and value `value`.
+fn checkAttribute(
+    a: borrow NameAttribute,
+    rdn: usize,
+    oid: Slice<u8>,
+    tag: u8,
+    value: Slice<u8>,
+) -> Result<void, TestFailure> {
+    Check.equalU64(a.rdn as u64, rdn as u64)?;
+    Check.equalBytes(a.oid.view(), oid)?;
+    Check.equalU64(a.tag as u64, tag as u64)?;
+    return Check.equalBytes(a.value.view(), value);
+}
+
+@test
+fn subjectAttributesInDerOrder() -> Result<void, TestFailure> {
+    let c = certificateOf(trickyPem())!;
+    let a = c.subjectAttributes()!;
+    Check.equalU64(a.length as u64, 8)?;
+    let dc: [u8; 10] = [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x19];
+    checkAttribute(a[0], 0, dc[..], 0x16, "example".bytes())?;
+    checkAttribute(a[1], 1, dc[..], 0x16, "com".bytes())?;
+    checkAttribute(a[2], 2, [0x55u8, 0x04, 0x06][..], 0x13, "US".bytes())?;
+    checkAttribute(a[3], 3, [0x55u8, 0x04, 0x0a][..], 0x14, "Ex, \"ample\" <Co>; a+b".bytes())?;
+    checkAttribute(a[4], 4, [0x55u8, 0x04, 0x0b][..], 0x14, "#hash and trailing ".bytes())?;
+    // The multi-valued RDN: serialNumber=42+CN=café test, the CN in T61String's Latin-1.
+    checkAttribute(a[5], 5, [0x55u8, 0x04, 0x05][..], 0x13, "42".bytes())?;
+    let cafe: [u8; 9] = [0x63, 0x61, 0x66, 0xe9, 0x20, 0x74, 0x65, 0x73, 0x74];
+    checkAttribute(a[6], 5, [0x55u8, 0x04, 0x03][..], 0x14, cafe[..])?;
+    let email: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01];
+    checkAttribute(a[7], 6, email[..], 0x16, "a@example.com".bytes())?;
+    let client = certificateOf(webClientPem())!.subjectAttributes()!;
+    Check.equalU64(client.length as u64, 1)?;
+    return checkAttribute(client[0], 0, [0x55u8, 0x04, 0x03][..], 0x0c, "test client".bytes());
+}
+
+@test
+fn subjectAltNamesInDerOrder() -> Result<void, TestFailure> {
+    let c = certificateOf(trickyPem())!;
+    let n = c.subjectAltNames()!;
+    Check.equalU64(n.length as u64, 9)?;
+    let kinds: [u8; 9] = [2, 2, 7, 7, 7, 1, 6, 8, 4];
+    for (i in 0..9) {
+        Check.equalU64(n[i].kind as u64, kinds[i] as u64)?;
+    }
+    Check.equalBytes(n[0].value.view(), "a.example".bytes())?;
+    Check.equalBytes(n[1].value.view(), "*.b.example".bytes())?;
+    Check.equalBytes(n[2].value.view(), [127u8, 0, 0, 1][..])?;
+    Check.equalU64(n[3].value.length as u64, 16)?;
+    Check.equalBytes(n[5].value.view(), "x@example.com".bytes())?;
+    Check.equalBytes(n[6].value.view(), "https://example.com/p".bytes())?;
+    Check.equalBytes(n[7].value.view(), [0x2au8, 0x03, 0x04][..])?;
+    Check.equalU64(n[8].value[0] as u64, 0x30)?; // the directoryName's Name SEQUENCE
+    let none = certificateOf(webClientPem())!.subjectAltNames()!;
+    return Check.equalU64(none.length as u64, 0);
+}

@@ -724,6 +724,28 @@ struct CertificateFields {
     }
 }
 
+/// One attribute of a Name (RFC 5280 §4.1.2.4), as it is encoded.
+public struct NameAttribute {
+    /// Which RDN, the Name's SETs counted from 0 in DER order; the attributes of a multi-valued RDN share it.
+    public rdn: usize;
+    /// The attribute type's OID, its content bytes (55 04 03 for commonName).
+    public oid: Vector<u8>;
+    /// The value's tag: 0x13 PrintableString, 0x0c UTF8String, 0x16 IA5String, 0x14 T61String, 0x1e BMPString, ...
+    public tag: u8;
+    /// The value's content bytes, as encoded.
+    public value: Vector<u8>;
+}
+
+/// One GeneralName of a subjectAltName (RFC 5280 §4.2.1.6), as it is encoded.
+public struct GeneralName {
+    /// The context tag's number: 0 otherName, 1 rfc822Name, 2 dNSName, 4 directoryName, 6 URI, 7 iPAddress,
+    /// 8 registeredID.
+    public kind: u8;
+    /// The content bytes: the text of an rfc822Name, dNSName or URI; 4 or 16 bytes of an iPAddress; the Name
+    /// SEQUENCE, tag included, of a directoryName.
+    public value: Vector<u8>;
+}
+
 /// An X.509 certificate, read and kept with its DER.
 public struct Certificate {
     bytes: Vector<u8>;
@@ -768,6 +790,50 @@ public struct Certificate {
     /// when there is none.
     public fn namesText(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> =>
         appendGeneralNames(out, this.bytes.view(), this.f.subjectAltName.start, this.f.subjectAltName.end);
+
+    /// Every attribute of the subject Name, in DER order, the attributes of a multi-valued RDN in their SET's order:
+    /// the parts a caller formats or matches in its own way (nats-server's verify_and_map, for one).
+    public fn subjectAttributes(borrow this) -> Result<Vector<NameAttribute>, AllocError> {
+        var out = Vector<NameAttribute>.create();
+        let der = this.bytes.view();
+        let name = derRead(der, this.f.subject.start, this.f.subject.end) ?? { return Ok(out); };
+        var rdn: usize = 0;
+        var at = name.start;
+        while (at < name.end) {
+            // parse checked that the subject is a Name.
+            let set = derExpect(der, at, name.end, DER_SET) ?? { return Ok(out); };
+            var a = set.start;
+            while (a < set.end) {
+                let atv = derExpect(der, a, set.end, DER_SEQUENCE) ?? { return Ok(out); };
+                let oid = derExpect(der, atv.start, atv.end, DER_OID) ?? { return Ok(out); };
+                let value = derRead(der, oid.next, atv.end) ?? { return Ok(out); };
+                var oidBytes = Vector<u8>.create();
+                oidBytes.extend(der[oid.start..oid.end])?;
+                var valueBytes = Vector<u8>.create();
+                valueBytes.extend(der[value.start..value.end])?;
+                out.push(NameAttribute { rdn: rdn, oid: oidBytes, tag: value.tag, value: valueBytes })?;
+                a = atv.next;
+            }
+            rdn += 1;
+            at = set.next;
+        }
+        return Ok(out);
+    }
+
+    /// The subjectAltName's names, in DER order; none when it has no subjectAltName.
+    public fn subjectAltNames(borrow this) -> Result<Vector<GeneralName>, AllocError> {
+        var out = Vector<GeneralName>.create();
+        let der = this.bytes.view();
+        var at = this.f.subjectAltName.start;
+        while (at < this.f.subjectAltName.end) {
+            let name = derRead(der, at, this.f.subjectAltName.end) ?? { return Ok(out); };
+            var bytes = Vector<u8>.create();
+            bytes.extend(der[name.start..name.end])?;
+            out.push(GeneralName { kind: name.tag & 0x1f, value: bytes })?;
+            at = name.next;
+        }
+        return Ok(out);
+    }
 
     /// The time from which it is valid, in seconds since 1970-01-01 UTC.
     public fn notBefore(borrow this) -> i64 => this.f.validFrom;

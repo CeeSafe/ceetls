@@ -382,6 +382,27 @@ public struct TlsStream {
         Engine.Client(c) => c.peerCertificates().length > 0,
     };
 
+    /// How many certificates the peer presented, its own first; 0 when none.
+    public fn peerCertificateCount(borrow this) -> usize => match (borrow this.engine) {
+        Engine.Server(s) => s.peerCertificates().length,
+        Engine.Client(c) => c.peerCertificates().length,
+    };
+
+    /// The peer's own certificate's DER, the first it presented, copied into `out` (cleared first): false, and `out`
+    /// empty, when it presented none.
+    public fn peerCertificate(borrow this, out: borrow mut Vector<u8>) -> Result<bool, TlsError> {
+        out.clear();
+        let chain = match (borrow this.engine) {
+            Engine.Server(s) => s.peerCertificates(),
+            Engine.Client(c) => c.peerCertificates(),
+        };
+        if (chain.length == 0) {
+            return Ok(false);
+        }
+        grown(out.extend(chain[0].view()))?;
+        return Ok(true);
+    }
+
     /// The underlying TCP stream, for its addresses and socket options. Reading or writing it directly would corrupt
     /// the TLS session.
     public fn tcp(borrow this) -> borrow AsyncTcpStream => borrow this.stream;
