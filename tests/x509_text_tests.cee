@@ -72,7 +72,13 @@ fn certificateOf(pem: StringView) -> Result<Certificate, AllocError> {
 }
 
 /// Whether `a` is the attribute in RDN `rdn` with OID `oid`, tag `tag` and value `value`.
-fn checkAttribute(a: borrow NameAttribute, rdn: usize, oid: Slice<u8>, tag: u8, value: Slice<u8>) -> Result<void, TestFailure> {
+fn checkAttribute(
+    a: borrow NameAttribute,
+    rdn: usize,
+    oid: Slice<u8>,
+    tag: u8,
+    value: Slice<u8>,
+) -> Result<void, TestFailure> {
     Check.equalU64(a.rdn as u64, rdn as u64)?;
     Check.equalBytes(a.oid.view(), oid)?;
     Check.equalU64(a.tag as u64, tag as u64)?;
@@ -92,7 +98,8 @@ fn subjectAttributesInDerOrder() -> Result<void, TestFailure> {
     checkAttribute(a[4], 4, [0x55u8, 0x04, 0x0b][..], 0x14, "#hash and trailing ".bytes())?;
     // The multi-valued RDN: serialNumber=42+CN=café test, the CN in T61String's Latin-1.
     checkAttribute(a[5], 5, [0x55u8, 0x04, 0x05][..], 0x13, "42".bytes())?;
-    checkAttribute(a[6], 5, [0x55u8, 0x04, 0x03][..], 0x14, [0x63u8, 0x61, 0x66, 0xe9, 0x20, 0x74, 0x65, 0x73, 0x74][..])?;
+    let cafe: [u8; 9] = [0x63, 0x61, 0x66, 0xe9, 0x20, 0x74, 0x65, 0x73, 0x74];
+    checkAttribute(a[6], 5, [0x55u8, 0x04, 0x03][..], 0x14, cafe[..])?;
     let email: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01];
     checkAttribute(a[7], 6, email[..], 0x16, "a@example.com".bytes())?;
     let client = certificateOf(webClientPem())!.subjectAttributes()!;
