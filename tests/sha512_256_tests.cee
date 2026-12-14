@@ -1,0 +1,58 @@
+// SHA-512/256 (FIPS 180-4 §5.3.6.2): "abc" is FIPS 180-4's example; every expected value is Go's
+// crypto/sha512.Sum512_256 (2026-12-14), the function nats-server hashes JWT claims with. SHA-512's own tests are in
+// sha512_tests.cee: the two share the engine.
+
+@test
+fn sha512_256Empty() -> Result<void, TestFailure> {
+    let text: StringView = "";
+    let d = Sha512_256.of(text.bytes());
+    return expectHex(d[..], "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a");
+}
+
+@test
+fn sha512_256Abc() -> Result<void, TestFailure> {
+    let text: StringView = "abc";
+    let d = Sha512_256.of(text.bytes());
+    return expectHex(d[..], "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23");
+}
+
+@test
+fn sha512_256TwoBlocks() -> Result<void, TestFailure> {
+    let text: StringView = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let d = Sha512_256.of(text.bytes());
+    return expectHex(d[..], "bde8e1f9f19bb9fd3406c90ec6bc47bd36d8ada9f11880dbc8a22a7078b6a461");
+}
+
+@test
+fn sha512_256Million() -> Result<void, TestFailure> {
+    var data = Vector<u8>.withCapacity(1000000)!;
+    for (i in 0..1000000) {
+        data.push('a')!;
+    }
+    let d = Sha512_256.of(data.view());
+    return expectHex(d[..], "9a59a052930187a97038cae692f30708aa6491923ef5194394dc68d56c74fb21");
+}
+
+@test
+fn sha512_256InPieces() -> Result<void, TestFailure> {
+    // 0..255 three times, fed in pieces of 1, 127, 128, 129 and the rest; `finish` leaves the state as it was.
+    var data = Vector<u8>.withCapacity(768)!;
+    for (k in 0..3) {
+        for (i in 0..256) {
+            data.push(truncate<u8>(i))!;
+        }
+    }
+    var h = Sha512_256.create();
+    h.update(data.view()[0..1]);
+    h.update(data.view()[1..128]);
+    h.update(data.view()[128..256]);
+    h.update(data.view()[256..385]);
+    h.update(data.view()[385..]);
+    let expected = "88f84a27d653b407bc4c1a06b66cff888558af2700f32bb39ee65ee2675688a9";
+    let first = h.finish();
+    expectHex(first[..], expected)?;
+    let again = h.finish();
+    expectHex(again[..], expected)?;
+    let whole = Sha512_256.of(data.view());
+    return expectHex(whole[..], expected);
+}
