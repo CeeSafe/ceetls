@@ -1,0 +1,132 @@
+// NaCl's box (crypto_box_curve25519xsalsa20poly1305) and its X25519 keys (ADR 0009): what nkeys' curve keys
+// ("xkeys") seal with, and so nats-server's auth_callout encryption. The same bytes as golang.org/x/crypto/nacl/box:
+// - the box key is HSalsa20(X25519(own private, peer public), 16 zero bytes);
+// - sealing is secretbox: the XSalsa20 stream under the box key and the 24-byte nonce, whose first 32 bytes are the
+//   Poly1305 key and whose following bytes encrypt the message; the sealed form is the 16-byte tag, then the
+//   ciphertext.
+// One difference: a peer key that gives the all-zero X25519 result (a point of small order) is refused (BadKey), as
+// RFC 7748 §6.1 lets a protocol do. Go's box goes on with an all-zero secret; no honestly made key gives one.
+
+import ceetls;
+
+/// Why a box could not be sealed or opened.
+@derive(Equal)
+public enum BoxError {
+    /// A key is not 32 bytes, or the peer's public key is a point of small order.
+    BadKey,
+    /// The nonce is not 24 bytes.
+    BadNonce,
+    /// The sealed bytes are shorter than a tag, or their tag does not check: they were not sealed by this pair of
+    /// keys with this nonce, or were changed.
+    Forged,
+    OutOfMemory,
+}
+
+fn boxed<T>(r: Result<T, AllocError>) -> Result<T, BoxError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(BoxError.OutOfMemory),
+};
+
+/// NaCl's box with X25519 keys, as raw 32-byte keys: the framing of a key (nkeys' base32 'X' keys, say) is the
+/// caller's. **A nonce must never be used twice with one pair of keys**: 24 random bytes per box serve.
+public struct CryptoBox {
+    /// A new private key, 32 random bytes; `Failed` when the system has no random source.
+    public fn generatePrivateKey() -> Result<[u8; 32], KeyError> {
+        var key = [0u8; 32];
+        if (Random.fill(mut key[..]).isErr()) {
+            return Err(KeyError.Failed);
+        }
+        return Ok(key);
+    }
+
+    /// The public key of private key `privateKey`: X25519(privateKey, 9). Null unless it is 32 bytes.
+    public fn publicKey(privateKey: Slice<u8>) -> [u8; 32]? {
+        let key = X25519PrivateKey.fromBytes(privateKey) ?? { return null; };
+        return Some(key.publicKey());
+    }
+
+    /// Seals `message` for the holder of `peerPublic`'s private key, from the holder of `ownPrivate`, under `nonce`
+    /// (24 bytes), and appends the tag and ciphertext, `message.length + 16` bytes, to `out`.
+    public fn seal(
+        message: Slice<u8>,
+        nonce: Slice<u8>,
+        peerPublic: Slice<u8>,
+        ownPrivate: Slice<u8>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<void, BoxError> {
+        if (nonce.length != 24) {
+            return Err(BoxError.BadNonce);
+        }
+        var key = boxKey(peerPublic, ownPrivate)?;
+        var sealed = Vector<u8>.withCapacity(16 + message.length).ok() ?? {
+            Secret.wipe(mut key);
+            return Err(BoxError.OutOfMemory);
+        };
+        let zeros = [0u8; 16];
+        let grown = sealed.extend(zeros[..]).isOk() && sealed.extend(message).isOk();
+        if (!grown) {
+            Secret.wipe(mut key);
+            return Err(BoxError.OutOfMemory);
+        }
+        var polyKey = [0u8; 32];
+        let _ = Salsa20.xorExtended(key[..], nonce, 0, mut polyKey[..]);
+        let body = sealed.viewMut();
+        let _ = Salsa20.xorExtended(key[..], nonce, 32, mut body[16..]);
+        Secret.wipe(mut key);
+        let tag = Poly1305.of(polyKey[..], sealed.view()[16..]) ?? { panic("a Poly1305 key is 32 bytes"); };
+        Secret.wipe(mut polyKey);
+        let head = sealed.viewMut();
+        head[..16].copyFrom(tag[..]);
+        return boxed(out.extend(sealed.view()));
+    }
+
+    /// Opens `sealed` (the tag, then the ciphertext) from the holder of `peerPublic`'s private key, to the holder
+    /// of `ownPrivate`, under `nonce`, and appends the message to `out`. `Forged`, and nothing appended, when the tag
+    /// does not check: nothing is decrypted before it does.
+    public fn open(
+        sealed: Slice<u8>,
+        nonce: Slice<u8>,
+        peerPublic: Slice<u8>,
+        ownPrivate: Slice<u8>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<void, BoxError> {
+        if (nonce.length != 24) {
+            return Err(BoxError.BadNonce);
+        }
+        if (sealed.length < 16) {
+            return Err(BoxError.Forged);
+        }
+        var key = boxKey(peerPublic, ownPrivate)?;
+        var polyKey = [0u8; 32];
+        let _ = Salsa20.xorExtended(key[..], nonce, 0, mut polyKey[..]);
+        let tag = Poly1305.of(polyKey[..], sealed[16..]) ?? { panic("a Poly1305 key is 32 bytes"); };
+        Secret.wipe(mut polyKey);
+        if (!ConstantTime.equal(tag[..], sealed[..16])) {
+            Secret.wipe(mut key);
+            return Err(BoxError.Forged);
+        }
+        var message = Vector<u8>.withCapacity(sealed.length - 16).ok() ?? {
+            Secret.wipe(mut key);
+            return Err(BoxError.OutOfMemory);
+        };
+        if (message.extend(sealed[16..]).isErr()) {
+            Secret.wipe(mut key);
+            return Err(BoxError.OutOfMemory);
+        }
+        let plain = message.viewMut();
+        let _ = Salsa20.xorExtended(key[..], nonce, 32, plain);
+        Secret.wipe(mut key);
+        return boxed(out.extend(message.view()));
+    }
+}
+
+/// The box key of a pair: HSalsa20(X25519(ownPrivate, peerPublic), 16 zero bytes), NaCl's crypto_box_beforenm.
+/// `BadKey` for keys that are not 32 bytes and for the all-zero X25519 result.
+fn boxKey(peerPublic: Slice<u8>, ownPrivate: Slice<u8>) -> Result<[u8; 32], BoxError> {
+    let mine = X25519PrivateKey.fromBytes(ownPrivate) ?? { return Err(BoxError.BadKey); };
+    var shared = mine.sharedSecret(peerPublic) ?? { return Err(BoxError.BadKey); };
+    let zeros = [0u8; 16];
+    let key = Salsa20.hsalsa20(shared[..], zeros[..]) ?? { panic("HSalsa20 takes 32 and 16 bytes"); };
+    Secret.wipe(mut shared);
+    return Ok(key);
+}

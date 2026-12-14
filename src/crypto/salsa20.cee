@@ -1,0 +1,133 @@
+// Salsa20/20, HSalsa20 and XSalsa20 (Bernstein, "The Salsa20 family of stream ciphers" and "Extending the Salsa20
+// nonce"): the stream cipher of NaCl's secretbox and box, which ceetls_pkey's CryptoBox builds (ADR 0009). Only
+// additions, XORs and rotations by constants: no branch and no table on the key or the data. Nothing allocates.
+
+/// "expand 32-byte k", as four little-endian words: the diagonal of the state.
+const SALSA_CONSTANTS: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+
+/// The 16-word input of Salsa20 and HSalsa20: the constants on the diagonal (words 0, 5, 10, 15), the key in words
+/// 1–4 and 11–14, and `middle` (the 8-byte nonce and 8-byte counter, or HSalsa20's 16-byte nonce) in words 6–9.
+fn salsaInput(key: Slice<u8>, middle: borrow [u8; 16]) -> [u32; 16] {
+    var x = [0u32; 16];
+    x[0] = SALSA_CONSTANTS[0];
+    x[5] = SALSA_CONSTANTS[1];
+    x[10] = SALSA_CONSTANTS[2];
+    x[15] = SALSA_CONSTANTS[3];
+    for (k in 0..4usize) {
+        x[1 + k] = key.readLE<u32>(4 * k);
+        x[11 + k] = key.readLE<u32>(16 + 4 * k);
+        x[6 + k] = middle[..].readLE<u32>(4 * k);
+    }
+    return x;
+}
+
+/// Salsa20's 20 rounds on `x`, in place: ten double rounds, each a column round then a row round.
+fn salsaRounds(x: borrow mut [u32; 16]) {
+    for (r in 0..10usize) {
+        // Columns.
+        x[4] ^= x[0].wrappingAdd(x[12]).rotateLeft(7);
+        x[8] ^= x[4].wrappingAdd(x[0]).rotateLeft(9);
+        x[12] ^= x[8].wrappingAdd(x[4]).rotateLeft(13);
+        x[0] ^= x[12].wrappingAdd(x[8]).rotateLeft(18);
+        x[9] ^= x[5].wrappingAdd(x[1]).rotateLeft(7);
+        x[13] ^= x[9].wrappingAdd(x[5]).rotateLeft(9);
+        x[1] ^= x[13].wrappingAdd(x[9]).rotateLeft(13);
+        x[5] ^= x[1].wrappingAdd(x[13]).rotateLeft(18);
+        x[14] ^= x[10].wrappingAdd(x[6]).rotateLeft(7);
+        x[2] ^= x[14].wrappingAdd(x[10]).rotateLeft(9);
+        x[6] ^= x[2].wrappingAdd(x[14]).rotateLeft(13);
+        x[10] ^= x[6].wrappingAdd(x[2]).rotateLeft(18);
+        x[3] ^= x[15].wrappingAdd(x[11]).rotateLeft(7);
+        x[7] ^= x[3].wrappingAdd(x[15]).rotateLeft(9);
+        x[11] ^= x[7].wrappingAdd(x[3]).rotateLeft(13);
+        x[15] ^= x[11].wrappingAdd(x[7]).rotateLeft(18);
+        // Rows.
+        x[1] ^= x[0].wrappingAdd(x[3]).rotateLeft(7);
+        x[2] ^= x[1].wrappingAdd(x[0]).rotateLeft(9);
+        x[3] ^= x[2].wrappingAdd(x[1]).rotateLeft(13);
+        x[0] ^= x[3].wrappingAdd(x[2]).rotateLeft(18);
+        x[6] ^= x[5].wrappingAdd(x[4]).rotateLeft(7);
+        x[7] ^= x[6].wrappingAdd(x[5]).rotateLeft(9);
+        x[4] ^= x[7].wrappingAdd(x[6]).rotateLeft(13);
+        x[5] ^= x[4].wrappingAdd(x[7]).rotateLeft(18);
+        x[11] ^= x[10].wrappingAdd(x[9]).rotateLeft(7);
+        x[8] ^= x[11].wrappingAdd(x[10]).rotateLeft(9);
+        x[9] ^= x[8].wrappingAdd(x[11]).rotateLeft(13);
+        x[10] ^= x[9].wrappingAdd(x[8]).rotateLeft(18);
+        x[12] ^= x[15].wrappingAdd(x[14]).rotateLeft(7);
+        x[13] ^= x[12].wrappingAdd(x[15]).rotateLeft(9);
+        x[14] ^= x[13].wrappingAdd(x[12]).rotateLeft(13);
+        x[15] ^= x[14].wrappingAdd(x[13]).rotateLeft(18);
+    }
+}
+
+/// The Salsa20 family: the stream cipher with an 8-byte nonce, HSalsa20 (which turns a key and a 16-byte nonce into
+/// a new key), and XSalsa20 (a 24-byte nonce, through HSalsa20). Callers wipe the keys they pass.
+public struct Salsa20 {
+    /// HSalsa20(key, nonce): 32 bytes, the input's words 0, 5, 10, 15, 6, 7, 8 and 9 after the rounds, with no final
+    /// addition. Null unless `key` is 32 bytes and `nonce` 16.
+    public fn hsalsa20(key: Slice<u8>, nonce: Slice<u8>) -> [u8; 32]? {
+        if (key.length != 32 || nonce.length != 16) {
+            return null;
+        }
+        var middle = [0u8; 16];
+        middle[..].copyFrom(nonce);
+        var x = salsaInput(key, borrow middle);
+        salsaRounds(mut x);
+        var out = [0u8; 32];
+        let picked = [0usize, 5, 10, 15, 6, 7, 8, 9];
+        for (k in 0..8usize) {
+            out[..].writeLE(4 * k, x[picked[k]]);
+        }
+        Secret.wipe(mut x);
+        return Some(out);
+    }
+
+    /// XORs `data` with Salsa20/20's key stream for `key` (32 bytes) and `nonce` (8 bytes) from byte `offset` of the
+    /// stream (block offset / 64, counted from 0). False, and `data` unchanged, unless the key and nonce have their
+    /// lengths.
+    public fn xor(key: Slice<u8>, nonce: Slice<u8>, offset: u64, data: SliceMut<u8>) -> bool {
+        if (key.length != 32 || nonce.length != 8) {
+            return false;
+        }
+        var middle = [0u8; 16];
+        middle[..8].copyFrom(nonce);
+        var block = [0u8; 64];
+        var counter = offset / 64;
+        var skip = (offset % 64) as usize;
+        var done: usize = 0;
+        while (done < data.length) {
+            middle[..].writeLE(8, counter);
+            var input = salsaInput(key, borrow middle);
+            var x = input;
+            salsaRounds(mut x);
+            for (k in 0..16usize) {
+                block[..].writeLE(4 * k, x[k].wrappingAdd(input[k]));
+            }
+            Secret.wipe(mut input);
+            Secret.wipe(mut x);
+            let n: usize = if (data.length - done < 64 - skip) data.length - done else 64 - skip;
+            for (k in 0..n) {
+                data[done + k] ^= block[skip + k];
+            }
+            done += n;
+            skip = 0;
+            counter = counter.wrappingAdd(1);
+        }
+        Secret.wipe(mut block);
+        return true;
+    }
+
+    /// XSalsa20: XORs `data` with the key stream for `key` (32 bytes) and `nonce` (24 bytes) from byte `offset`: the
+    /// Salsa20 stream under HSalsa20(key, nonce[..16]) and nonce[16..]. False, and `data` unchanged, unless the key
+    /// and nonce have their lengths.
+    public fn xorExtended(key: Slice<u8>, nonce: Slice<u8>, offset: u64, data: SliceMut<u8>) -> bool {
+        if (key.length != 32 || nonce.length != 24) {
+            return false;
+        }
+        var subkey = Salsa20.hsalsa20(key, nonce[..16]) ?? { return false; };
+        let ok = Salsa20.xor(subkey[..], nonce[16..], offset, data);
+        Secret.wipe(mut subkey);
+        return ok;
+    }
+}
