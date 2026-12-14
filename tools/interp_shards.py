@@ -39,6 +39,12 @@ SHARDS = [
 ]
 REST_SHARDS = 2
 
+# Tests run natively only (the native jobs run every test): each would take hours in the interpreter. A filter of the
+# rest never takes them.
+NATIVE_ONLY = [
+    "xeddsaRustTranscript",  # whatsapp-rust's whole transcript: ~11,000 scalar multiplications, ~2 s each interpreted
+]
+
 
 def names():
     listed = subprocess.run(["ceesafec", "test", "--list"], check=True, capture_output=True, text=True).stdout
@@ -47,7 +53,7 @@ def names():
 
 def plan(all_names):
     """The shards' filters, the rest's dealt to the last REST_SHARDS; fails if two filters take one test."""
-    taken = {}
+    taken = {n: "native only" for n in all_names if n in NATIVE_ONLY}
     for shard in SHARDS:
         for f in shard:
             for n in all_names:
