@@ -1,0 +1,124 @@
+// CryptoBox (ADR 0009) against golang.org/x/crypto/nacl/box, the box nats-server's nkeys use: the vectors in
+// tests/fixtures/nacl_box_vectors.txt, made by tests/fixtures/nacl_box_vectors.go.
+
+import ceetls;
+
+fn unhex(text: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i + 1 < text.length) {
+        out.push(nibble(text[i]) << 4 | nibble(text[i + 1]))!;
+        i += 2;
+    }
+    return out;
+}
+
+fn nibble(c: u8) -> u8 => if (c >= 'a') c - 'a' + 10 else c - '0';
+
+/// The vectors' lines, each split at its spaces into seven fields.
+fn vectors() -> Vector<Vector<Vector<u8>>> {
+    let text = fixture("nacl_box_vectors.txt");
+    var lines = Vector<Vector<Vector<u8>>>.create();
+    var fields = Vector<Vector<u8>>.create();
+    var start: usize = 0;
+    for (i in 0..text.length) {
+        let c = text[i];
+        if (c == ' ' || c == '\n') {
+            fields.push(unhex(text.view()[start..i]))!;
+            start = i + 1;
+            if (c == '\n') {
+                lines.push(fields)!;
+                fields = Vector<Vector<u8>>.create();
+            }
+        }
+    }
+    return lines;
+}
+
+@test
+fn sealsAndOpensAsGoDoes() -> Result<void, TestFailure> {
+    let all = vectors();
+    Check.isTrue(all.length == 12, "twelve vectors")?;
+    for (v in all) {
+        Check.isTrue(v.length == 7, "seven fields")?;
+        let a = v[0].view();
+        let b = v[2].view();
+        let nonce = v[4].view();
+        let message = v[5].view();
+        let sealed = v[6].view();
+        let publicA = CryptoBox.publicKey(a)!;
+        let publicB = CryptoBox.publicKey(b)!;
+        Check.equalBytes(publicA[..], v[1].view())?;
+        Check.equalBytes(publicB[..], v[3].view())?;
+        var ours = Vector<u8>.create();
+        CryptoBox.seal(message, nonce, publicB[..], a, mut ours)!;
+        Check.equalBytes(ours.view(), sealed)?;
+        // The recipient opens with the sender's public key and its own private key.
+        var opened = Vector<u8>.create();
+        CryptoBox.open(sealed, nonce, publicA[..], b, mut opened)!;
+        Check.equalBytes(opened.view(), message)?;
+    }
+    return Ok();
+}
+
+fn openFails(sealed: Slice<u8>, nonce: Slice<u8>, peer: Slice<u8>, mine: Slice<u8>, expected: BoxError) -> bool {
+    var out = Vector<u8>.create();
+    return match (CryptoBox.open(sealed, nonce, peer, mine, mut out)) {
+        Ok() => false,
+        Err(e) => e == expected && out.length == 0,
+    };
+}
+
+@test
+fn refusesWhatDoesNotCheck() -> Result<void, TestFailure> {
+    let all = vectors();
+    let v = all[10].view(); // 200 bytes
+    let publicA = v[1].view();
+    let b = v[2].view();
+    let nonce = v[4].view();
+    var sealed = Vector<u8>.create();
+    sealed.extend(v[6].view())!;
+    Check.isTrue(openFails(sealed.view(), nonce, publicA, b, BoxError.Forged) == false, "the vector opens")?;
+    // A changed byte in the tag, in the ciphertext, or a changed nonce: Forged, nothing appended.
+    for (at in [0usize, 15, 16, 100, 215]) {
+        var changed = Vector<u8>.create();
+        changed.extend(sealed.view())!;
+        changed[at] ^= 1;
+        Check.isTrue(openFails(changed.view(), nonce, publicA, b, BoxError.Forged), "a changed byte")?;
+    }
+    var otherNonce = Vector<u8>.create();
+    otherNonce.extend(nonce)!;
+    otherNonce[23] ^= 0x80;
+    Check.isTrue(openFails(sealed.view(), otherNonce.view(), publicA, b, BoxError.Forged), "another nonce")?;
+    // The wrong keys: another sender's public key.
+    Check.isTrue(openFails(sealed.view(), nonce, all[0][1].view(), b, BoxError.Forged), "another sender")?;
+    // Shapes.
+    Check.isTrue(openFails(sealed.view()[..15], nonce, publicA, b, BoxError.Forged), "shorter than a tag")?;
+    Check.isTrue(openFails(sealed.view(), nonce[..23], publicA, b, BoxError.BadNonce), "a short nonce")?;
+    Check.isTrue(openFails(sealed.view(), nonce, publicA[..31], b, BoxError.BadKey), "a short public key")?;
+    Check.isTrue(openFails(sealed.view(), nonce, publicA, b[..31], BoxError.BadKey), "a short private key")?;
+    // A point of small order (here 0) makes an all-zero X25519 result: refused rather than used.
+    let zero = [0u8; 32];
+    Check.isTrue(openFails(sealed.view(), nonce, zero[..], b, BoxError.BadKey), "a small-order public key")?;
+    var out = Vector<u8>.create();
+    let sealedToZero = CryptoBox.seal("x".bytes(), nonce, zero[..], b, mut out);
+    return Check.isTrue(sealedToZero.isErr() && out.length == 0, "sealing to a small-order key");
+}
+
+@test
+fn generatedKeysRoundTrip() -> Result<void, TestFailure> {
+    let a = CryptoBox.generatePrivateKey()!;
+    let b = CryptoBox.generatePrivateKey()!;
+    Check.isFalse(a[..] == b[..], "two keys differ")?;
+    let publicA = CryptoBox.publicKey(a[..])!;
+    let publicB = CryptoBox.publicKey(b[..])!;
+    var nonce = [0u8; 24];
+    Random.fill(mut nonce[..])!;
+    var sealed = Vector<u8>.create();
+    CryptoBox.seal("auth callout".bytes(), nonce[..], publicB[..], a[..], mut sealed)!;
+    Check.isTrue(sealed.length == 12 + 16, "a tag more than the message")?;
+    var opened = Vector<u8>.create();
+    CryptoBox.open(sealed.view(), nonce[..], publicA[..], b[..], mut opened)!;
+    Check.equalBytes(opened.view(), "auth callout".bytes())?;
+    return Check.isTrue(CryptoBox.publicKey(a[..31]).isNull(), "a 31-byte private key");
+}
