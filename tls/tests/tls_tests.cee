@@ -214,6 +214,9 @@ async fn sendAndSummarize(
     var tls = await TlsStream.connect(tcp, config, "localhost")?;
     seen.version = tls.version();
     seen.peerCertificate = tls.hasPeerCertificate();
+    if (tls.peerCertificateCount() == 0 || !tls.peerCertificate(mut seen.peerDer)?) {
+        return Err(TlsError.Config);
+    }
     await tls.write(payload)?;
     await tls.shutdown()?;
     var reply = [0u8; 17];
@@ -256,6 +259,9 @@ fn roundTripLargePayload() -> Result<void, TestFailure> {
     Check.equalU64(payload.length as u64, readU64(reply[..], 0))?;
     Check.equalU64(checksum(payload.view()), readU64(reply[..], 8))?;
     Check.equalU64(9, reply[16] as u64)?; // the server saw SNI "localhost"
+    var expected = Vector<u8>.create();
+    TlsCertificates.der(fixture("localhost.pem").view(), mut expected)!;
+    Check.isTrue(seen.peerDer.view() == expected.view(), "the stream gives the server's certificate")?;
     Check.equalU64(0x0304, seen.version as u64)?;
     return Check.isTrue(seen.peerCertificate, "the server presented a certificate");
 }
@@ -495,6 +501,9 @@ fn upgradesWithStartTls() -> Result<void, TestFailure> {
 struct Mutual {
     refused: bool;
     serverSawCertificate: bool;
+    /// How many certificates the server saw, and the first, through TlsStream.
+    serverCount: usize;
+    serverDer: Vector<u8>;
 }
 
 async fn echoOneByte(
@@ -507,6 +516,8 @@ async fn echoOneByte(
         Ok(tls) => {
             var t = tls;
             seen.serverSawCertificate = t.hasPeerCertificate();
+            seen.serverCount = t.peerCertificateCount();
+            let _ = t.peerCertificate(mut seen.serverDer)?;
             var one = [0u8; 1];
             if (await t.read(mut one[..])? == 1) {
                 await t.write(one[..])?;
@@ -551,7 +562,7 @@ async fn mutualScenario(
         Err(_) => { return Err(TlsError.Config); }
     };
     var refused = false;
-    var sawCertificate = Mutual { refused: false, serverSawCertificate: false };
+    var sawCertificate = Mutual { refused: false, serverSawCertificate: false, serverCount: 0, serverDer: Vector<u8>.create() };
     await Async.scope(TlsError.OutOfMemory, (s) => {
         s.spawn(async () => await echoOneByte(listener, server, mut sawCertificate));
         s.spawn(async () => {
@@ -561,6 +572,8 @@ async fn mutualScenario(
     })?;
     seen.refused = refused;
     seen.serverSawCertificate = sawCertificate.serverSawCertificate;
+    seen.serverCount = sawCertificate.serverCount;
+    seen.serverDer = sawCertificate.serverDer;
     return Ok();
 }
 
@@ -572,7 +585,7 @@ fn requiresClientCertificate() -> Result<void, TestFailure> {
     server.trustPem(ca.view())!;
 
     let anonymous = testClient();
-    var first = Mutual { refused: false, serverSawCertificate: false };
+    var first = Mutual { refused: false, serverSawCertificate: false, serverCount: 0, serverDer: Vector<u8>.create() };
     let r1 = Async.run(mutualScenario(server, anonymous, mut first));
     expectOk(borrow r1, "the anonymous attempt runs")?;
     Check.isTrue(first.refused, "a client without a certificate is refused")?;
@@ -581,10 +594,15 @@ fn requiresClientCertificate() -> Result<void, TestFailure> {
     let cert = fixture("client.pem");
     let key = fixture("client.key");
     withCert.useCertificate(cert.view(), key.view())!;
-    var second = Mutual { refused: false, serverSawCertificate: false };
+    var second = Mutual { refused: false, serverSawCertificate: false, serverCount: 0, serverDer: Vector<u8>.create() };
     let r2 = Async.run(mutualScenario(server, withCert, mut second));
     expectOk(borrow r2, "the attempt with a certificate runs")?;
     Check.isTrue(!second.refused, "a client with a certificate from the trusted CA is accepted")?;
+    Check.equalU64(first.serverCount as u64, 0)?;
+    Check.equalU64(second.serverCount as u64, 1)?;
+    var clientDer = Vector<u8>.create();
+    TlsCertificates.der(cert.view(), mut clientDer)!;
+    Check.isTrue(second.serverDer.view() == clientDer.view(), "the stream gives the client's certificate")?;
     return Check.isTrue(second.serverSawCertificate, "the server sees the client's certificate");
 }
 
