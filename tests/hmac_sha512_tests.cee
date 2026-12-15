@@ -1,0 +1,124 @@
+// HMAC-SHA-512: RFC 4231 §4.2–4.8, and keys around the 128-byte block from Python's hmac.
+
+/// HMAC-SHA-512 of `data` under `key`, its first `tagLength` bytes, is `hex`.
+fn hmacSha512Case(key: Slice<u8>, data: Slice<u8>, tagLength: usize, hex: StringView) -> Result<void, TestFailure> {
+    let tag = HmacSha512.of(key, data);
+    expectHex(tag[..tagLength], hex)?;
+    // Fed a byte at a time, and from a clone taken half way.
+    var h = HmacSha512.create(key);
+    let half = data.length / 2;
+    for (k in 0..half) {
+        h.update(data[k..k + 1]);
+    }
+    var copy = h.clone();
+    h.update(data[half..]);
+    copy.update(data[half..]);
+    let a = h.finish();
+    let b = copy.finish();
+    expectHex(a[..tagLength], hex)?;
+    return expectHex(b[..tagLength], hex);
+}
+
+@test
+fn hmacSha512Rfc4231() -> Result<void, TestFailure> {
+    let key1 = repeated(0x0b, 20);
+    let data1: StringView = "Hi There";
+    hmacSha512Case(
+        key1.view(),
+        data1.bytes(),
+        64,
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+    )?;
+
+    let key2: StringView = "Jefe";
+    let data2: StringView = "what do ya want for nothing?";
+    hmacSha512Case(
+        key2.bytes(),
+        data2.bytes(),
+        64,
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+    )?;
+
+    let key3 = repeated(0xaa, 20);
+    let data3 = repeated(0xdd, 50);
+    hmacSha512Case(
+        key3.view(),
+        data3.view(),
+        64,
+        "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb",
+    )?;
+
+    let key4 = unhex("0102030405060708090a0b0c0d0e0f10111213141516171819");
+    let data4 = repeated(0xcd, 50);
+    hmacSha512Case(
+        key4.view(),
+        data4.view(),
+        64,
+        "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd",
+    )?;
+
+    // Case 5: the tag cut to 128 bits.
+    let key5 = repeated(0x0c, 20);
+    let data5: StringView = "Test With Truncation";
+    hmacSha512Case(key5.view(), data5.bytes(), 16, "415fad6271580a531d4179bc891d87a6")?;
+
+    // Cases 6 and 7: a key longer than the 128-byte block, hashed first.
+    let key6 = repeated(0xaa, 131);
+    let data6: StringView = "Test Using Larger Than Block-Size Key - Hash Key First";
+    hmacSha512Case(
+        key6.view(),
+        data6.bytes(),
+        64,
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+    )?;
+
+    let key7 = repeated(0xaa, 131);
+    let data7: StringView =
+        "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
+    return hmacSha512Case(
+        key7.view(),
+        data7.bytes(),
+        64,
+        "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58",
+    );
+}
+
+@test
+fn hmacSha512KeyLengths() -> Result<void, TestFailure> {
+    // No key, and one byte short of, exactly, and one byte past the block, where the key starts to be hashed.
+    let key1 = repeated(0xaa, 0);
+    let data1: StringView = "Hi There";
+    hmacSha512Case(
+        key1.view(),
+        data1.bytes(),
+        64,
+        "f7688a104326d36c1940f6d28d746c0661d383e0d14fe8a04649444777610f5dd9565a36846ab9e9e734cf380d3a070d8ef021b5f3a50c481710a464968e3419",
+    )?;
+
+    let key2 = repeated(0xaa, 127);
+    let data2: StringView = "Hi There";
+    hmacSha512Case(
+        key2.view(),
+        data2.bytes(),
+        64,
+        "498361ef73662deab509552bcda1e6224f6017866ce90cc6eed6d623719e2b01498282036f45cf55580a571189601d81cb89c1162ba0e2d15b02aac88bfaeade",
+    )?;
+
+    let key3 = repeated(0xaa, 128);
+    let data3: StringView = "Hi There";
+    hmacSha512Case(
+        key3.view(),
+        data3.bytes(),
+        64,
+        "17eb09b3d3c0f3ac497c608347e1d5b5df5e4b062bfd56c191c8499f24a3a9d1c3dfb449d01f4c9ca316b6b8d6a6299bad883d0bffe11c88c60d7daed6feeb48",
+    )?;
+
+    let key4 = repeated(0xaa, 129);
+    let data4: StringView = "Hi There";
+    return hmacSha512Case(
+        key4.view(),
+        data4.bytes(),
+        64,
+        "da329f7dbde1631286451a0404a7cc75656497f5fc8ecc2ed1c384e3a83685243bf1792cc06c745a466f50c04c99cc5a7fbe1a67e4bbdcf922f1ee4108b3e328",
+    );
+}

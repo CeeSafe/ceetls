@@ -189,6 +189,11 @@ public struct Sha384 {
 public struct Sha512 {
     engine: Sha512Engine;
 
+    /// Its state and partial block set to zero: for a digest that absorbed a key.
+    fn wipe(borrow mut this) {
+        this.engine.wipe();
+    }
+
     /// A digest of no bytes yet.
     public fn create() -> Sha512 => Sha512 {
         engine: Sha512Engine.starting([
