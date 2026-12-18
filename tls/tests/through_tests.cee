@@ -1,0 +1,288 @@
+// TLS inside TLS (ADR 0011): `connectThroughWithin` through an HTTPS proxy, which takes the outer session, answers
+// CONNECT and relays to a hub with a TLS session of its own.
+
+/// How the proxy treats the tunnel.
+enum Relay {
+    /// Relays both ways until both ends have closed.
+    Whole,
+    /// Ends its session right after answering CONNECT.
+    Closes,
+    /// Says nothing more after answering CONNECT.
+    Stalls,
+}
+
+/// What both ends of a tunnel saw.
+struct Tunnel {
+    result: Result<void, TlsError>;
+    presented: Vector<Vector<u8>>;
+    /// The certificate the stream through the proxy gives.
+    peerDer: Vector<u8>;
+    /// The hub's count and checksum of what it received, as it sent them back.
+    reply: [u8; 17];
+    /// A read with a deadline, before the hub had anything to say, timed out.
+    waited: bool;
+    /// The proxy's session ended with the client's close_notify.
+    proxySawClose: bool;
+    /// A third session through the second was refused.
+    deeperRefused: bool;
+}
+
+/// Moves what `tls` and `hub` have for each other until both have closed. One task cannot wait for both, so it waits
+/// for each in turn; a read that times out has consumed nothing.
+async fn relay(tls: borrow mut TlsStream, hub: borrow AsyncTcpStream) -> Result<bool, TlsError> {
+    var buffer = Vector<u8>.create();
+    buffer.resize(16384, 0)!;
+    var fromClient = true;
+    var fromHub = true;
+    while (fromClient || fromHub) {
+        if (fromClient) {
+            let got: Result<usize, TlsError> = await Async.timeout(
+                2,
+                TlsError.Io(AsyncError.TimedOut),
+                async () => await tls.read(buffer.viewMut()),
+            );
+            match (got) {
+                Ok(0) => {
+                    fromClient = false;
+                    let _ = hub.shutdownWrite();
+                }
+                Ok(n) => { await writeTcp(hub, buffer.view()[..n])?; }
+                Err(TlsError.Io(AsyncError.TimedOut)) => {}
+                Err(e) => { return Err(e); }
+            }
+        }
+        if (fromHub) {
+            let got: Result<usize, AsyncError> = await Async.timeout(
+                2,
+                AsyncError.TimedOut,
+                async () => await hub.read(buffer.viewMut()),
+            );
+            match (got) {
+                Ok(0) => {
+                    fromHub = false;
+                    await tls.shutdown()?;
+                }
+                Ok(n) => { await tls.write(buffer.view()[..n])?; }
+                Err(AsyncError.TimedOut) => {}
+                Err(e) => { return Err(TlsError.Io(e)); }
+            }
+        }
+    }
+    return Ok(!fromClient);
+}
+
+const CONNECT: StringView = "CONNECT hub:7422 HTTP/1.1\r\n\r\n";
+const ANSWER: StringView = "HTTP/1.1 200 OK\r\n\r\n";
+
+async fn proxy(
+    listener: borrow AsyncTcpListener,
+    config: borrow TlsConfig,
+    hubPort: u16,
+    how: Relay,
+    sawClose: borrow mut bool,
+) -> Result<void, TlsError> {
+    let tcp = await acceptTcp(listener)?;
+    var tls = await TlsStream.accept(tcp, config)?;
+    var request = [0u8; 29];
+    await readExactly(mut tls, mut request[..])?;
+    if (request[..] != CONNECT.bytes()) {
+        return Err(TlsError.Config);
+    }
+    await tls.write(ANSWER.bytes())?;
+    match (how) {
+        Relay.Whole => {
+            let hub = await connectTcp(hubPort)?;
+            // A refused handshake drops the tunnel without close_notify: the proxy's failure is not the test's.
+            sawClose = match (await relay(mut tls, hub)) {
+                Ok(closed) => closed,
+                Err(_) => false,
+            };
+        }
+        Relay.Closes => { await tls.shutdown()?; }
+        Relay.Stalls => {
+            var one = [0u8; 4096];
+            loop {
+                match (await tls.read(mut one[..])) {
+                    Ok(0) => { break; }
+                    Ok(_) => {}
+                    Err(_) => { break; }
+                }
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Connects to the proxy with the outer session and asks for the hub.
+async fn throughProxy(port: u16, client: borrow TlsConfig) -> Result<TlsStream, TlsError> {
+    let tcp = await connectTcp(port)?;
+    var outer = await TlsStream.connectWithin(tcp, client, "a.test", 5000)?;
+    await outer.write(CONNECT.bytes())?;
+    var answer = [0u8; 19];
+    await readExactly(mut outer, mut answer[..])?;
+    return Ok(outer);
+}
+
+async fn exchange(
+    port: u16,
+    proxyClient: borrow TlsConfig,
+    hubClient: borrow TlsConfig,
+    payload: Slice<u8>,
+    timeoutMs: u64,
+    seen: borrow mut Tunnel,
+) -> Result<void, TlsError> {
+    let outer = await throughProxy(port, proxyClient)?;
+    var tls = await TlsStream.connectThroughWithinReporting(
+        outer,
+        hubClient,
+        "localhost",
+        timeoutMs,
+        mut seen.presented,
+    )?;
+    let _ = tls.peerCertificate(mut seen.peerDer)?;
+    // Nothing comes before the hub has the whole payload: the read times out, and the session goes on.
+    var one = [0u8; 1];
+    let early: Result<usize, TlsError> = await Async.timeout(
+        50,
+        TlsError.Io(AsyncError.TimedOut),
+        async () => await tls.read(mut one[..]),
+    );
+    seen.waited = match (early) {
+        Err(TlsError.Io(AsyncError.TimedOut)) => true,
+        _ => false,
+    };
+    // `summarize` answers at the client's close_notify, so this closes first and reads after.
+    await tls.write(payload)?;
+    await tls.shutdown()?;
+    var reply = [0u8; 17];
+    await readExactly(mut tls, mut reply[..])?;
+    seen.reply = reply;
+    if (await tls.read(mut one[..])? != 0) {
+        return Err(TlsError.Config); // expected the end of the session
+    }
+    seen.deeperRefused = match (await TlsStream.connectThroughWithin(tls, hubClient, "localhost", timeoutMs)) {
+        Err(TlsError.Config) => true,
+        _ => false,
+    };
+    return Ok();
+}
+
+async fn tunnelScenario(
+    proxyServer: borrow TlsConfig,
+    proxyClient: borrow TlsConfig,
+    hub: borrow TlsConfig,
+    hubClient: borrow TlsConfig,
+    payload: Slice<u8>,
+    how: Relay,
+    timeoutMs: u64,
+    seen: borrow mut Tunnel,
+) -> Result<void, TlsError> {
+    let hubListener = listen();
+    let proxyListener = listen();
+    let hubPort = match (hubListener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    let proxyPort = match (proxyListener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(TlsError.Config); }
+    };
+    let relays = match (how) {
+        Relay.Whole => true,
+        _ => false,
+    };
+    var sawClose = false;
+    var result: Result<void, TlsError> = Ok();
+    await Async.scope(TlsError.OutOfMemory, (s) => {
+        if (relays) {
+            s.spawn(async () => {
+                let _ = await summarize(hubListener, hub);
+                return Ok();
+            });
+        }
+        s.spawn(async () => await proxy(proxyListener, proxyServer, hubPort, how, mut sawClose));
+        s.spawn(async () => {
+            result = await exchange(proxyPort, proxyClient, hubClient, payload, timeoutMs, mut seen);
+            return Ok();
+        });
+    })?;
+    seen.result = result;
+    seen.proxySawClose = sawClose;
+    return Ok();
+}
+
+fn tunnel(
+    hub: borrow TlsConfig,
+    hubClient: borrow TlsConfig,
+    payload: Slice<u8>,
+    how: Relay,
+    timeoutMs: u64,
+) -> Tunnel {
+    var seen = Tunnel {
+        result: Err(TlsError.Closed),
+        presented: Vector<Vector<u8>>.create(),
+        peerDer: Vector<u8>.create(),
+        reply: [0u8; 17],
+        waited: false,
+        proxySawClose: false,
+        deeperRefused: false,
+    };
+    let proxyServer = serverConfig("a");
+    let proxyClient = testClient();
+    match (Async.run(tunnelScenario(proxyServer, proxyClient, hub, hubClient, payload, how, timeoutMs, mut seen))) {
+        Ok() => {}
+        Err(e) => { seen.result = Err(e); }
+    }
+    return seen;
+}
+
+/// The hub's certificate, not the proxy's, is the stream's; a payload larger than a write's chunk arrives whole; and
+/// `shutdown` ends both sessions while the hub's answer is still read.
+@test
+fn roundTripThroughAnotherSession() -> Result<void, TestFailure> {
+    let payload = pattern(300 * 1024 + 17);
+    let seen = tunnel(serverConfig("localhost"), testClient(), payload.view(), Relay.Whole, 5000);
+    expectOk(borrow seen.result, "the exchange through the proxy")?;
+    let reply = seen.reply;
+    Check.equalU64(payload.length as u64, readU64(reply[..], 0))?;
+    Check.equalU64(checksum(payload.view()), readU64(reply[..], 8))?;
+    Check.equalU64(9, reply[16] as u64)?; // the hub saw SNI "localhost"
+    var expected = Vector<u8>.create();
+    TlsCertificates.der(fixture("localhost.pem").view(), mut expected)!;
+    Check.equalBytes(seen.peerDer.view(), expected.view())?;
+    Check.isTrue(seen.waited, "a read with a deadline leaves both sessions usable")?;
+    Check.isTrue(seen.proxySawClose, "the outer session ends with close_notify")?;
+    Check.isTrue(seen.deeperRefused, "a third session is Config")?;
+    return Check.equalU64(seen.presented.length as u64, 0);
+}
+
+/// A hub the client does not trust is refused, and its certificate reported, not the proxy's.
+@test
+fn refusedServerThroughAnotherSessionIsReported() -> Result<void, TestFailure> {
+    var untrusting = TlsConfig.clientWithoutRoots()!;
+    let other = fixture("otherca.pem");
+    untrusting.trustPem(other.view())!;
+    let seen = tunnel(serverConfig("localhost"), untrusting, "x".bytes(), Relay.Whole, 5000);
+    Check.isTrue(isVerifyError(borrow seen.result), "refused by verification")?;
+    Check.equalU64(seen.presented.length as u64, 1)?;
+    var leaf = Vector<u8>.create();
+    TlsCertificates.der(fixture("localhost.pem").view(), mut leaf)!;
+    return Check.equalBytes(seen.presented[0].view(), leaf.view());
+}
+
+/// A proxy that ends its session before the hub's handshake is `Truncated`; one that says nothing, `TimedOut`.
+@test
+fn outerSessionEndsOrStalls() -> Result<void, TestFailure> {
+    let closed = tunnel(serverConfig("localhost"), testClient(), "x".bytes(), Relay.Closes, 5000);
+    let truncated = match (closed.result) {
+        Err(TlsError.Truncated) => true,
+        _ => false,
+    };
+    Check.isTrue(truncated, "the proxy's close_notify is Truncated")?;
+    let stalled = tunnel(serverConfig("localhost"), testClient(), "x".bytes(), Relay.Stalls, 200);
+    let timedOut = match (stalled.result) {
+        Err(TlsError.Io(AsyncError.TimedOut)) => true,
+        _ => false,
+    };
+    return Check.isTrue(timedOut, "a silent proxy times out");
+}
