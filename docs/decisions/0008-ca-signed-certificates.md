@@ -79,7 +79,7 @@ The core writes the fields and leaves the signing to the caller, so any key can 
 ### 2.3 What this does not do
 
 - No certificate requests (CSRs): the panel makes the node's key itself. cee-proxy's `cp_tls` writes them for ACME.
-- No CA certificates. A CA is made once, by the operator, with whatever they trust.
+- No CA certificates. A CA is made once, by the operator, with whatever they trust. (Since ADR 0012, `createAuthority` makes one.)
 - No subjectAltNames beyond a server's CN, and no name constraints or policies.
 
 ## 3. Testing

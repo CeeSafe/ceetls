@@ -183,6 +183,15 @@ const SUBJECT_KEY_ID_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x0e];
 const AUTHORITY_KEY_ID_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x23];
 const SUBJECT_ALT_NAME_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x11];
 
+/// basicConstraints (2.5.29.19), critical, cA TRUE and no path length: a CA's own certificate.
+const EXTENSION_CA: [u8; 17] = [
+    0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff,
+];
+/// keyUsage (2.5.29.15), critical, keyCertSign and cRLSign (bits 5 and 6, one unused): what a CA's key is for.
+const EXTENSION_CERT_SIGN: [u8; 16] = [
+    0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06,
+];
+
 /// Certificates a CA signs (RFC 5280), in two steps so that any key can sign: `toBeSigned` writes the fields, the
 /// issuer's key signs them, and `signed` puts the signature around them. ceetls_pkey's `issueCertificate` does both
 /// (ADR 0008).
@@ -265,6 +274,51 @@ public struct CertificateWriter {
             }
             ExtendedKeyUsage.ClientAuth => {}
         }
+        var list = Vector<u8>.create();
+        derWrap(mut list, DER_SEQUENCE, extensions.view())?;
+        derWrap(mut tbs, 0xa3, list.view())?; // extensions [3] EXPLICIT
+
+        var out = Vector<u8>.create();
+        derWrap(mut out, DER_SEQUENCE, tbs.view())?;
+        return Ok(out);
+    }
+
+    /// The DER of a version 3 TBSCertificate of a CA's own, self-signed certificate (ADR 0012): `commonName` (1 to 64
+    /// bytes) as both issuer and subject, for the key `subjectKeyInfo`, which is also the key that signs it with
+    /// `signatureAlgorithm`. The serial and the validity are as `toBeSigned`'s. Its extensions, in the order OpenSSL
+    /// writes them: a subjectKeyIdentifier (the SHA-1 of the key's bits), basicConstraints cA TRUE and keyUsage
+    /// keyCertSign and cRLSign (both critical). Arguments outside these bounds are the caller's error, and panic.
+    public fn authorityToBeSigned(
+        subjectKeyInfo: Slice<u8>,
+        commonName: StringView,
+        serial: Slice<u8>,
+        notBefore: i64,
+        notAfter: i64,
+        signatureAlgorithm: Slice<u8>,
+    ) -> Result<Vector<u8>, AllocError> {
+        if (commonName.length == 0 || commonName.length > 64) {
+            panic("CertificateWriter: a common name of 1 to 64 bytes");
+        }
+        let subjectBits = keyBitsOf(subjectKeyInfo) ?? { panic("CertificateWriter: not a SubjectPublicKeyInfo"); };
+        var tbs = Vector<u8>.create();
+        tbs.extend([0xa0u8, 0x03, 0x02, 0x01, 0x02][..])?; // version [0] EXPLICIT v3
+        derWriteSerial(mut tbs, serial)?;
+        tbs.extend(signatureAlgorithm)?;
+        derWriteName(mut tbs, commonName.bytes())?;
+        var validity = Vector<u8>.create();
+        derWriteTime(mut validity, notBefore)?;
+        derWriteTime(mut validity, notAfter)?;
+        derWrap(mut tbs, DER_SEQUENCE, validity.view())?;
+        derWriteName(mut tbs, commonName.bytes())?;
+        tbs.extend(subjectKeyInfo)?;
+
+        var extensions = Vector<u8>.create();
+        let subjectId = Sha1.of(subjectBits);
+        var id = Vector<u8>.create();
+        derWrap(mut id, DER_OCTET_STRING, subjectId[..])?;
+        derWriteExtension(mut extensions, SUBJECT_KEY_ID_OID[..], id.view())?;
+        extensions.extend(EXTENSION_CA[..])?;
+        extensions.extend(EXTENSION_CERT_SIGN[..])?;
         var list = Vector<u8>.create();
         derWrap(mut list, DER_SEQUENCE, extensions.view())?;
         derWrap(mut tbs, 0xa3, list.view())?; // extensions [3] EXPLICIT

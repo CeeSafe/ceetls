@@ -1,0 +1,125 @@
+// createAuthority (ADR 0012): a CA's own certificate, made here, checked by what it signs: ceetls's chain verification
+// takes those under it and under no other, and so does `openssl verify`, where the openssl command is installed.
+
+import ceetls;
+
+/// A CA of a new key of `kind`: its certificate's DER.
+fn authority(key: borrow PrivateKey, cn: StringView) -> Result<Vector<u8>, IssueError> {
+    var out = Vector<u8>.create();
+    let s = serial();
+    createAuthority(key, cn, s[..], NOW - 60, NOW + 3650 * DAY, mut out)?;
+    return Ok(out);
+}
+
+/// A certificate for a new P-256 key, from the CA `ca` with `caKey`.
+fn leafOf(ca: Slice<u8>, caKey: borrow PrivateKey, cn: StringView, usage: ExtendedKeyUsage) -> Vector<u8> {
+    let key = PrivateKey.generate(KeyKind.EcP256, 0)!;
+    var spki = Vector<u8>.create();
+    key.publicKeyInfo(mut spki)!;
+    var out = Vector<u8>.create();
+    let s = serial();
+    issueCertificate(spki.view(), cn, s[..], NOW - 60, NOW + 365 * DAY, usage, ca, caKey, mut out)!;
+    return out;
+}
+
+/// What ceetls's chain check says of `leaf` under the CA whose DER is `ca`.
+fn under(leaf: Slice<u8>, ca: Slice<u8>, purpose: ChainPurpose, host: StringView) -> bool {
+    var pem = Vector<u8>.create();
+    Pem.append(mut pem, "CERTIFICATE", ca)!;
+    var store = TrustStore.create();
+    store.addPem(pem.view(), false)!;
+    var chain = Vector<Vector<u8>>.create();
+    var copy = Vector<u8>.create();
+    copy.extend(leaf)!;
+    chain.push(copy)!;
+    return store.verify(chain.view(), NOW + DAY, purpose, host).isOk();
+}
+
+@test
+fn anAuthorityOfEachKindOfKey() -> Result<void, TestFailure> {
+    for (kind in [KeyKind.Rsa, KeyKind.EcP256, KeyKind.EcP384]) {
+        let key = PrivateKey.generate(kind, 2048)!;
+        let ca = authority(borrow key, "Test Authority")!;
+        let parsed = Certificate.parse(ca.view())!;
+        Check.isTrue(CertificateWriter.canIssue(borrow parsed), "it can issue")?;
+        let client = leafOf(ca.view(), borrow key, "node-1", ExtendedKeyUsage.ClientAuth);
+        Check.isTrue(under(client.view(), ca.view(), ChainPurpose.ClientAuth, ""), "a client's, under it")?;
+        Check.isFalse(under(client.view(), ca.view(), ChainPurpose.ServerAuth, "node-1"), "not a server's")?;
+        let server = leafOf(ca.view(), borrow key, "host.example", ExtendedKeyUsage.ServerAuth);
+        Check.isTrue(under(server.view(), ca.view(), ChainPurpose.ServerAuth, "host.example"), "a server's, under it")?;
+        Check.isFalse(under(server.view(), ca.view(), ChainPurpose.ServerAuth, "other.example"), "for its host only")?;
+        // Another CA of the same name and kind: its key is another.
+        let otherKey = PrivateKey.generate(kind, 2048)!;
+        let other = authority(borrow otherKey, "Test Authority")!;
+        Check.isFalse(under(client.view(), other.view(), ChainPurpose.ClientAuth, ""), "under no other")?;
+    }
+    return Ok();
+}
+
+@test
+fn whatIsNoAuthority() -> Result<void, TestFailure> {
+    let key = PrivateKey.generate(KeyKind.EcP256, 0)!;
+    var out = Vector<u8>.create();
+    let s = serial();
+    let zero = [0u8; 4];
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // 65
+    Check.isTrue(
+        failedWith(createAuthority(borrow key, "", s[..], NOW, NOW + DAY, mut out), IssueError.BadName),
+        "no name",
+    )?;
+    Check.isTrue(
+        failedWith(createAuthority(borrow key, long, s[..], NOW, NOW + DAY, mut out), IssueError.BadName),
+        "a name of 65 bytes",
+    )?;
+    Check.isTrue(
+        failedWith(createAuthority(borrow key, "a\nb", s[..], NOW, NOW + DAY, mut out), IssueError.BadName),
+        "a control character",
+    )?;
+    Check.isTrue(
+        failedWith(createAuthority(borrow key, "CA", zero[..], NOW, NOW + DAY, mut out), IssueError.BadSerial),
+        "a zero serial",
+    )?;
+    Check.isTrue(
+        failedWith(createAuthority(borrow key, "CA", s[..], NOW, NOW, mut out), IssueError.BadValidity),
+        "a validity of no time",
+    )?;
+    let ed = PrivateKey.generate(KeyKind.Ed25519, 0)!;
+    Check.isTrue(
+        failedWith(createAuthority(borrow ed, "CA", s[..], NOW, NOW + DAY, mut out), IssueError.BadIssuer),
+        "an Ed25519 key, which ceetls's certificates do not take",
+    )?;
+    return Check.isTrue(out.length == 0, "nothing is written when it is refused");
+}
+
+@test
+fn opensslTakesTheAuthority() -> Result<void, TestFailure> {
+    let dir = Directory.temporary()!;
+    var caPath = String.from(dir.view())!;
+    caPath.append("/ca.pem")!;
+    var leafPath = String.from(dir.view())!;
+    leafPath.append("/leaf.pem")!;
+    for (kind in [KeyKind.Rsa, KeyKind.EcP256, KeyKind.EcP384]) {
+        let key = PrivateKey.generate(kind, 2048)!;
+        let ca = authority(borrow key, "Test Authority")!;
+        var pem = Vector<u8>.create();
+        Pem.append(mut pem, "CERTIFICATE", ca.view())!;
+        written(caPath.view(), pem.view());
+        // Itself, as a CA: openssl checks its self-signature, basicConstraints and keyUsage.
+        Check.isTrue(opensslVerifies(caPath.view(), caPath.view(), "any"), "the CA itself, by openssl")?;
+        let client = leafOf(ca.view(), borrow key, "node-2", ExtendedKeyUsage.ClientAuth);
+        pem.clear();
+        Pem.append(mut pem, "CERTIFICATE", client.view())!;
+        written(leafPath.view(), pem.view());
+        Check.isTrue(opensslVerifies(caPath.view(), leafPath.view(), "sslclient"), "a client's, by openssl")?;
+        Check.isFalse(opensslVerifies(caPath.view(), leafPath.view(), "sslserver"), "not a server's, by openssl")?;
+        let server = leafOf(ca.view(), borrow key, "host.example", ExtendedKeyUsage.ServerAuth);
+        pem.clear();
+        Pem.append(mut pem, "CERTIFICATE", server.view())!;
+        written(leafPath.view(), pem.view());
+        Check.isTrue(opensslVerifies(caPath.view(), leafPath.view(), "sslserver"), "a server's, by openssl")?;
+    }
+    let _ = File.remove(leafPath.view());
+    let _ = File.remove(caPath.view());
+    let _ = Directory.remove(dir.view());
+    return Ok();
+}
