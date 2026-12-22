@@ -188,8 +188,9 @@ public struct ClientConfig {
     replayHellos: Vector<Vector<u8>>;
     replayServerKey: Vector<Vector<u8>>;
     /// The certificate and key sent when a server asks for one (ADR 0003 §2.6); in the trace tests, a recorded
-    /// signature in place of the key.
-    certificate: CertifiedKey?;
+    /// signature in place of the key. Boxed, as a key is tens of kilobytes that few clients have: a debug build's copies
+    /// of the configuration would overflow a thread's 512 KB stack on macOS.
+    certificate: Box<CertifiedKey>?;
     /// Whether the ClientHello also offers TLS 1.2 (ADR 0003 §2.8); and TLS 1.3, which only the tests turn off,
     /// for a client of TLS 1.2 alone.
     tls12: bool;
@@ -246,7 +247,7 @@ public struct ClientConfig {
     /// The certificate chain (PEM, the leaf first) and its P-256 key (PKCS#8 or SEC 1 PEM) to answer a server's
     /// CertificateRequest with. Without one, the client answers with no certificate.
     public fn setCertificate(borrow mut this, chainPem: Slice<u8>, keyPem: Slice<u8>) -> Result<void, TlsSetupError> {
-        this.certificate = certifiedFromPem(chainPem, keyPem)?;
+        this.certificate = Some(setupMemory(Box.create(certifiedFromPem(chainPem, keyPem)?))?);
         return Ok();
     }
 
@@ -357,7 +358,7 @@ public struct ClientConfig {
             suites.push(suite)?;
         }
         let certificate = match (borrow this.certificate) {
-            Some(k) => Some(k.copy()?),
+            Some(k) => Some(Box.create(k.copy()?)?),
             null => null,
         };
         return Ok(ClientConfig {
