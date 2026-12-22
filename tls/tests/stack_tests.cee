@@ -1,0 +1,14 @@
+// What a configuration takes of a thread's stack.
+
+fn setUp() -> bool {
+    var config = TlsConfig.client().ok() ?? { return false; };
+    return config.trustMozilla().isOk();
+}
+
+async fn setUpInTheBackground() -> bool => await Async.blocking(() => setUp());
+
+/// A program reads the system's roots in a blocking call, whose thread has 512 KB of stack on macOS. A debug build
+/// (`--cflag -O0`) overflowed it while a configuration held its client certificate's key in place.
+@test
+fn aBackgroundThreadCanSetUpAConfiguration() -> Result<void, TestFailure> =>
+    Check.isTrue(Async.run(setUpInTheBackground()), "the configuration was set up");

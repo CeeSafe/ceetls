@@ -67,12 +67,12 @@ fn certifiedClientConfig() -> ClientConfig {
     let cv = trace1(T, "client construct a CertificateVerify", "CertificateVerify");
     var chain = Vector<Vector<u8>>.create();
     chain.push(leafOf(trace1(T, "client construct a Certificate", "Certificate").view()))!;
-    config.certificate = CertifiedKey {
+    config.certificate = Some(Box.create(CertifiedKey {
         chain: chain,
         key: null,
         replayScheme: cv.view().readBE<u16>(4),
         replaySignature: joined(cv.view()[8..], []),
-    };
+    })!);
     return config;
 }
 
