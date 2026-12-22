@@ -167,6 +167,53 @@ public fn issueCertificate(
     return issued(out.extend(certificate.view()));
 }
 
+/// Makes a certificate authority's own certificate (ADR 0012): self-signed by `key`, naming `commonName`, and appends
+/// its DER to `out`. `issueCertificate` signs others with it and its key, and ceetls's chain check takes it as a trust
+/// anchor. `serial` and the validity are as `issueCertificate`'s. The key is RSA, P-256 or P-384: ceetls's
+/// certificates take no other, so an Ed25519 key is `BadIssuer`.
+public fn createAuthority(
+    key: borrow PrivateKey,
+    commonName: StringView,
+    serial: Slice<u8>,
+    notBefore: i64,
+    notAfter: i64,
+    out: borrow mut Vector<u8>,
+) -> Result<void, IssueError> {
+    let name = commonName.bytes();
+    if (name.length == 0 || name.length > 64) {
+        return Err(IssueError.BadName);
+    }
+    for (c in name) {
+        if (c < 0x20 || c == 0x7f) {
+            return Err(IssueError.BadName);
+        }
+    }
+    var nonZero = false;
+    for (b in serial) {
+        nonZero = nonZero || b != 0;
+    }
+    if (serial.length == 0 || serial.length > 20 || !nonZero) {
+        return Err(IssueError.BadSerial);
+    }
+    if (notBefore < EARLIEST || notAfter > LATEST || notAfter <= notBefore) {
+        return Err(IssueError.BadValidity);
+    }
+    match (key.keyKind()) {
+        KeyKind.Ed25519 => { return Err(IssueError.BadIssuer); }
+        _ => {}
+    }
+    var keyInfo = Vector<u8>.create();
+    signedBy(key.publicKeyInfo(mut keyInfo))?;
+    let algorithm = signatureAlgorithmOf(key.keyKind());
+    let tbs = issued(
+        CertificateWriter.authorityToBeSigned(keyInfo.view(), commonName, serial, notBefore, notAfter, algorithm),
+    )?;
+    var signature = Vector<u8>.create();
+    signedBy(key.sign(tbs.view(), mut signature))?;
+    let certificate = issued(CertificateWriter.signed(tbs.view(), algorithm, signature.view()))?;
+    return issued(out.extend(certificate.view()));
+}
+
 /// Whether `spki` is a SEQUENCE of an AlgorithmIdentifier SEQUENCE and a BIT STRING of whole bytes, and nothing more.
 fn isPublicKeyInfo(spki: Slice<u8>) -> bool {
     let top = expectTlv(spki, 0, spki.length, TAG_SEQUENCE) ?? { return false; };
