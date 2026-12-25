@@ -10,6 +10,6 @@ tests = ["tests"]
 
 [dependencies]
 ceetls_quic = { path = "../quic" }
-web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_core" }
-web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "63dbf26", dir = "packages/web_http" }
+web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0", dir = "packages/web_core" }
+web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0", dir = "packages/web_http" }
 nghttp3 = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "ca0a13fec248bbe192f0b61b930c8b8259175eed", dir = "nghttp3" }
