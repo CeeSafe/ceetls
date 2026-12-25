@@ -17,8 +17,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
-  # The ceesafec release CI builds with: the latest (the manifests ask for 0.95.77 or later, ADR 0006).
-  CEESAFE_VERSION: v0.95.80
+  # The ceesafec release CI builds with: one that every manifest takes (0.95.77 or later, ADR 0006; the
+  # https example 0.95.121, as httpserver).
+  CEESAFE_VERSION: v0.95.121
 
 defaults:
   run:
