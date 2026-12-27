@@ -2,7 +2,9 @@
 // message, writing one with its CertificateVerify, checking a CertificateVerify, and the alert for a refused chain.
 
 /// The signature schemes ceetls verifies in a CertificateVerify, which a server asks a client's certificate for.
-const VERIFY_SCHEMES: [u16; 5] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806];
+/// ecdsa_secp521r1_sha512 is a client's only: the client does not offer it (ADR 0013 §2.3).
+const VERIFY_SCHEMES: [u16; 6] = [0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806];
+const SCHEME_ECDSA_SECP521R1_SHA512: u16 = 0x0603;
 
 /// Whether the certificate_authorities `list` of a CertificateRequest in `message` (RFC 8446 §4.2.4, RFC 5246
 /// §7.4.4) admit `chain`: as Go's client decides, when one of its certificates names one of them as its issuer. An
@@ -90,6 +92,10 @@ fn checkCertificateVerify(
     }
     let content = memory(verifyContent(server, transcriptHash))?;
     let algorithm = verifySchemeAlgorithm(scheme) ?? { return Err(TlsError.Alert(AlertDescription.IllegalParameter)); };
+    // A client offers no P-521 (CLIENT_SCHEMES): a server's signature must be one it offered (§4.4.3).
+    if (server && scheme == SCHEME_ECDSA_SECP521R1_SHA512) {
+        return Err(TlsError.Alert(AlertDescription.IllegalParameter));
+    }
     let signature = message[sig.at..sig.end];
     var good = false;
     if (replayKey.length == 2) {
@@ -112,6 +118,7 @@ fn checkCertificateVerify(
         let fits = match (certificate.keyKind()) {
             CertificateKeyKind.P256 => scheme == SCHEME_ECDSA_SECP256R1_SHA256,
             CertificateKeyKind.P384 => scheme == SCHEME_ECDSA_SECP384R1_SHA384,
+            CertificateKeyKind.P521 => scheme == SCHEME_ECDSA_SECP521R1_SHA512,
             CertificateKeyKind.Rsa => algorithm.kind == SignatureKind.RsaPss,
         };
         if (!fits) {
@@ -255,7 +262,8 @@ fn chainAlert(e: ChainError) -> AlertDescription => match (e) {
     _ => AlertDescription.BadCertificate,
 };
 
-/// The algorithm of a signature scheme the client verifies in a CertificateVerify: ECDSA with P-256 or P-384, and
+/// The algorithm of a signature scheme verified in a CertificateVerify: ECDSA with P-256, P-384 or P-521 (a
+/// client's only, `checkCertificateVerify`), and
 /// RSA-PSS with an rsaEncryption key, its salt the hash's length (§4.2.3). Null for any other.
 fn verifySchemeAlgorithm(scheme: u16) -> SignatureAlgorithm? {
     if (scheme == SCHEME_ECDSA_SECP256R1_SHA256) {
@@ -263,6 +271,9 @@ fn verifySchemeAlgorithm(scheme: u16) -> SignatureAlgorithm? {
     }
     if (scheme == SCHEME_ECDSA_SECP384R1_SHA384) {
         return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: RsaHash.Sha384, salt: 0 };
+    }
+    if (scheme == SCHEME_ECDSA_SECP521R1_SHA512) {
+        return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: RsaHash.Sha512, salt: 0 };
     }
     if (scheme == SCHEME_RSA_PSS_RSAE_SHA256) {
         return SignatureAlgorithm { kind: SignatureKind.RsaPss, hash: RsaHash.Sha256, salt: 32 };

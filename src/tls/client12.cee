@@ -284,6 +284,8 @@ fn handleCertificate12(c: borrow mut ClientConnection, message: Slice<u8>) -> Re
     };
     let rsaKey = match (leaf.keyKind()) {
         CertificateKeyKind.Rsa => true,
+        // TLS 1.2 has no P-521 (ADR 0013 §2.4): the client lists no secp521r1 (RFC 8422 §5.1).
+        CertificateKeyKind.P521 => { return Err(TlsError.Alert(AlertDescription.UnsupportedCertificate)); }
         _ => false,
     };
     let suite = suite12Of(c.suite12) ?? { return Err(TlsError.Alert(AlertDescription.InternalError)); };

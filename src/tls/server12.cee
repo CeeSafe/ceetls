@@ -459,6 +459,16 @@ fn handleClientCertificate12(s: borrow mut ServerConnection, message: Slice<u8>)
             Err(ChainError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
             Err(e) => { return Err(TlsError.PeerCertificate(e)); }
         }
+        // TLS 1.2 has no P-521 (ADR 0013 §2.4): its schemes do not name a curve, and none asked for is P-521's.
+        // Refused here, at the Certificate, as the client refuses a server's.
+        let leaf = match (Certificate.parse(s.clientChain[0].view())) {
+            Ok(l) => l,
+            Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
+            Err(e) => { return Err(TlsError.PeerCertificate(ChainError.BadCertificate(e))); }
+        };
+        if (leaf.keyKind() == CertificateKeyKind.P521) {
+            return Err(TlsError.Alert(AlertDescription.UnsupportedCertificate));
+        }
     }
     hash12(s, message)?;
     s.state = ServerState.ExpectClientKeyExchange;

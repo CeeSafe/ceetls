@@ -26,11 +26,13 @@ SHARDS = [
     ["wycheproofRsaSignCases3"],                                   # 46 min: one test
     ["rsaBlinding", "wycheproofRsaSignCases2"],                    # 21 + 20
     ["input", "windowed", "dtls"],                                 # 19 + 18 + 2
-    ["wycheproofP384Ecdh", "wycheproofRsaPkcs1Rsa8192Cases3", "wycheproofP384EcdsaP1363"],  # 17 + 14 + 7
+    ["wycheproofP384Ecdh", "wycheproofRsaPkcs1Rsa8192Cases3", "wycheproofP384EcdsaP1363",  # 17 + 14 + 7
+     "wycheproofP521EcdsaDer"],                                    # ~10, measured on a Mac, not yet in CI
     ["fuzzDtls", "fuzzQuic", "fuzzClient", "fuzzServer", "fuzzX509",  # 13
      "record", "wycheproofRsaPss", "wnaf5"],                       # 13 + 11 + 6
     ["wycheproofRsaPkcs1Rsa8192Cases1", "wycheproofRsaPkcs1Rsa8192Cases2",  # 10 + 10
-     "wycheproofRsaPkcs1Rsa4096", "wycheproofP384EcdsaDer"],       # 10 + 9
+     "wycheproofRsaPkcs1Rsa4096", "wycheproofP384EcdsaDer",        # 10 + 9
+     "wycheproofP521EcdsaP1363"],                                  # ~6, measured on a Mac, not yet in CI
     ["wycheproofP256", "x25519", "wycheproofRsaSignCases1",        # 9 + 9 + 8
      "wycheproofRsaPkcs1Rsa3072", "wycheproofRsaPkcs1Rsa2048",    # 7 + 5
      "d25519", "rsaGenerat"],                                   # Ed25519 ~5, RSA key generation ~3.5 (ADR 0007)
