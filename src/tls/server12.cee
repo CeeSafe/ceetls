@@ -489,6 +489,10 @@ fn handleClientCertificateVerify12(s: borrow mut ServerConnection, message: Slic
         Err(CertificateError.OutOfMemory) => { return Err(TlsError.OutOfMemory); }
         Err(e) => { return Err(TlsError.PeerCertificate(ChainError.BadCertificate(e))); }
     };
+    // TLS 1.2 has no P-521 (ADR 0013 §2.4): its schemes do not name a curve, and none asked for is P-521's.
+    if (leaf.keyKind() == CertificateKeyKind.P521) {
+        return Err(TlsError.Alert(AlertDescription.UnsupportedCertificate));
+    }
     if (!leaf.verifyWith(algorithm, s.messages12.view(), message[sig.at..sig.end])) {
         return Err(TlsError.Alert(AlertDescription.DecryptError));
     }

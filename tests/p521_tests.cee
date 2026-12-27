@@ -134,3 +134,22 @@ fn p521DerSignatures() -> Result<void, TestFailure> {
     plain.extend(small.view()[3..])!;
     return Check.isTrue(P521.signatureFromDer(plain.view()).isSome(), "r = s = 1 in the short form");
 }
+
+@test
+fn p521DigestsOf66BytesOrMoreAreCut() -> Result<void, TestFailure> {
+    // 66 bytes of 0xff are 528 bits: the leftmost 521 are 2^521 - 1, which is 2^521 - 1 - n mod n.
+    let ones = [0xffu8; 66];
+    Check.isTrue(p521DigestToScalar(ones[..]) == [
+        0x449048e16ec79bf6u64, 0xc44a36477663b851, 0x8033feb708f65a2f, 0xae79787c40d06994, 0x0000000000000005,
+        0, 0, 0, 0,
+    ], "66 bytes")?;
+    // 70 bytes 00 01 02 …: the first 66, shifted right by 7.
+    var counting = [0u8; 70];
+    for (i in 0..70usize) {
+        counting[i] = truncate<u8>(i);
+    }
+    return Check.isTrue(p521DigestToScalar(counting[..]) == [
+        0x727476787a7c7e80u64, 0x626466686a6c6e70, 0x525456585a5c5e60, 0x424446484a4c4e50, 0x323436383a3c3e40,
+        0x222426282a2c2e30, 0x121416181a1c1e20, 0x020406080a0c0e10, 0,
+    ], "70 bytes");
+}
