@@ -153,3 +153,68 @@ fn p521DigestsOf66BytesOrMoreAreCut() -> Result<void, TestFailure> {
         0x222426282a2c2e30, 0x121416181a1c1e20, 0x020406080a0c0e10, 0,
     ], "70 bytes");
 }
+
+/// A handshake message as one plaintext record.
+fn p521Record(message: Slice<u8>) -> Vector<u8> {
+    var record = Vector<u8>.create();
+    record.extend([22u8, 3, 3][..])!;
+    record.push(truncate<u8>(message.length >> 8))!;
+    record.push(truncate<u8>(message.length))!;
+    record.extend(message)!;
+    return record;
+}
+
+/// A TLS 1.2 Certificate message with the one certificate `der`.
+fn p521Certificate12(der: Slice<u8>) -> Vector<u8> {
+    var m = Vector<u8>.create();
+    let list = der.length + 3;
+    let body = list + 3;
+    m.push(11)!;
+    for (n in [body, list, der.length]) {
+        m.push(truncate<u8>(n >> 16))!;
+        m.push(truncate<u8>(n >> 8))!;
+        m.push(truncate<u8>(n))!;
+    }
+    m.extend(der)!;
+    return m;
+}
+
+/// TLS 1.2 has no P-521 (ADR 0013 §2.4): a client refuses a server's P-521 certificate, though it trusts it.
+@test
+fn p521Tls12ServerRefused() -> Result<void, TestFailure> {
+    var config = webClientConfig()!;
+    config.trustDer(unhex(P521_SELF_SIGNED).view())!;
+    var client = ClientConnection.create(Arc.create(config)!, "localhost", null)!;
+    var hello = serverHello12()!;
+    for (i in 5 + 6 + 24..5 + 6 + 32) {
+        hello[i] = 0; // not the downgrade sentinel: a server of TLS 1.2 alone
+    }
+    Check.isTrue(client.feed(hello.view()).isOk(), "the ServerHello")?;
+    let certificate = p521Record(p521Certificate12(unhex(P521_SELF_SIGNED).view()).view());
+    return Check.isTrue(
+        p521RefusedWith(client.feed(certificate.view()), AlertDescription.UnsupportedCertificate),
+        "unsupported_certificate",
+    );
+}
+
+/// And a server refuses a client's, at its Certificate, though it trusts it.
+@test
+fn p521Tls12ClientRefused() -> Result<void, TestFailure> {
+    var config = match (ServerConfig.create(webServerPem().bytes(), webServerKey().bytes())) {
+        Ok(s) => s,
+        Err(_) => { return Check.fail("the server's certificate"); }
+    };
+    config.clockMillis = 1800000000000;
+    Check.isTrue(config.requireClientCertificatesFrom(borrow p521Anchor()).isOk(), "the client roots")?;
+    var server = ServerConnection.create(Arc.create(config)!);
+    Check.isTrue(server.feed(p521Record(clientHello12(borrow hello12()).view()).view()).isOk(), "the ClientHello")?;
+    var buffer = [0u8; 4096];
+    while (server.pendingOutput() > 0) {
+        let _ = server.takeOutput(mut buffer[..]);
+    }
+    let certificate = p521Record(p521Certificate12(unhex(P521_SELF_SIGNED).view()).view());
+    return Check.isTrue(
+        p521RefusedWith(server.feed(certificate.view()), AlertDescription.UnsupportedCertificate),
+        "unsupported_certificate",
+    );
+}

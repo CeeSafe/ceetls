@@ -65,14 +65,17 @@ Mozilla's 118 roots all load now.
   scheme must name the key's curve (RFC 8446 §4.2.3).
 - The client offers no P-521 in its ClientHello, which is unchanged. So a server's CertificateVerify under 0x0603 is
   refused with illegal_parameter: it is one the client did not offer (§4.4.3).
-- TLS 1.2 is unchanged on both sides.
+- TLS 1.2 refuses a P-521 certificate on both sides with unsupported_certificate, at the Certificate message: a
+  client's for a server, a server's for a client, even one its roots trust. TLS 1.2's signature schemes do not name a
+  curve, and the client lists no secp521r1 (RFC 8422 §5.1). Before this ADR a P-521 certificate could not be read,
+  which kept it out; now that it can, TLS 1.2 refuses it itself.
 
 ### 2.4 What this does not do
 
 - **No P-521 private key.** There is no signing, no key generation and no ECDH. A ceetls server or client cannot
   have a P-521 certificate of its own.
 - **No secp521r1 key share.** The group is not offered or accepted.
-- **No P-521 for a TLS 1.2 peer.**
+- **No P-521 for a TLS 1.2 peer** (§2.3).
 - **No precomputed table** for the generator (§2.1).
 
 Each of these can come later in its own ADR, if a program needs it.
