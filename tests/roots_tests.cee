@@ -18,15 +18,15 @@ fn addedDer(store: borrow mut TrustStore, der: Slice<u8>) -> Result<void, AllocE
 fn mozillaRootsLoad() -> Result<void, TestFailure> {
     var store = TrustStore.create();
     let added = addedMozilla(mut store)!;
-    // 117 of the 118: e-Szigno TLS Root CA 2023 has a P-521 key, which ceetls does not have (ADR 0003 §2.4).
-    Check.equalU64(added as u64, 117)?;
-    Check.equalU64(store.length() as u64, 117)?;
+    // All 118: e-Szigno TLS Root CA 2023's P-521 key among them since ADR 0013.
+    Check.equalU64(added as u64, 118)?;
+    Check.equalU64(store.length() as u64, 118)?;
     // ISRG Root X2 (P-384) is among them: adding it again adds nothing.
     addedDer(mut store, certificateDerOf(webIsrgRootX2Pem()).view())!;
-    Check.equalU64(store.length() as u64, 117)?;
+    Check.equalU64(store.length() as u64, 118)?;
     // Nor does the whole list again.
     let _ = addedMozilla(mut store)!;
-    return Check.equalU64(store.length() as u64, 117);
+    return Check.equalU64(store.length() as u64, 118);
 }
 
 @test
@@ -44,7 +44,7 @@ fn systemRootsLoad() -> Result<void, TestFailure> {
         Err(_) => { return Check.fail("trustSystem"); }
     };
     // The system's, and Mozilla's that the system does not have.
-    return Check.isTrue(trusted >= added && trusted >= 117, "the system's and Mozilla's");
+    return Check.isTrue(trusted >= added && trusted >= 118, "the system's and Mozilla's");
 }
 
 @test
@@ -55,5 +55,5 @@ fn mozillaRootsAlone() -> Result<void, TestFailure> {
         Ok(n) => n,
         Err(_) => { return Check.fail("trustMozilla"); }
     };
-    return Check.isTrue(trusted >= 117 && config.rootCount() == trusted, "Mozilla's roots alone");
+    return Check.isTrue(trusted >= 118 && config.rootCount() == trusted, "Mozilla's roots alone");
 }

@@ -36,6 +36,8 @@ struct Span {
 public enum CertificateKeyKind {
     P256,
     P384,
+    /// Verified only: ceetls has no P-521 private key (ADR 0013).
+    P521,
     Rsa,
 }
 
@@ -58,6 +60,7 @@ struct SignatureAlgorithm {
 // The OIDs' contents (without tag and length).
 const OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_SHA384: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_ECDSA_SHA512: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 const OID_RSA_SHA256: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_RSA_SHA384: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
 const OID_RSA_SHA512: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
@@ -68,6 +71,7 @@ const OID_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0
 const OID_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 const OID_SHA512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
 const OID_SECP384R1: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_SECP521R1: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x23];
 const OID_SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 const OID_CLIENT_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 const OID_ANY_EKU: [u8; 4] = [0x55, 0x1d, 0x25, 0x00];
@@ -185,11 +189,14 @@ fn readSignatureAlgorithm(der: Slice<u8>, e: borrow DerElement) -> SignatureAlgo
     }
     let oid = derExpect(der, e.start, e.end, DER_OID) ?? { return null; };
     let hasParameters = oid.next != e.end;
-    if (derIsOid(der, oid, OID_ECDSA_SHA256[..]) || derIsOid(der, oid, OID_ECDSA_SHA384[..])) {
+    if (derIsOid(der, oid, OID_ECDSA_SHA256[..]) || derIsOid(der, oid, OID_ECDSA_SHA384[..]) ||
+        derIsOid(der, oid, OID_ECDSA_SHA512[..])) {
         if (hasParameters) {
             return null;
         }
-        let hash = if (derIsOid(der, oid, OID_ECDSA_SHA256[..])) RsaHash.Sha256 else RsaHash.Sha384;
+        let hash = if (derIsOid(der, oid, OID_ECDSA_SHA256[..])) RsaHash.Sha256
+            else if (derIsOid(der, oid, OID_ECDSA_SHA384[..])) RsaHash.Sha384
+            else RsaHash.Sha512;
         return SignatureAlgorithm { kind: SignatureKind.Ecdsa, hash: hash, salt: 0 };
     }
     if (derIsOid(der, oid, OID_RSA_PSS[..])) {
@@ -492,6 +499,11 @@ struct CertificateFields {
                     return Err(CertificateError.UnsupportedKey);
                 }
                 this.kind = CertificateKeyKind.P384;
+            } else if (derIsOid(der, curve, OID_SECP521R1[..])) {
+                if (P521PublicKey.fromBytes(point).isNull()) {
+                    return Err(CertificateError.UnsupportedKey);
+                }
+                this.kind = CertificateKeyKind.P521;
             } else {
                 return Err(CertificateError.UnsupportedKey);
             }
@@ -964,6 +976,13 @@ fn verifyByKey(
                 return false;
             }
             let k = P384PublicKey.fromBytes(key) ?? { return false; };
+            k.verifyDer(digest[..length], signature)
+        }
+        CertificateKeyKind.P521 => {
+            if (algorithm.kind != SignatureKind.Ecdsa) {
+                return false;
+            }
+            let k = P521PublicKey.fromBytes(key) ?? { return false; };
             k.verifyDer(digest[..length], signature)
         }
         CertificateKeyKind.Rsa => {

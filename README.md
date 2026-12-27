@@ -24,6 +24,8 @@ CeeSafeLibs' `tls` and `dtls` use today, and possibly to replace it.
     five clients ([docs/quic-interop-runner.md](docs/quic-interop-runner.md)).
   - HTTP/3 through `ceetls_http3` (in `http3/`): `web_http3` on `ceetls_quic`, its sources unchanged but for the
     import, and its tests passing ([ADR 0004 §7](docs/decisions/0004-stage-4-quic-and-dtls.md)).
+- P-521 signatures, verified only ([ADR 0013](docs/decisions/0013-p521-verification.md)): certificates with P-521
+  keys, and a TLS 1.3 client's CertificateVerify under P-521, as Terraform's plugin client sends.
 
 The plans are in [docs/decisions](docs/decisions): [0001](docs/decisions/0001-plan-and-stage-1.md) (the plan and
 stage 1), [0002](docs/decisions/0002-stage-2-tls13-server.md), [0003](docs/decisions/0003-stage-3-parity-with-web-tls.md)

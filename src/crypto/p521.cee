@@ -1,0 +1,565 @@
+// P-521 (NIST secp521r1; SEC 1, FIPS 186-5): its field, its scalars, its points and ECDSA verification (ADR 0013).
+//
+// Only what checks a signature: a public key, and whether a signature is the key's. Every input is public, so this
+// is variable time where P-256's and P-384's verification is (ADR 0005 §2.1): a width-5 NAF, shared doublings, and
+// x(R) compared in projective form. There is no private key, no signing and no ECDH (ADR 0013 §2.4).
+//
+// Written as P-384 is (p384.cee), on nine 64-bit limbs: Montgomery arithmetic (CIOS) for both moduli with the limb
+// helpers of p256.cee; projective points with the complete formulas of Renes, Costello and Batina (2016) for
+// a = -3. Nothing allocates.
+
+/// p = 2^521 - 1, least significant limb first.
+const P521_P: [u64; 9] = [
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff,
+];
+/// -p^-1 mod 2^64: p is -1 mod 2^64, so this is 1.
+const P521_P0: u64 = 1;
+/// R² mod p, R = 2^576: 2^1152 mod p, which is 2^110 since 2^521 is 1 mod p.
+const P521_R2P: [u64; 9] = [
+    0x0000000000000000, 0x0000400000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+];
+/// 1 in Montgomery form: R mod p = 2^55.
+const P521_ONE_P: [u64; 9] = [
+    0x0080000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+];
+/// p - 2.
+const P521_P_MINUS_2: [u64; 9] = [
+    0xfffffffffffffffd, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff,
+];
+/// b in Montgomery form.
+const P521_B: [u64; 9] = [
+    0x8014654fae586387, 0x78f7a28fea35a81f, 0x839ab9efc41e961a, 0xbd8b29605e9dd8df, 0xf0ab0c9ca8f63f49,
+    0xf9dc5a44c8c77884, 0x77516d392dccd98a, 0x0fc94d10d05b42a0, 0x000000000000004d,
+];
+/// The generator's coordinates in Montgomery form.
+const P521_GX: [u64; 9] = [
+    0xb331a16381adc101, 0x4dfcbf3f18e172de, 0x6f19a459e0c2b521, 0x947f0ee093d17fd4, 0xdd50a5af3bf7f3ac,
+    0x90fc1457b035a69e, 0x214e32409c829fda, 0xe6cf1f65b311cada, 0x0000000000000074,
+];
+const P521_GY: [u64; 9] = [
+    0x28460e4a5a9e268e, 0x20445f4a3b4fe8b3, 0xb09a9e3843513961, 0x2062a85c809fd683, 0x164bf7394caf7a13,
+    0x340bd7de8b939f33, 0xeccc7aa224abcda2, 0x022e452fda163e8d, 0x00000000000001e0,
+];
+/// n, the order of the generator.
+const P521_N: [u64; 9] = [
+    0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff,
+];
+/// -n^-1 mod 2^64.
+const P521_N0: u64 = 0x1d2f5ccd79a995c7;
+/// R² mod n.
+const P521_R2N: [u64; 9] = [
+    0x137cd04dcf15dd04, 0xf707badce5547ea3, 0x12a78d38794573ff, 0xd3721ef557f75e06, 0xdd6e23d82e49c7db,
+    0xcff3d142b7756e3e, 0x5bcc6d61a8e567bc, 0x2d8e03d1492d0d45, 0x000000000000003d,
+];
+/// 1 in Montgomery form mod n.
+const P521_ONE_N: [u64; 9] = [
+    0xfb80000000000000, 0x28a2482470b763cd, 0x17e2251b23bb31dc, 0xca4019ff5b847b2d, 0x02d73cbc3e206834,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+];
+/// n - 2.
+const P521_N_MINUS_2: [u64; 9] = [
+    0xbb6fb71e91386407, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff,
+];
+/// The bytes of a coordinate, a scalar, or half of a raw signature: 521 bits.
+const P521_BYTES: usize = 66;
+/// The most digits of a width-5 NAF of a 521-bit scalar, and one more for the carry out of the top.
+const P521_WNAF_DIGITS: usize = 523;
+
+// ---- Nine-limb arithmetic ----
+
+fn select9(mask: u64, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    var r = [0u64; 9];
+    for (i in 0..9usize) {
+        r[i] = (a[i] & mask) | (b[i] & ~mask);
+    }
+    return r;
+}
+
+/// All ones when the nine limbs are 0, else 0.
+fn isZero9(a: [u64; 9]) -> u64 {
+    var d: u64 = 0;
+    for (i in 0..9usize) {
+        d = d | a[i];
+    }
+    return zeroMask(d);
+}
+
+/// a - m when a is at least m (with `top`, a's bit 576, 0 or 1), else a: for a below 2m.
+fn reduceOnce9(a: [u64; 9], top: u64, m: [u64; 9]) -> [u64; 9] {
+    var d = [0u64; 9];
+    var owing: u64 = 0;
+    for (i in 0..9usize) {
+        let (di, bi) = sbb(a[i], m[i], owing);
+        d[i] = di;
+        owing = bi;
+    }
+    let take = bitMask(top | (owing ^ 1));
+    return select9(take, d, a);
+}
+
+/// a · b · 2^-576 mod m (Montgomery multiplication, CIOS), for a and b below m; `m0` is -m^-1 mod 2^64.
+fn montMul9(a: [u64; 9], b: [u64; 9], m: [u64; 9], m0: u64) -> [u64; 9] {
+    var t = [0u64; 11];
+    for (i in 0..9usize) {
+        // t += a · b[i]
+        var c: u64 = 0;
+        for (j in 0..9usize) {
+            let (lo, hi) = mac(t[j], a[j], b[i], c);
+            t[j] = lo;
+            c = hi;
+        }
+        let (s9, c9) = adc(t[9], c, 0);
+        t[9] = s9;
+        t[10] = c9;
+        // t = (t + q · m) / 2^64, with q chosen so that the low limb is 0
+        let q = t[0].wrappingMul(m0);
+        let (zero, h0) = mac(t[0], q, m[0], 0);
+        c = h0;
+        for (j in 1..9usize) {
+            let (lo, hi) = mac(t[j], q, m[j], c);
+            t[j - 1] = lo;
+            c = hi;
+        }
+        let (s8, c8) = adc(t[9], c, 0);
+        t[8] = s8;
+        t[9] = t[10].wrappingAdd(c8);
+    }
+    return reduceOnce9([t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]], t[9], m);
+}
+
+/// a + b mod m, for a and b below m.
+fn modAdd9(a: [u64; 9], b: [u64; 9], m: [u64; 9]) -> [u64; 9] {
+    var s = [0u64; 9];
+    var carry: u64 = 0;
+    for (i in 0..9usize) {
+        let (si, ci) = adc(a[i], b[i], carry);
+        s[i] = si;
+        carry = ci;
+    }
+    return reduceOnce9(s, carry, m);
+}
+
+/// a - b mod m, for a and b below m.
+fn modSub9(a: [u64; 9], b: [u64; 9], m: [u64; 9]) -> [u64; 9] {
+    var d = [0u64; 9];
+    var owing: u64 = 0;
+    for (i in 0..9usize) {
+        let (di, bi) = sbb(a[i], b[i], owing);
+        d[i] = di;
+        owing = bi;
+    }
+    let mask = bitMask(owing);
+    var e = [0u64; 9];
+    var carry: u64 = 0;
+    for (i in 0..9usize) {
+        let (ei, ci) = adc(d[i], m[i] & mask, carry);
+        e[i] = ei;
+        carry = ci;
+    }
+    return e;
+}
+
+/// a^e in Montgomery form (`one` is 1 in that form). The exponent is public (p - 2 or n - 2).
+fn montPow9(a: [u64; 9], e: [u64; 9], m: [u64; 9], m0: u64, one: [u64; 9]) -> [u64; 9] {
+    var r = one;
+    var limb: usize = 9;
+    while (limb > 0) {
+        limb -= 1;
+        var bit: u64 = 64;
+        while (bit > 0) {
+            bit -= 1;
+            r = montMul9(r, r, m, m0);
+            if (((e[limb] >> bit) & 1) == 1) {
+                r = montMul9(r, a, m, m0);
+            }
+        }
+    }
+    return r;
+}
+
+/// Whether a < m, as all ones or 0.
+fn lessMask9(a: [u64; 9], m: [u64; 9]) -> u64 {
+    var owing: u64 = 0;
+    for (i in 0..9usize) {
+        let (di, bi) = sbb(a[i], m[i], owing);
+        owing = bi;
+    }
+    return bitMask(owing);
+}
+
+/// The 66 big-endian bytes at `at` of `s`, as limbs: the top limb takes the first two bytes.
+fn limbs9FromBytes(s: Slice<u8>, at: usize) -> [u64; 9] {
+    var r = [0u64; 9];
+    for (i in 0..8usize) {
+        r[i] = s.readBE<u64>(at + 58 - 8 * i);
+    }
+    r[8] = s.readBE<u16>(at) as u64;
+    return r;
+}
+
+/// The limbs, below 2^528, as 66 big-endian bytes, written at `at` of `out`.
+fn limbs9ToBytes(a: [u64; 9], out: SliceMut<u8>, at: usize) {
+    for (i in 0..8usize) {
+        out.writeBE(at + 58 - 8 * i, a[i]);
+    }
+    out.writeBE(at, truncate<u16>(a[8]));
+}
+
+// ---- The field and the scalars ----
+
+fn p521FpMul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] => montMul9(a, b, P521_P, P521_P0);
+fn p521FpSquare(a: [u64; 9]) -> [u64; 9] => montMul9(a, a, P521_P, P521_P0);
+fn p521FpAdd(a: [u64; 9], b: [u64; 9]) -> [u64; 9] => modAdd9(a, b, P521_P);
+fn p521FpSub(a: [u64; 9], b: [u64; 9]) -> [u64; 9] => modSub9(a, b, P521_P);
+fn p521FpToMont(a: [u64; 9]) -> [u64; 9] => montMul9(a, P521_R2P, P521_P, P521_P0);
+fn p521FpFromMont(a: [u64; 9]) -> [u64; 9] => montMul9(a, [1, 0, 0, 0, 0, 0, 0, 0, 0], P521_P, P521_P0);
+/// 1 / a (0 for 0), by Fermat; a and the result in Montgomery form.
+fn p521FpInvert(a: [u64; 9]) -> [u64; 9] => montPow9(a, P521_P_MINUS_2, P521_P, P521_P0, P521_ONE_P);
+
+fn p521FnMul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] => montMul9(a, b, P521_N, P521_N0);
+fn p521FnToMont(a: [u64; 9]) -> [u64; 9] => montMul9(a, P521_R2N, P521_N, P521_N0);
+fn p521FnFromMont(a: [u64; 9]) -> [u64; 9] => montMul9(a, [1, 0, 0, 0, 0, 0, 0, 0, 0], P521_N, P521_N0);
+/// 1 / a mod n (0 for 0), by Fermat; a and the result in Montgomery form.
+fn p521FnInvert(a: [u64; 9]) -> [u64; 9] => montPow9(a, P521_N_MINUS_2, P521_N, P521_N0, P521_ONE_N);
+
+// ---- Points ----
+
+/// A point in projective coordinates (X : Y : Z), each in Montgomery form; (0 : 1 : 0) is the point at infinity.
+struct P521Point {
+    x: [u64; 9];
+    y: [u64; 9];
+    z: [u64; 9];
+
+    fn infinity() -> P521Point => P521Point { x: [0u64; 9], y: P521_ONE_P, z: [0u64; 9] };
+
+    fn generator() -> P521Point => P521Point { x: P521_GX, y: P521_GY, z: P521_ONE_P };
+}
+
+/// P + Q: Renes, Costello and Batina (2016), algorithm 4 (complete addition, a = -3), step by step.
+fn p521Add(p: P521Point, q: P521Point) -> P521Point {
+    var t0 = p521FpMul(p.x, q.x);
+    var t1 = p521FpMul(p.y, q.y);
+    var t2 = p521FpMul(p.z, q.z);
+    var t3 = p521FpAdd(p.x, p.y);
+    var t4 = p521FpAdd(q.x, q.y);
+    t3 = p521FpMul(t3, t4);
+    t4 = p521FpAdd(t0, t1);
+    t3 = p521FpSub(t3, t4);
+    t4 = p521FpAdd(p.y, p.z);
+    var x3 = p521FpAdd(q.y, q.z);
+    t4 = p521FpMul(t4, x3);
+    x3 = p521FpAdd(t1, t2);
+    t4 = p521FpSub(t4, x3);
+    x3 = p521FpAdd(p.x, p.z);
+    var y3 = p521FpAdd(q.x, q.z);
+    x3 = p521FpMul(x3, y3);
+    y3 = p521FpAdd(t0, t2);
+    y3 = p521FpSub(x3, y3);
+    var z3 = p521FpMul(P521_B, t2);
+    x3 = p521FpSub(y3, z3);
+    z3 = p521FpAdd(x3, x3);
+    x3 = p521FpAdd(x3, z3);
+    z3 = p521FpSub(t1, x3);
+    x3 = p521FpAdd(t1, x3);
+    y3 = p521FpMul(P521_B, y3);
+    t1 = p521FpAdd(t2, t2);
+    t2 = p521FpAdd(t1, t2);
+    y3 = p521FpSub(y3, t2);
+    y3 = p521FpSub(y3, t0);
+    t1 = p521FpAdd(y3, y3);
+    y3 = p521FpAdd(t1, y3);
+    t1 = p521FpAdd(t0, t0);
+    t0 = p521FpAdd(t1, t0);
+    t0 = p521FpSub(t0, t2);
+    t1 = p521FpMul(t4, y3);
+    t2 = p521FpMul(t0, y3);
+    y3 = p521FpMul(x3, z3);
+    y3 = p521FpAdd(y3, t2);
+    x3 = p521FpMul(t3, x3);
+    x3 = p521FpSub(x3, t1);
+    z3 = p521FpMul(t4, z3);
+    t1 = p521FpMul(t3, t0);
+    z3 = p521FpAdd(z3, t1);
+    return P521Point { x: x3, y: y3, z: z3 };
+}
+
+/// 2P: Renes, Costello and Batina (2016), algorithm 6 (doubling, a = -3), step by step.
+fn p521Double(p: P521Point) -> P521Point {
+    var t0 = p521FpSquare(p.x);
+    var t1 = p521FpSquare(p.y);
+    var t2 = p521FpSquare(p.z);
+    var t3 = p521FpMul(p.x, p.y);
+    t3 = p521FpAdd(t3, t3);
+    var z3 = p521FpMul(p.x, p.z);
+    z3 = p521FpAdd(z3, z3);
+    var y3 = p521FpMul(P521_B, t2);
+    y3 = p521FpSub(y3, z3);
+    var x3 = p521FpAdd(y3, y3);
+    y3 = p521FpAdd(x3, y3);
+    x3 = p521FpSub(t1, y3);
+    y3 = p521FpAdd(t1, y3);
+    y3 = p521FpMul(x3, y3);
+    x3 = p521FpMul(x3, t3);
+    t3 = p521FpAdd(t2, t2);
+    t2 = p521FpAdd(t2, t3);
+    z3 = p521FpMul(P521_B, z3);
+    z3 = p521FpSub(z3, t2);
+    z3 = p521FpSub(z3, t0);
+    t3 = p521FpAdd(z3, z3);
+    z3 = p521FpAdd(z3, t3);
+    t3 = p521FpAdd(t0, t0);
+    t0 = p521FpAdd(t3, t0);
+    t0 = p521FpSub(t0, t2);
+    t0 = p521FpMul(t0, z3);
+    y3 = p521FpAdd(y3, t0);
+    t0 = p521FpMul(p.y, p.z);
+    t0 = p521FpAdd(t0, t0);
+    z3 = p521FpMul(t0, z3);
+    x3 = p521FpSub(x3, z3);
+    z3 = p521FpMul(t0, t1);
+    z3 = p521FpAdd(z3, z3);
+    z3 = p521FpAdd(z3, z3);
+    return P521Point { x: x3, y: y3, z: z3 };
+}
+
+/// Whether (x, y), in Montgomery form, is on the curve: y² = x³ - 3x + b.
+fn p521OnCurve(x: [u64; 9], y: [u64; 9]) -> bool {
+    let left = p521FpSquare(y);
+    let x3 = p521FpMul(p521FpSquare(x), x);
+    let threeX = p521FpAdd(p521FpAdd(x, x), x);
+    let right = p521FpAdd(p521FpSub(x3, threeX), P521_B);
+    return left == right;
+}
+
+/// P, 3P, 5P, …, 15P: the odd multiples a width-5 NAF digit selects.
+fn p521OddMultiples(p: P521Point) -> [P521Point; 8] {
+    var table = [p; 8];
+    let twice = p521Double(p);
+    for (i in 1..8usize) {
+        table[i] = p521Add(table[i - 1], twice);
+    }
+    return table;
+}
+
+/// R + digit·P, for P's odd multiples `table` and a width-5 NAF digit (0 leaves R).
+fn p521AddDigit(r: P521Point, table: borrow [P521Point; 8], digit: i32) -> P521Point {
+    if (digit == 0) {
+        return r;
+    }
+    if (digit > 0) {
+        return p521Add(r, table[truncate<usize>(digit / 2)]);
+    }
+    let t = table[truncate<usize>((-digit) / 2)];
+    return p521Add(r, P521Point { x: t.x, y: p521FpSub([0u64; 9], t.y), z: t.z });
+}
+
+/// The width-5 non-adjacent form of k, a scalar below 2^576: k = Σ digits[i]·2^i, each digit 0 or odd from -15
+/// to 15, and of any five digits in a row at most one not 0. Variable time: for public scalars only.
+fn p521Wnaf5(k: [u64; 9]) -> [i32; 523] {
+    var v = [0u64; 10];
+    for (j in 0..9usize) {
+        v[j] = k[j];
+    }
+    var digits = [0i32; 523];
+    var i: usize = 0;
+    while (isZero9([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]]) == 0 || v[9] != 0) {
+        if (v[0] & 1 == 1) {
+            var d = truncate<i32>(v[0] & 31);
+            if (d >= 16) {
+                d -= 32;
+            }
+            if (d > 0) {
+                v[0] -= truncate<u64>(d);
+            } else {
+                var carry = truncate<u64>(-d);
+                for (j in 0..10usize) {
+                    let (sum, c) = adc(v[j], carry, 0);
+                    v[j] = sum;
+                    carry = c;
+                }
+            }
+            digits[i] = d;
+        }
+        for (j in 0..9usize) {
+            v[j] = (v[j] >> 1) | (v[j + 1] << 63);
+        }
+        v[9] = v[9] >> 1;
+        i += 1;
+    }
+    return digits;
+}
+
+// ---- ECDSA ----
+
+/// The leftmost 521 bits of a digest as an integer, reduced mod n (SEC 1 §4.1.4 step 5, FIPS 186-5 §6.4.2): a
+/// digest of at most 66 bytes is taken as it is (SHA-512's 64 among them), a longer one is cut to 66 bytes and
+/// shifted right by 7 bits.
+fn p521DigestToScalar(digest: Slice<u8>) -> [u64; 9] {
+    var bytes = [0u8; 66];
+    var e = [0u64; 9];
+    if (digest.length > P521_BYTES) {
+        bytes[..].copyFrom(digest[..P521_BYTES]);
+        let wide = limbs9FromBytes(bytes[..], 0);
+        for (i in 0..9usize) {
+            let above = if (i < 8) wide[i + 1] << 57 else 0;
+            e[i] = (wide[i] >> 7) | above;
+        }
+    } else {
+        bytes[P521_BYTES - digest.length..].copyFrom(digest);
+        e = limbs9FromBytes(bytes[..], 0);
+    }
+    // e is below 2^521, which is below 2n.
+    return reduceOnce9(e, 0, P521_N);
+}
+
+/// Verifies (r, s) over a digest: r and s from 1 to n - 1, then R = (e·w)·G + (r·w)·Q with w = s^-1, and x(R)
+/// mod n = r.
+fn p521EcdsaVerifyPublic(q: P521Point, digest: Slice<u8>, r: [u64; 9], s: [u64; 9]) -> bool {
+    let inRange = lessMask9(r, P521_N) & ~isZero9(r) & lessMask9(s, P521_N) & ~isZero9(s);
+    if (inRange == 0) {
+        return false;
+    }
+    let e = p521DigestToScalar(digest);
+    let w = p521FnInvert(p521FnToMont(s));
+    let u1 = p521Wnaf5(p521FnFromMont(p521FnMul(p521FnToMont(e), w)));
+    let u2 = p521Wnaf5(p521FnFromMont(p521FnMul(p521FnToMont(r), w)));
+    let gTable = p521OddMultiples(P521Point.generator());
+    let qTable = p521OddMultiples(q);
+    var point = P521Point.infinity();
+    var started = false;
+    var i = P521_WNAF_DIGITS;
+    while (i > 0) {
+        i -= 1;
+        if (started) {
+            point = p521Double(point);
+        }
+        if (u1[i] != 0 || u2[i] != 0) {
+            point = p521AddDigit(p521AddDigit(point, gTable, u1[i]), qTable, u2[i]);
+            started = true;
+        }
+    }
+    if (isZero9(point.z) != 0) {
+        return false;
+    }
+    // x(R) is below p, so x(R) mod n = r when x(R) is r, or r + n if that is below p.
+    if (p521FpMul(p521FpToMont(r), point.z) == point.x) {
+        return true;
+    }
+    var rn = [0u64; 9];
+    var carry: u64 = 0;
+    for (j in 0..9usize) {
+        let (sum, c) = adc(r[j], P521_N[j], carry);
+        rn[j] = sum;
+        carry = c;
+    }
+    return carry == 0 && lessMask9(rn, P521_P) != 0 && p521FpMul(p521FpToMont(rn), point.z) == point.x;
+}
+
+// ---- Keys ----
+
+/// A P-521 public key: a point on the curve other than the point at infinity, checked when it is made.
+public struct P521PublicKey {
+    x: [u64; 9]; // Montgomery form
+    y: [u64; 9];
+
+    /// The key of an uncompressed point (SEC 1 §2.3.4): 0x04, then x and y as 66 big-endian bytes each. Null for
+    /// any other length or first byte, for a coordinate not below p, and for a point not on the curve.
+    public fn fromBytes(bytes: Slice<u8>) -> P521PublicKey? {
+        if (bytes.length != 133 || bytes[0] != 4) {
+            return null;
+        }
+        let x = limbs9FromBytes(bytes, 1);
+        let y = limbs9FromBytes(bytes, 67);
+        if (lessMask9(x, P521_P) == 0 || lessMask9(y, P521_P) == 0) {
+            return null;
+        }
+        let key = P521PublicKey { x: p521FpToMont(x), y: p521FpToMont(y) };
+        if (!p521OnCurve(key.x, key.y)) {
+            return null;
+        }
+        return key;
+    }
+
+    /// The uncompressed point: 0x04, x and y.
+    public fn toBytes(borrow this) -> [u8; 133] {
+        var out = [0u8; 133];
+        out[0] = 4;
+        limbs9ToBytes(p521FpFromMont(this.x), mut out[..], 1);
+        limbs9ToBytes(p521FpFromMont(this.y), mut out[..], 67);
+        return out;
+    }
+
+    fn point(borrow this) -> P521Point => P521Point { x: this.x, y: this.y, z: P521_ONE_P };
+
+    /// Whether `signature`, 132 bytes r ‖ s (IEEE P1363), is this key's over `digest`, a hash of any length (its
+    /// leftmost 521 bits are used). False for any other length, and for r or s not from 1 to n - 1.
+    public fn verify(borrow this, digest: Slice<u8>, signature: Slice<u8>) -> bool {
+        if (signature.length != 2 * P521_BYTES) {
+            return false;
+        }
+        return p521EcdsaVerifyPublic(
+            this.point(),
+            digest,
+            limbs9FromBytes(signature, 0),
+            limbs9FromBytes(signature, P521_BYTES),
+        );
+    }
+
+    /// Whether `der`, a DER `ECDSA-Sig-Value`, is this key's signature over `digest`. The encoding must be DER
+    /// exactly (`P521.signatureFromDer`).
+    public fn verifyDer(borrow this, digest: Slice<u8>, der: Slice<u8>) -> bool {
+        let raw = P521.signatureFromDer(der) ?? { return false; };
+        return this.verify(digest, raw[..]);
+    }
+}
+
+/// The signature encodings for P-521.
+public struct P521 {
+    /// The 132-byte r ‖ s of a DER `ECDSA-Sig-Value`; null unless it is exactly DER, each INTEGER positive,
+    /// minimal and at most 66 bytes, and nothing after it. Its SEQUENCE's length takes the long form (0x81) when it
+    /// is 128 or more, as DER wants, and only then: P-521's signatures are often that long.
+    public fn signatureFromDer(der: Slice<u8>) -> [u8; 132]? {
+        if (der.length < 2 || der[0] != 0x30) {
+            return null;
+        }
+        var start: usize = 2;
+        if (der[1] == 0x81) {
+            if (der.length < 3 || der[2] < 0x80) {
+                return null;
+            }
+            start = 3;
+        } else if (der[1] >= 0x80) {
+            return null;
+        }
+        let length = if (start == 3) der[2] as usize else der[1] as usize;
+        if (length != der.length - start) {
+            return null;
+        }
+        // Two INTEGERs with short lengths, as the other curves' signatures (`ecdsaSignatureFromDer`).
+        var raw = [0u8; 132];
+        var at = start;
+        for (half in 0..2usize) {
+            if (der.length - at < 2 || der[at] != 0x02 || der[at + 1] >= 0x80) {
+                return null;
+            }
+            let size = der[at + 1] as usize;
+            if (der.length - at - 2 < size) {
+                return null;
+            }
+            if (!derIntegerInto(der[at + 2..at + 2 + size], mut raw[P521_BYTES * half..P521_BYTES * (half + 1)])) {
+                return null;
+            }
+            at += 2 + size;
+        }
+        if (at != der.length) {
+            return null;
+        }
+        return raw;
+    }
+}

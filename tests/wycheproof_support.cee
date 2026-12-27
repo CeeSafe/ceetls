@@ -178,6 +178,16 @@ fn p384EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: b
     return accepted == valid;
 }
 
+fn p521EcdsaCase(publicKey: StringView, msg: StringView, sig: StringView, der: bool, valid: bool) -> bool {
+    let pub = unhex(publicKey);
+    let key = P521PublicKey.fromBytes(pub.view()) ?? { return false; };
+    let m = unhex(msg);
+    let s = unhex(sig);
+    let digest = Sha512.of(m.view());
+    let accepted = if (der) key.verifyDer(digest[..], s.view()) else key.verify(digest[..], s.view());
+    return accepted == valid;
+}
+
 /// The RsaHash of a SHA-2 digest's size in bits: 256, 384 or 512.
 fn rsaHashOfBits(bits: i32) -> RsaHash =>
     if (bits == 256) RsaHash.Sha256 else if (bits == 384) RsaHash.Sha384 else RsaHash.Sha512;

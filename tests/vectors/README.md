@@ -22,6 +22,8 @@ themselves, each test naming its RFC and section.
 | `ecdh_secp384r1_ecpoint_test.json` | 790 | `tests/wycheproof_p384.cee`: as for P-256; acceptable cases may be accepted or refused |
 | `ecdsa_secp384r1_sha384_test.json` | 504 | `tests/wycheproof_p384.cee`: `verifyDer`, DER signatures |
 | `ecdsa_secp384r1_sha384_p1363_test.json` | 280 | `tests/wycheproof_p384.cee`: `verify`, raw r ‖ s |
+| `ecdsa_secp521r1_sha512_test.json` | 542 | `tests/wycheproof_p521.cee`: `verifyDer`, DER signatures (ADR 0013) |
+| `ecdsa_secp521r1_sha512_p1363_test.json` | 318 | `tests/wycheproof_p521.cee`: `verify`, raw r ‖ s |
 | `rsa_signature_2048_sha256_test.json` | 259 | `tests/wycheproof_rsa_pkcs1_2048.cee`: `verifyPkcs1`; the acceptable case (a DigestInfo without its NULL) is refused |
 | `rsa_signature_2048_sha384_test.json` | 258 | `tests/wycheproof_rsa_pkcs1_2048.cee`: `verifyPkcs1`; the acceptable case (a DigestInfo without its NULL) is refused |
 | `rsa_signature_2048_sha512_test.json` | 259 | `tests/wycheproof_rsa_pkcs1_2048.cee`: `verifyPkcs1`; the acceptable case (a DigestInfo without its NULL) is refused |

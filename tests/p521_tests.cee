@@ -1,0 +1,136 @@
+// P-521 (ADR 0013): a certificate made as Terraform's plugin client makes its own, a P-256 leaf that a P-521 key
+// signs, and a TLS 1.3 client CertificateVerify under P-521. The fixtures were made with Go's crypto/x509 and
+// crypto/ecdsa (go1.27): a self-signed P-521 CA for localhost, for client and server use, signed with
+// ecdsa-with-SHA512; a client leaf it issued; and a signature over a client CertificateVerify's content for the
+// transcript hash 00 07 0e … (byte i is i · 7), 139 bytes of DER, whose SEQUENCE's length takes the long form.
+
+/// 2027-01-01 00:00:00 UTC: within the fixtures' validity (2026-12-01 to 2056).
+const P521_NOW: i64 = 1798761600;
+const P521_SELF_SIGNED: StringView =
+    "308202393082019ca00302010202021092300a06082a8648ce3d0403043025310f300d060355040a1306506c7567696e31123010060355040313096c6f63616c686f73743020170d3236313230313030303030305a180f32303536313132333030303030305a3025310f300d060355040a1306506c7567696e31123010060355040313096c6f63616c686f737430819b301006072a8648ce3d020106052b81040023038186000401af64a40368e4e815ce6dc1ce3074d44fe905a548fec84806febb84ef8feb3990d1f0b9eba74905d540cd379dd554d4c2a65135ebceb291d071f0c360ae15b0b06500e6685b781cf8df668eff0309a2d6712bb1d599a0ef8499dc0674ca79c044ef4a672ef1ee854826a620caac9c11550c4a73583b814586710881bfcf4f03682cbb54a3773075300e0603551d0f0101ff0404030202ac301d0603551d250416301406082b0601050507030206082b06010505070301300f0603551d130101ff040530030101ff301d0603551d0e04160414e1c9c0b0f089e4da3a5503498ceb529cf570a1a430140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d04030403818a0030818602412211cb3868f9874d81a526f11606a3a673ca1f7424838a0a0f1de25a48f456ec78794119295887ccd970c420d09ef16661d6c6705389a1f0e302cf504704a2678c02410e61432a2f27370ddfe0b5d7b12c095b5c4513e21b248ba24a750b9761eba744a3c8af952bddc65f3185032e1db8a552bcf98e4308b6a42440adc40609d619049f";
+const P521_ISSUED_LEAF: StringView =
+    "308201b430820116a003020102020210f7300a06082a8648ce3d0403043025310f300d060355040a1306506c7567696e31123010060355040313096c6f63616c686f73743020170d3236313230313030303030305a180f32303536313132333030303030305a3011310f300d06035504031306636c69656e743059301306072a8648ce3d020106082a8648ce3d03010703420004f7da7f44bca4f2f43e286bdb2edac83ea4ba2d659c8a919dd684157c01d8af38e39c28342bbd9866cd8fadc8c86559ec020801fef82b5a171965daad5ea17df1a3483046300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070302301f0603551d23041830168014e1c9c0b0f089e4da3a5503498ceb529cf570a1a4300a06082a8648ce3d04030403818b0030818702412b809bef84f254e19fdf6411c02d8c46d1c331b111d0bfe9afd6bade132b2554df82d64148958da89891187166c22983667af5efa04eb2e93d70ec5fc7ead8b30202420092650390b29cf03af8d16bff47c908330bc2e14634b253856046f36f6a1e6ca662ffb1fe734c42a7838b93010b638654d21ccc4d5af31d0f1b6e6b68e1ac9efb8f";
+const P521_TRANSCRIPT_HASH: StringView = "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9";
+const P521_CLIENT_SIGNATURE: StringView =
+    "30818802420165c74c13fb749a9a5d13bbcf2ef061030e4ebdd2607abc75f962aacdc2d4a13e1045641d93084a39ee6567f2ee41df5867588d41c0e467c3fb04842880193a8ca002420083c77c27845a33909bd2cd51c893330f99291a43812a7c4f9067188fdc3533765aeb659ced0275e3a9f4afef1695bf3ff6300d3a390629b150cf392a6496b5dea8";
+
+fn p521Chain(hex: StringView) -> Vector<Vector<u8>> {
+    var chain = Vector<Vector<u8>>.create();
+    chain.push(unhex(hex))!;
+    return chain;
+}
+
+fn p521Anchor() -> TrustStore {
+    var store = TrustStore.create();
+    store.addDer(unhex(P521_SELF_SIGNED).view())!;
+    return store;
+}
+
+/// A CertificateVerify message: type 15, its length, the scheme and the signature.
+fn p521CertificateVerify(scheme: u16, signature: Slice<u8>) -> Vector<u8> {
+    var m = Vector<u8>.create();
+    let length = 4 + signature.length;
+    m.push(15)!;
+    m.push(0)!;
+    m.push(truncate<u8>(length >> 8))!;
+    m.push(truncate<u8>(length))!;
+    m.push(truncate<u8>(scheme >> 8))!;
+    m.push(truncate<u8>(scheme))!;
+    m.push(truncate<u8>(signature.length >> 8))!;
+    m.push(truncate<u8>(signature.length))!;
+    m.extend(signature)!;
+    return m;
+}
+
+fn p521RefusedWith(r: Result<void, TlsError>, a: AlertDescription) -> bool => match (r) {
+    Err(TlsError.Alert(got)) => got == a,
+    _ => false,
+};
+
+@test
+fn p521CertificateReads() -> Result<void, TestFailure> {
+    let der = unhex(P521_SELF_SIGNED);
+    let c = match (Certificate.parse(der.view())) {
+        Ok(c) => c,
+        Err(_) => { return Check.fail("a P-521 certificate"); },
+    };
+    Check.isTrue(c.keyKind() == CertificateKeyKind.P521, "its key is P-521's")?;
+    Check.isTrue(c.f.ca && c.f.clientAuth && c.f.serverAuth, "a CA for clients and servers")?;
+    return Ok();
+}
+
+@test
+fn p521SelfSignedIsTrustedAsItIs() -> Result<void, TestFailure> {
+    let store = p521Anchor();
+    let chain = p521Chain(P521_SELF_SIGNED);
+    Check.isTrue(store.verify(chain.view(), P521_NOW, ChainPurpose.ClientAuth, "").isOk(), "as a client's")?;
+    return Check.isTrue(
+        store.verify(chain.view(), P521_NOW, ChainPurpose.ServerAuth, "localhost").isOk(),
+        "as a server's",
+    );
+}
+
+@test
+fn p521IssuerSignature() -> Result<void, TestFailure> {
+    let store = p521Anchor();
+    let chain = p521Chain(P521_ISSUED_LEAF);
+    Check.isTrue(store.verify(chain.view(), P521_NOW, ChainPurpose.ClientAuth, "").isOk(), "the P-521 CA's leaf")?;
+    // One bit of the signature, the certificate's last byte, changed.
+    var bad = unhex(P521_ISSUED_LEAF);
+    let last = bad.length - 1;
+    bad[last] = bad[last] ^ 1;
+    var badChain = Vector<Vector<u8>>.create();
+    badChain.push(bad)!;
+    return Check.isTrue(store.verify(badChain.view(), P521_NOW, ChainPurpose.ClientAuth, "").isErr(), "a changed one");
+}
+
+@test
+fn p521ClientCertificateVerify() -> Result<void, TestFailure> {
+    let leaf = unhex(P521_SELF_SIGNED);
+    let hash = unhex(P521_TRANSCRIPT_HASH);
+    let signature = unhex(P521_CLIENT_SIGNATURE);
+    let none = Vector<Vector<u8>>.create();
+    let good = p521CertificateVerify(0x0603, signature.view());
+    Check.isTrue(
+        checkCertificateVerify(good.view(), hash.view(), false, leaf.view(), none.view()).isOk(),
+        "a client's",
+    )?;
+    // Another transcript is another content: the signature is not over it.
+    var other = unhex(P521_TRANSCRIPT_HASH);
+    other[0] = 1;
+    let changed = checkCertificateVerify(good.view(), other.view(), false, leaf.view(), none.view());
+    Check.isTrue(p521RefusedWith(changed, AlertDescription.DecryptError), "over another transcript")?;
+    // A client offers no P-521: from a server it is refused before it is checked.
+    let fromServer = checkCertificateVerify(good.view(), hash.view(), true, leaf.view(), none.view());
+    Check.isTrue(p521RefusedWith(fromServer, AlertDescription.IllegalParameter), "a server's")?;
+    // The scheme names the curve: P-384's with a P-521 key is refused.
+    let wrong = p521CertificateVerify(0x0503, signature.view());
+    let named = checkCertificateVerify(wrong.view(), hash.view(), false, leaf.view(), none.view());
+    return Check.isTrue(p521RefusedWith(named, AlertDescription.IllegalParameter), "under P-384's scheme");
+}
+
+@test
+fn p521DerSignatures() -> Result<void, TestFailure> {
+    let der = unhex(P521_CLIENT_SIGNATURE);
+    Check.isTrue(P521.signatureFromDer(der.view()).isSome(), "the long form, where the length is 128 or more")?;
+    // The same signature with the length in the short form's byte, which cannot say 136: refused.
+    var short = Vector<u8>.create();
+    short.push(0x30)!;
+    short.push(truncate<u8>(der.length - 3))!;
+    short.extend(der.view()[3..])!;
+    Check.isTrue(P521.signatureFromDer(short.view()).isNull(), "a length of 128 or more in the short form")?;
+    // A long form for a length below 128 is not DER.
+    var small = Vector<u8>.create();
+    small.push(0x30)!;
+    small.push(0x81)!;
+    small.push(6)!;
+    for (b in [0x02u8, 0x01, 0x01, 0x02, 0x01, 0x01]) {
+        small.push(b)!;
+    }
+    Check.isTrue(P521.signatureFromDer(small.view()).isNull(), "the long form for a short length")?;
+    var plain = Vector<u8>.create();
+    plain.push(0x30)!;
+    plain.push(6)!;
+    plain.extend(small.view()[3..])!;
+    return Check.isTrue(P521.signatureFromDer(plain.view()).isSome(), "r = s = 1 in the short form");
+}

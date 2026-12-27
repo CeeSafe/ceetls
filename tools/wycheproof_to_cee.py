@@ -20,6 +20,8 @@ TESTS = ROOT / "tests"
 
 # Cases per @test function: each test is its own process, and a small function keeps the interpreter quick.
 CHUNK = 40
+# A P-521 verification takes about three times a P-384 one.
+P521_CHUNK = 8
 
 
 def header(sources):
@@ -196,6 +198,27 @@ def p384():
     (TESTS / "wycheproof_p384.cee").write_text(header(sources) + "".join(text))
 
 
+def p521():
+    """Verification only: ceetls has no P-521 private key (ADR 0013)."""
+    sources = []
+    text = []
+    for name, der, prefix in (("ecdsa_secp521r1_sha512_test.json", True, "wycheproofP521EcdsaDerCases"),
+                              ("ecdsa_secp521r1_sha512_p1363_test.json", False, "wycheproofP521EcdsaP1363Cases")):
+        data = json.loads((VECTORS / name).read_text())
+        calls = []
+        for group in data["testGroups"]:
+            assert group["sha"] == "SHA-512" and group["publicKey"]["curve"] == "secp521r1", group
+            for t in group["tests"]:
+                assert t["result"] in ("valid", "invalid"), t
+                calls.append((t["tcId"], 'p521EcdsaCase("%s", "%s", "%s", %s, %s)' % (
+                    group["publicKey"]["uncompressed"], t["msg"], t["sig"], "true" if der else "false",
+                    "true" if t["result"] == "valid" else "false")))
+        assert len(calls) == data["numberOfTests"], name
+        sources.append(name)
+        text.append(tests_of(prefix, calls, P521_CHUNK))
+    (TESTS / "wycheproof_p521.cee").write_text(header(sources) + "".join(text))
+
+
 RSA_BITS = (2048, 3072, 4096, 8192)
 RSA_PSS = ["rsa_pss_2048_sha256_mgf1_0_test.json", "rsa_pss_2048_sha256_mgf1_32_test.json",
            "rsa_pss_2048_sha384_mgf1_48_test.json", "rsa_pss_3072_sha256_mgf1_32_test.json",
@@ -263,7 +286,7 @@ def rsa_sign(names, out_name, prefix):
 
 GENERATED = ["tests/wycheproof_hkdf.cee", "tests/wycheproof_hmac_sha384.cee", "tests/wycheproof_chacha20_poly1305.cee",
              "tests/wycheproof_x25519.cee", "tests/wycheproof_p256.cee",
-             "tests/wycheproof_p384.cee", "tests/wycheproof_ed25519.cee", "tests/wycheproof_rsa_pss.cee"] + [
+             "tests/wycheproof_p384.cee", "tests/wycheproof_p521.cee", "tests/wycheproof_ed25519.cee", "tests/wycheproof_rsa_pss.cee"] + [
              "tests/wycheproof_rsa_pkcs1_%d.cee" % bits for bits in RSA_BITS] + ["tests/wycheproof_rsa_sign.cee"]
 
 if __name__ == "__main__":
@@ -274,6 +297,7 @@ if __name__ == "__main__":
     ed25519()
     p256()
     p384()
+    p521()
     # One file per key size: `ceesafec fmt` takes time that grows faster than a file's size.
     for bits in RSA_BITS:
         rsa(["rsa_signature_%d_sha%d_test.json" % (bits, sha) for sha in (256, 384, 512)], False,
